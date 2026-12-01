@@ -130,6 +130,43 @@ pub struct FilterDef {
     pub children: Vec<FilterDef>,
 }
 
+// wasm: Headless dialog & click outcome models for `clickPreference` / `dialogAction`.
+#[derive(Debug, Clone)]
+pub struct DialogField {
+    pub id: u32,
+    pub hint: String,
+    pub text: String,
+    pub password: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DialogButtonInfo {
+    pub which: i32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DialogInfo {
+    pub id: u32,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub fields: Vec<DialogField>,
+    pub buttons: Vec<DialogButtonInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClickOutcome {
+    pub dialog: Option<DialogInfo>,
+    pub toasts: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DialogActionOutcome {
+    pub dismissed: bool,
+    pub dialog: Option<DialogInfo>,
+    pub toasts: Vec<String>,
+}
+
 impl Keiyoushi {
     pub fn new(data: &[u8]) -> Result<Self, ContextError> {
         Ok(Keiyoushi {
@@ -198,27 +235,48 @@ impl Keiyoushi {
         self.ctx.set_shared_preferences_path(path);
     }
 
-    /// Materializes the source's AndroidX preference screen and returns the
-    /// captured definitions. Both mihon-era shapes are supported:
-    /// `ConfigurableSource.setupPreferenceScreen(screen)` and, when the
-    /// extension declares it, the newer `createPreferenceScreen(context)`.
-    /// Needs no network.
-    pub fn preference_definitions(
+    /// Returns true if the source implements `ConfigurableSource` or declares
+    /// `setupPreferenceScreen` / `createPreferenceScreen` in DEX bytecode.
+    // wasm:
+    pub fn has_preference_screen(&mut self, src: &Source) -> bool {
+        self.is_configurable(src)
+            || self.has_dex_method(
+                src,
+                "setupPreferenceScreen",
+                "(Landroidx/preference/PreferenceScreen;)V",
+            )
+            || self.has_dex_method(
+                src,
+                "createPreferenceScreen",
+                "(Landroid/content/Context;)Landroidx/preference/PreferenceScreen;",
+            )
+    }
+
+    /// Materializes a fresh AndroidX preference screen for `src` and returns
+    /// `(screen_obj_id, definitions)`. Propagates any exception thrown by the
+    /// extension instead of swallowing it.
+    // wasm:
+    pub fn preference_screen(
         &mut self,
         src: &Source,
-    ) -> Result<Vec<SettingDefinition>, JvmError> {
-        let ctx_inst = {
-            let vm = self.vm();
-            let cid = vm.ensure_class_by_desc("Landroid/content/Context;")?;
-            vm.alloc_instance(cid)?
-        };
-        if let Ok(screen) = self.ctx.invoke_on(
-            src.inst,
-            "createPreferenceScreen",
-            "(Landroid/content/Context;)Landroidx/preference/PreferenceScreen;",
-            &[JValue::Obj(ctx_inst)],
-        ) {
-            return Ok(self.ctx.setting_definitions_for_screen(screen));
+    ) -> Result<(u32, Vec<SettingDefinition>), JvmError> {
+        const CREATE_SIG: &str =
+            "(Landroid/content/Context;)Landroidx/preference/PreferenceScreen;";
+        if self.has_dex_method(src, "createPreferenceScreen", CREATE_SIG) {
+            let ctx_inst = {
+                let vm = self.vm();
+                let cid = vm.ensure_class_by_desc("Landroid/content/Context;")?;
+                vm.alloc_instance(cid)?
+            };
+            let screen = self.ctx.invoke_on(
+                src.inst,
+                "createPreferenceScreen",
+                CREATE_SIG,
+                &[JValue::Obj(ctx_inst)],
+            )?;
+            let screen_id = screen.as_obj();
+            let defs = self.ctx.setting_definitions_for_screen(screen);
+            return Ok((screen_id, defs));
         }
         let screen = {
             let vm = self.vm();
@@ -238,7 +296,288 @@ impl Keiyoushi {
             "(Landroidx/preference/PreferenceScreen;)V",
             &[JValue::Obj(screen)],
         )?;
-        Ok(self.ctx.setting_definitions_for_screen(JValue::Obj(screen)))
+        Ok((
+            screen,
+            self.ctx.setting_definitions_for_screen(JValue::Obj(screen)),
+        ))
+    }
+
+    /// Materializes the source's AndroidX preference screen and returns the
+    /// captured definitions. Both mihon-era shapes are supported:
+    /// `ConfigurableSource.setupPreferenceScreen(screen)` and, when the
+    /// extension declares it, the newer `createPreferenceScreen(context)`.
+    /// Needs no network.
+    pub fn preference_definitions(
+        &mut self,
+        src: &Source,
+    ) -> Result<Vec<SettingDefinition>, JvmError> {
+        Ok(self.preference_screen(src)?.1)
+    }
+
+    /// Finds a clickable `Preference` with `key` inside `screen_id` and invokes
+    /// its `OnPreferenceClickListener.onPreferenceClick(pref)`, capturing any
+    /// shown `AlertDialog` and `Toast`s.
+    // wasm:
+    pub fn click_preference(
+        &mut self,
+        screen_id: u32,
+        key: &str,
+    ) -> Result<ClickOutcome, JvmError> {
+        fn find_pref(vm: &Vm, node: JValue, want_key: &str) -> Option<(u32, Option<JValue>)> {
+            let JValue::Obj(id) = node else { return None };
+            match vm.arena.objects.get(id as usize)?.native.as_ref()? {
+                Native::Preference {
+                    key, on_click, ..
+                } => {
+                    let k = key.and_then(|v| vm.str_of_jvalue(v));
+                    if k.as_deref() == Some(want_key) {
+                        return Some((id, *on_click));
+                    }
+                    None
+                }
+                Native::PreferenceScreen { children, .. } => {
+                    for &c in children {
+                        if let Some(hit) = find_pref(vm, c, want_key) {
+                            return Some(hit);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+
+        let Some((pref_id, listener)) = find_pref(self.ctx.vm(), JValue::Obj(screen_id), key)
+        else {
+            return Err(JvmError::Resolution(format!(
+                "no preference with key \"{key}\""
+            )));
+        };
+        let Some(listener) = listener else {
+            return Err(JvmError::Resolution(format!(
+                "preference \"{key}\" has no click listener"
+            )));
+        };
+
+        {
+            let vm = self.ctx.vm();
+            vm.captured_toasts.clear();
+            vm.last_shown_dialog = None;
+        }
+        let listener_id = listener.as_obj();
+        self.ctx.invoke_on(
+            listener_id,
+            "onPreferenceClick",
+            "(Landroidx/preference/Preference;)Z",
+            &[JValue::Obj(pref_id)],
+        )?;
+
+        let (toasts, dlg_id) = {
+            let vm = self.ctx.vm();
+            (
+                std::mem::take(&mut vm.captured_toasts),
+                vm.last_shown_dialog.take(),
+            )
+        };
+        let dialog = dlg_id.and_then(|id| self.read_dialog(id));
+        Ok(ClickOutcome { dialog, toasts })
+    }
+
+    /// Writes `fields` back into the corresponding `EditText` views of
+    /// `dialog_id`, invokes the button `which` (preferring an overridden
+    /// `View.OnClickListener` installed in `setOnShowListener`, otherwise the
+    /// builder's `DialogInterface.OnClickListener` + auto-dismiss), and returns
+    /// whether the dialog was dismissed plus any captured toasts.
+    // wasm:
+    pub fn dialog_action(
+        &mut self,
+        dialog_id: u32,
+        which: i32,
+        fields: &[(u32, String)],
+    ) -> Result<DialogActionOutcome, JvmError> {
+        let (btn_id, builder_listener, already_dismissed) = match self
+            .ctx
+            .vm()
+            .arena
+            .objects
+            .get(dialog_id as usize)
+            .and_then(|o| o.native.as_ref())
+        {
+            Some(Native::AlertDialog {
+                buttons, dismissed, ..
+            }) => {
+                let Some((_, _, listener, btn_id)) = buttons.iter().find(|(w, _, _, _)| *w == which)
+                else {
+                    return Err(JvmError::Resolution(format!(
+                        "dialog {dialog_id} has no button with which={which}"
+                    )));
+                };
+                (*btn_id, *listener, *dismissed)
+            }
+            _ => {
+                return Err(JvmError::Resolution(format!(
+                    "no dialog with id {dialog_id}"
+                )));
+            }
+        };
+        if already_dismissed {
+            return Err(JvmError::Resolution(format!(
+                "dialog {dialog_id} is already dismissed"
+            )));
+        }
+
+        // Write host-supplied field values back into the EditText views.
+        {
+            let vm = self.ctx.vm();
+            for (field_id, val) in fields {
+                if let Some(Some(Native::EditText { text, .. })) = vm
+                    .arena
+                    .objects
+                    .get_mut(*field_id as usize)
+                    .map(|o| o.native.as_mut())
+                {
+                    *text = val.clone();
+                }
+            }
+            vm.captured_toasts.clear();
+        }
+
+        // Check if the extension overrode the Button's View.OnClickListener in onShow.
+        let view_listener = match self
+            .ctx
+            .vm()
+            .arena
+            .objects
+            .get(btn_id as usize)
+            .and_then(|o| o.native.as_ref())
+        {
+            Some(Native::DialogButton { on_click, .. }) => *on_click,
+            _ => None,
+        };
+
+        if let Some(vl) = view_listener {
+            self.ctx.invoke_on(
+                vl.as_obj(),
+                "onClick",
+                "(Landroid/view/View;)V",
+                &[JValue::Obj(btn_id)],
+            )?;
+        } else {
+            if let Some(bl) = builder_listener {
+                self.ctx.invoke_on(
+                    bl.as_obj(),
+                    "onClick",
+                    "(Landroid/content/DialogInterface;I)V",
+                    &[JValue::Obj(dialog_id), JValue::Int(which)],
+                )?;
+            }
+            if let Some(Some(Native::AlertDialog { dismissed, .. })) = self
+                .ctx
+                .vm()
+                .arena
+                .objects
+                .get_mut(dialog_id as usize)
+                .map(|o| o.native.as_mut())
+            {
+                *dismissed = true;
+            }
+        }
+
+        let toasts = std::mem::take(&mut self.ctx.vm().captured_toasts);
+        let dismissed = matches!(
+            self.ctx
+                .vm()
+                .arena
+                .objects
+                .get(dialog_id as usize)
+                .and_then(|o| o.native.as_ref()),
+            Some(Native::AlertDialog {
+                dismissed: true,
+                ..
+            })
+        );
+        let dialog = if dismissed {
+            None
+        } else {
+            self.read_dialog(dialog_id)
+        };
+        Ok(DialogActionOutcome {
+            dismissed,
+            dialog,
+            toasts,
+        })
+    }
+
+    fn read_dialog(&mut self, dialog_id: u32) -> Option<DialogInfo> {
+        fn is_password_input_type(input_type: i32) -> bool {
+            let cls = input_type & 0x0f;
+            let var = input_type & 0x0ff0;
+            (cls == 1 && matches!(var, 0x80 | 0x90 | 0xe0)) || (cls == 2 && var == 0x10)
+        }
+        fn collect_fields(vm: &Vm, view: JValue, out: &mut Vec<DialogField>) {
+            let JValue::Obj(id) = view else { return };
+            let Some(native) = vm.arena.objects.get(id as usize).and_then(|o| o.native.as_ref())
+            else {
+                return;
+            };
+            match native {
+                Native::EditText {
+                    text,
+                    hint,
+                    input_type,
+                    ..
+                } => out.push(DialogField {
+                    id,
+                    hint: hint.clone(),
+                    text: text.clone(),
+                    password: is_password_input_type(*input_type),
+                }),
+                Native::ViewGroup { children } => {
+                    for &c in children {
+                        collect_fields(vm, c, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let vm = self.ctx.vm();
+        let Some(Native::AlertDialog {
+            title,
+            message,
+            view,
+            buttons,
+            dismissed,
+            ..
+        }) = vm
+            .arena
+            .objects
+            .get(dialog_id as usize)
+            .and_then(|o| o.native.as_ref())
+        else {
+            return None;
+        };
+        if *dismissed {
+            return None;
+        }
+        let mut fields = Vec::new();
+        if let Some(v) = *view {
+            collect_fields(vm, v, &mut fields);
+        }
+        let buttons = buttons
+            .iter()
+            .map(|(which, text, _, _)| DialogButtonInfo {
+                which: *which,
+                text: text.clone(),
+            })
+            .collect();
+        Some(DialogInfo {
+            id: dialog_id,
+            title: title.clone(),
+            message: message.clone(),
+            fields,
+            buttons,
+        })
     }
 
     pub fn get_all_setting_definitions(&self) -> Vec<SettingDefinition> {
@@ -384,6 +723,22 @@ impl Keiyoushi {
             .ctx
             .invoke_on(src.inst, "getSupportsLatest", "()Z", &[])?;
         Ok(!v.is_zero())
+    }
+
+    /// Returns true iff the source instance implements
+    /// `eu.kanade.tachiyomi.source.ConfigurableSource` (matches Mihon's
+    /// `source is ConfigurableSource` without running `setupPreferenceScreen`).
+    // wasm:
+    pub fn is_configurable(&mut self, src: &Source) -> bool {
+        let vm = self.ctx.vm();
+        let Some(obj_class) = vm.arena.objects.get(src.inst as usize).map(|o| o.class) else {
+            return false;
+        };
+        let Ok(target) = vm.ensure_class_by_desc("Leu/kanade/tachiyomi/source/ConfigurableSource;")
+        else {
+            return false;
+        };
+        vm.is_assignable(obj_class, target).unwrap_or(false)
     }
 
     pub fn popular(&mut self, src: &Source, page: i32) -> Result<MangaPages, JvmError> {

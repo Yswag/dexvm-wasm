@@ -76,6 +76,86 @@ pub(crate) fn field_get(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
+fn class_param_desc(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
+    match payload(vm, v) {
+        Some(Native::ClassObj(ClassOrPrim::Class(cid))) => {
+            Ok(vm.str_of(vm.classes[*cid as usize].descriptor).to_string())
+        }
+        Some(Native::ClassObj(ClassOrPrim::Primitive(ch))) => Ok((*ch as char).to_string()),
+        _ => Err(npe(vm)),
+    }
+}
+
+// wasm: `Class.getConstructor(Class...)` / `Class.getDeclaredConstructor(Class...)`.
+pub(crate) fn class_get_constructor(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::ClassObj(ClassOrPrim::Class(cid))) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let cid = *cid;
+    let mut sig = String::from("(");
+    if let Some(arr) = args.get(1).copied() {
+        if !arr.is_null_ref() {
+            if let Some(Native::Array(ArrayData::Obj(items))) = payload(vm, arr) {
+                let items = items.clone();
+                for item in items {
+                    sig.push_str(&class_param_desc(vm, item)?);
+                }
+            }
+        }
+    }
+    sig.push_str(")V");
+
+    let class_desc = vm.classes[cid as usize].descriptor;
+    let mref = MethodRef {
+        name: vm.intern("<init>"),
+        sig: vm.intern(&sig),
+        ret: 0,
+        args: Vec::new(),
+        class_desc,
+    };
+    if vm.resolve_target(InvokeKind::Direct, &mref, None, 0).is_err() {
+        return Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/lang/NoSuchMethodException;",
+            format!("{}.<init>{sig}", vm.class_desc_str(cid)),
+        )));
+    }
+    alloc(
+        vm,
+        "Ljava/lang/reflect/Constructor;",
+        Native::Constructor { class: cid, sig },
+    )
+}
+
+// wasm: `Constructor.newInstance(Object...)`.
+pub(crate) fn constructor_new_instance(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::Constructor { class, sig }) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let (cid, sig) = (*class, sig.clone());
+    let obj = vm.alloc_instance(cid).map_err(nat_fatal)?;
+    let mut call_args = vec![JValue::Obj(obj)];
+    if let Some(arr) = args.get(1).copied() {
+        if !arr.is_null_ref() {
+            if let Some(Native::Array(ArrayData::Obj(items))) = payload(vm, arr) {
+                call_args.extend(items.iter().copied());
+            }
+        }
+    }
+    let class_desc = vm.classes[cid as usize].descriptor;
+    let mref = MethodRef {
+        name: vm.intern("<init>"),
+        sig: vm.intern(&sig),
+        ret: 0,
+        args: Vec::new(),
+        class_desc,
+    };
+    let target = vm
+        .resolve_target(InvokeKind::Direct, &mref, Some(obj), 0)
+        .map_err(nat_fatal)?;
+    vm.call_target(target, call_args).map_err(nat_fatal)?;
+    Ok(JValue::Obj(obj))
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!(
         "Ljava/lang/Class;",
@@ -83,6 +163,27 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
         true,
         class_get_declared_field
+    ),
+    ne!(
+        "Ljava/lang/Class;",
+        "getConstructor",
+        "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+        true,
+        class_get_constructor
+    ),
+    ne!(
+        "Ljava/lang/Class;",
+        "getDeclaredConstructor",
+        "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+        true,
+        class_get_constructor
+    ),
+    ne!(
+        "Ljava/lang/reflect/Constructor;",
+        "newInstance",
+        "([Ljava/lang/Object;)Ljava/lang/Object;",
+        true,
+        constructor_new_instance
     ),
     ne!(
         "Ljava/lang/reflect/AccessibleObject;",

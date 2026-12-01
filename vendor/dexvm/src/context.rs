@@ -54,6 +54,9 @@ pub struct SettingDefinition {
     pub default_text: Option<String>,
     /// Set-typed default value (`MultiSelectListPreference`).
     pub default_values: Vec<String>,
+    /// True when the preference has an `OnPreferenceClickListener` attached.
+    // wasm:
+    pub clickable: bool,
 }
 
 /// Errors produced while constructing a [`Context`] from bytes or a file.
@@ -278,6 +281,7 @@ impl Context {
                 visible,
                 entries,
                 entry_values,
+                on_click,
                 ..
             }) => Some(SettingDefinition {
                 key: text(vm, *key),
@@ -308,6 +312,7 @@ impl Context {
                     },
                     _ => Vec::new(),
                 },
+                clickable: on_click.is_some(),
             }),
             Some(Native::PreferenceScreen { children, title }) => Some(SettingDefinition {
                 key: None,
@@ -325,6 +330,7 @@ impl Context {
                 entry_values: Vec::new(),
                 default_text: None,
                 default_values: Vec::new(),
+                clickable: false,
             }),
             _ => None,
         }
@@ -1138,6 +1144,7 @@ mod tests {
                 visible: true,
                 entries: domain_entries,
                 entry_values: domain_values,
+                on_click: None,
             }),
         );
         let set = vm.arena.alloc(
@@ -1171,6 +1178,7 @@ mod tests {
                 visible: true,
                 entries: Vec::new(),
                 entry_values: Vec::new(),
+                on_click: None,
             }),
         );
         vm.arena.alloc(

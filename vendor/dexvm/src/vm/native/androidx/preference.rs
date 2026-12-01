@@ -211,7 +211,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "setOnPreferenceClickListener",
         "(Landroidx/preference/Preference$OnPreferenceClickListener;)V",
         true,
-        crate::vm::native::android::prefs_set
+        crate::vm::native::android::prefs_set_on_click_listener
     ),
     ne!(
         "Landroidx/preference/Preference;",
@@ -268,6 +268,20 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "(Ljava/lang/CharSequence;)V",
         true,
         crate::vm::native::android::prefs_set_summary
+    ),
+    ne!(
+        "Landroidx/preference/Preference;",
+        "<init>",
+        "(Landroid/content/Context;)V",
+        true,
+        crate::vm::native::android::prefs_obj
+    ),
+    ne!(
+        "Landroidx/preference/Preference;",
+        "setOnPreferenceClickListener",
+        "(Landroidx/preference/Preference$OnPreferenceClickListener;)V",
+        true,
+        crate::vm::native::android::prefs_set_on_click_listener
     ),
     ne!(
         "Landroidx/preference/Preference;",

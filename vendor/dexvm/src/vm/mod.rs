@@ -294,6 +294,9 @@ pub struct Vm {
     // by KeiSource filter-fetching detection) + in-memory VFS on wasm32.
     pub cache_dir_reads: u64,
     pub fs_writes: u64,
+    // wasm: headless Toast & AlertDialog capture for clickPreference / dialogAction.
+    pub captured_toasts: Vec<String>,
+    pub last_shown_dialog: Option<u32>,
     #[cfg(target_arch = "wasm32")]
     mem_fs: MemFs,
     /// Per-context Android SharedPreferences store.
@@ -364,6 +367,8 @@ impl Vm {
             cache_root: None,
             cache_dir_reads: 0,
             fs_writes: 0,
+            captured_toasts: Vec::new(),
+            last_shown_dialog: None,
             #[cfg(target_arch = "wasm32")]
             mem_fs: MemFs::new(),
             shared_preferences: HashMap::new(),
@@ -1241,6 +1246,9 @@ impl Vm {
         }
         for &m in self.monitors.keys() {
             seed(m, &mut marks, &mut stack);
+        }
+        if let Some(dlg) = self.last_shown_dialog {
+            seed(dlg, &mut marks, &mut stack);
         }
         for &e in extra {
             seed(e, &mut marks, &mut stack);

@@ -3,11 +3,16 @@ use crate::vm::native::*;
 
 pub(super) fn rangeskt_until(vm: &mut Vm, args: &[JValue]) -> R {
     let first = int_of(vm, args[0]);
-    let last = int_of(vm, args[1]).saturating_sub(1);
+    let to = int_of(vm, args[1]);
+    let (start, last) = if to == i32::MIN {
+        (1, 0)
+    } else {
+        (first, to - 1)
+    };
     alloc(
         vm,
         "Lkotlin/ranges/IntRange;",
-        Native::IntRange(first, last),
+        Native::IntRange(start, last),
     )
 }
 
@@ -269,12 +274,181 @@ pub(super) fn long_range_get_last(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(super) fn rangeskt_until_long(vm: &mut Vm, args: &[JValue]) -> R {
     let first = long_of(vm, args[0]);
-    let last = long_of(vm, args[1]).saturating_sub(1);
+    let to = long_of(vm, args[1]);
+    let (start, last) = if to == i64::MIN {
+        (1, 0)
+    } else {
+        (first, to - 1)
+    };
     alloc(
         vm,
         "Lkotlin/ranges/LongRange;",
-        Native::LongRange(first, last),
+        Native::LongRange(start, last),
     )
+}
+
+pub(super) fn rangeskt_until_char(vm: &mut Vm, args: &[JValue]) -> R {
+    let first = int_of(vm, args[0]);
+    let to = int_of(vm, args[1]);
+    let (start, last) = if to <= 0 { (1, 0) } else { (first, to - 1) };
+    alloc(
+        vm,
+        "Lkotlin/ranges/CharRange;",
+        Native::CharRange(start, last),
+    )
+}
+
+// wasm: `RangesKt.rangeUntil(Comparable, Comparable) -> OpenEndRange`
+pub(super) fn rangeskt_range_until_comparable(vm: &mut Vm, args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        Native::ComparableOpenEndRange {
+            start: args[0],
+            end_exclusive: args[1],
+        },
+    )
+}
+
+pub(super) fn rangeskt_range_until_float(vm: &mut Vm, args: &[JValue]) -> R {
+    let start = boxed(vm, "Ljava/lang/Float;", Native::FloatBox(float_of(vm, args[0])))?;
+    let end_exclusive = boxed(vm, "Ljava/lang/Float;", Native::FloatBox(float_of(vm, args[1])))?;
+    alloc(
+        vm,
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        Native::ComparableOpenEndRange {
+            start,
+            end_exclusive,
+        },
+    )
+}
+
+pub(super) fn rangeskt_range_until_double(vm: &mut Vm, args: &[JValue]) -> R {
+    let start = boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(double_of(vm, args[0])))?;
+    let end_exclusive = boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(double_of(vm, args[1])))?;
+    alloc(
+        vm,
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        Native::ComparableOpenEndRange {
+            start,
+            end_exclusive,
+        },
+    )
+}
+
+pub(super) fn open_end_range_get_start(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::ComparableOpenEndRange { start, .. }) => Ok(*start),
+        Some(Native::IntRange(f, _)) => boxed(vm, "Ljava/lang/Integer;", Native::IntBox(*f)),
+        Some(Native::LongRange(f, _)) => boxed(vm, "Ljava/lang/Long;", Native::LongBox(*f)),
+        Some(Native::CharRange(f, _)) => boxed(vm, "Ljava/lang/Character;", Native::CharBox(*f as u16)),
+        _ => Err(npe(vm)),
+    }
+}
+
+pub(super) fn open_end_range_get_end_exclusive(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::ComparableOpenEndRange { end_exclusive, .. }) => Ok(*end_exclusive),
+        Some(Native::IntRange(_, l)) => {
+            let l = *l;
+            if l == i32::MAX {
+                return Err(NatErr::Throw(vm.throwable_of(
+                    "Ljava/lang/IllegalStateException;",
+                    "Cannot return the exclusive upper bound of a range that includes MAX_VALUE.",
+                )));
+            }
+            boxed(vm, "Ljava/lang/Integer;", Native::IntBox(l + 1))
+        }
+        Some(Native::LongRange(_, l)) => {
+            let l = *l;
+            if l == i64::MAX {
+                return Err(NatErr::Throw(vm.throwable_of(
+                    "Ljava/lang/IllegalStateException;",
+                    "Cannot return the exclusive upper bound of a range that includes MAX_VALUE.",
+                )));
+            }
+            boxed(vm, "Ljava/lang/Long;", Native::LongBox(l + 1))
+        }
+        Some(Native::CharRange(_, l)) => {
+            let l = *l;
+            if l >= u16::MAX as i32 {
+                return Err(NatErr::Throw(vm.throwable_of(
+                    "Ljava/lang/IllegalStateException;",
+                    "Cannot return the exclusive upper bound of a range that includes MAX_VALUE.",
+                )));
+            }
+            boxed(vm, "Ljava/lang/Character;", Native::CharBox((l + 1) as u16))
+        }
+        _ => Err(npe(vm)),
+    }
+}
+
+pub(super) fn open_end_range_is_empty(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::ComparableOpenEndRange {
+            start,
+            end_exclusive,
+        }) => {
+            let (start, end_exclusive) = (*start, *end_exclusive);
+            let ord = java_cmp(vm, start, end_exclusive)?;
+            Ok(JValue::Int(i32::from(ord != Ordering::Less)))
+        }
+        Some(Native::IntRange(f, l)) => Ok(JValue::Int(i32::from(f > l))),
+        Some(Native::LongRange(f, l)) => Ok(JValue::Int(i32::from(f > l))),
+        Some(Native::CharRange(f, l)) => Ok(JValue::Int(i32::from(f > l))),
+        _ => Err(npe(vm)),
+    }
+}
+
+pub(super) fn open_end_range_contains(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::ComparableOpenEndRange {
+            start,
+            end_exclusive,
+        }) => {
+            let (start, end_exclusive) = (*start, *end_exclusive);
+            let value = args[1];
+            let ge_start = java_cmp(vm, value, start)? != Ordering::Less;
+            let lt_end = if ge_start {
+                java_cmp(vm, value, end_exclusive)? == Ordering::Less
+            } else {
+                false
+            };
+            Ok(JValue::Int(i32::from(ge_start && lt_end)))
+        }
+        Some(Native::IntRange(f, l)) => {
+            let (f, l) = (*f, *l);
+            let v = int_of(vm, args[1]);
+            Ok(JValue::Int(i32::from(v >= f && v <= l)))
+        }
+        Some(Native::LongRange(f, l)) => {
+            let (f, l) = (*f, *l);
+            let v = long_of(vm, args[1]);
+            Ok(JValue::Int(i32::from(v >= f && v <= l)))
+        }
+        Some(Native::CharRange(f, l)) => {
+            let (f, l) = (*f, *l);
+            let v = int_of(vm, args[1]);
+            Ok(JValue::Int(i32::from(v >= f && v <= l)))
+        }
+        _ => Err(npe(vm)),
+    }
+}
+
+pub(super) fn long_range_get_end_inclusive(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::LongRange(_, l)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let l = *l;
+    boxed(vm, "Ljava/lang/Long;", Native::LongBox(l))
+}
+
+pub(super) fn char_range_get_end_inclusive(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::CharRange(_, l)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let l = *l;
+    boxed(vm, "Ljava/lang/Character;", Native::CharBox(l as u16))
 }
 
 pub(super) fn rangeskt_random(vm: &mut Vm, args: &[JValue]) -> R {
@@ -554,5 +728,293 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "()C",
         true,
         char_iterator_next_char
+    ),
+    // wasm: Kotlin 1.9+ `..<` (`rangeUntil`) and `OpenEndRange` / `ComparableOpenEndRange`
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "rangeUntil",
+        "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Lkotlin/ranges/OpenEndRange;",
+        false,
+        rangeskt_range_until_comparable
+    ),
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "rangeUntil",
+        "(II)Lkotlin/ranges/IntRange;",
+        false,
+        rangeskt_until
+    ),
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "rangeUntil",
+        "(JJ)Lkotlin/ranges/LongRange;",
+        false,
+        rangeskt_until_long
+    ),
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "rangeUntil",
+        "(CC)Lkotlin/ranges/CharRange;",
+        false,
+        rangeskt_until_char
+    ),
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "until",
+        "(CC)Lkotlin/ranges/CharRange;",
+        false,
+        rangeskt_until_char
+    ),
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "rangeUntil",
+        "(FF)Lkotlin/ranges/OpenEndRange;",
+        false,
+        rangeskt_range_until_float
+    ),
+    ne!(
+        "Lkotlin/ranges/RangesKt;",
+        "rangeUntil",
+        "(DD)Lkotlin/ranges/OpenEndRange;",
+        false,
+        rangeskt_range_until_double
+    ),
+    ne!(
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        "getStart",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        "contains",
+        "(Ljava/lang/Comparable;)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        "isEmpty",
+        "()Z",
+        true,
+        open_end_range_is_empty
+    ),
+    ne!(
+        "Lkotlin/ranges/OpenEndRange;",
+        "getStart",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/OpenEndRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/OpenEndRange;",
+        "contains",
+        "(Ljava/lang/Comparable;)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/OpenEndRange;",
+        "isEmpty",
+        "()Z",
+        true,
+        open_end_range_is_empty
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "contains",
+        "(I)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "contains",
+        "(Ljava/lang/Comparable;)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "isEmpty",
+        "()Z",
+        true,
+        open_end_range_is_empty
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "getStart",
+        "()Ljava/lang/Integer;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "getStart",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "getEndInclusive",
+        "()Ljava/lang/Integer;",
+        true,
+        progression_get_end_inclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/IntRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Integer;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "contains",
+        "(J)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "contains",
+        "(Ljava/lang/Comparable;)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "isEmpty",
+        "()Z",
+        true,
+        open_end_range_is_empty
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "getStart",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "getStart",
+        "()Ljava/lang/Long;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "getEndInclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        long_range_get_end_inclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "getEndInclusive",
+        "()Ljava/lang/Long;",
+        true,
+        long_range_get_end_inclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/LongRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Long;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "contains",
+        "(C)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "contains",
+        "(Ljava/lang/Comparable;)Z",
+        true,
+        open_end_range_contains
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "isEmpty",
+        "()Z",
+        true,
+        open_end_range_is_empty
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "getStart",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "getStart",
+        "()Ljava/lang/Character;",
+        true,
+        open_end_range_get_start
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "getEndInclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        char_range_get_end_inclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "getEndInclusive",
+        "()Ljava/lang/Character;",
+        true,
+        char_range_get_end_inclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Comparable;",
+        true,
+        open_end_range_get_end_exclusive
+    ),
+    ne!(
+        "Lkotlin/ranges/CharRange;",
+        "getEndExclusive",
+        "()Ljava/lang/Character;",
+        true,
+        open_end_range_get_end_exclusive
     ),
 ];

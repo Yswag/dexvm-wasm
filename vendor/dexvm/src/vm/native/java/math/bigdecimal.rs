@@ -370,6 +370,13 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ),
     ne!(
         "Ljava/math/BigDecimal;",
+        "compareTo",
+        "(Ljava/lang/Object;)I",
+        true,
+        bigdecimal_compare_to
+    ),
+    ne!(
+        "Ljava/math/BigDecimal;",
         "toPlainString",
         "()Ljava/lang/String;",
         true,

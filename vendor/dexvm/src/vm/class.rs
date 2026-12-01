@@ -179,6 +179,12 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         ACC_PUBLIC
     ),
+    shim!(
+        "Ljava/lang/reflect/Constructor;",
+        Some("Ljava/lang/reflect/AccessibleObject;"),
+        &[],
+        ACC_PUBLIC
+    ),
     // mihon extension host API (keiyoushi/Tachiyomi extension entry points)
     #[cfg(feature = "tachiyomi")]
     shim!(
@@ -2000,7 +2006,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlin/ranges/IntRange;",
         Some("Lkotlin/ranges/IntProgression;"),
-        &[],
+        &["Lkotlin/ranges/ClosedRange;", "Lkotlin/ranges/OpenEndRange;"],
         0
     ),
     shim!(
@@ -2994,7 +3000,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlin/ranges/CharRange;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Lkotlin/ranges/ClosedRange;", "Lkotlin/ranges/OpenEndRange;"],
         0
     ),
     #[cfg(feature = "kotlin")]
@@ -3015,7 +3021,14 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlin/ranges/LongRange;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Lkotlin/ranges/ClosedRange;", "Lkotlin/ranges/OpenEndRange;"],
+        0
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/ranges/ComparableOpenEndRange;",
+        Some("Ljava/lang/Object;"),
+        &["Lkotlin/ranges/OpenEndRange;"],
         0
     ),
     #[cfg(feature = "kotlin")]
@@ -5143,9 +5156,38 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         0
     ),
     shim!("Landroid/view/Window;", Some("Ljava/lang/Object;"), &[], 0),
-    shim!("Landroid/app/Dialog;", Some("Ljava/lang/Object;"), &[], 0),
+    shim!(
+        "Landroid/app/Dialog;",
+        Some("Ljava/lang/Object;"),
+        &["Landroid/content/DialogInterface;"],
+        0
+    ),
+    shim!(
+        "Landroid/app/AlertDialog;",
+        Some("Landroid/app/Dialog;"),
+        &["Landroid/content/DialogInterface;"],
+        0
+    ),
+    shim!(
+        "Landroid/app/AlertDialog$Builder;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
     shim!(
         "Landroid/content/DialogInterface;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Landroid/content/DialogInterface$OnClickListener;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Landroid/content/DialogInterface$OnShowListener;",
         None,
         &[],
         ACC_INTERFACE | ACC_ABSTRACT
@@ -5161,6 +5203,44 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         None,
         &[],
         ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Landroid/view/View$OnClickListener;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Landroidx/preference/Preference$OnPreferenceClickListener;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Landroid/widget/LinearLayout;",
+        Some("Landroid/view/ViewGroup;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Landroid/text/SpannableStringBuilder;",
+        Some("Ljava/lang/Object;"),
+        &["Landroid/text/Editable;", "Ljava/lang/CharSequence;"],
+        0
+    ),
+    shim!(
+        "Landroid/util/DisplayMetrics;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [],
+        fields = [
+            ("density", "F"),
+            ("scaledDensity", "F"),
+            ("densityDpi", "I"),
+            ("widthPixels", "I"),
+            ("heightPixels", "I"),
+        ]
     ),
     shim!(
         "Landroid/app/Application$ActivityLifecycleCallbacks;",

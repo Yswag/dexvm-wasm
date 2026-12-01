@@ -544,8 +544,19 @@ pub(crate) fn prefs_obj(vm: &mut Vm, args: &[JValue]) -> R {
                 visible: true,
                 entries: Vec::new(),
                 entry_values: Vec::new(),
+                on_click: None,
             }
         });
+    Ok(JValue::Null)
+}
+
+// wasm: Preference.setOnPreferenceClickListener(listener)
+pub(crate) fn prefs_set_on_click_listener(vm: &mut Vm, args: &[JValue]) -> R {
+    let listener = args.get(1).copied().filter(|v| !v.is_null_ref());
+    let Some(Native::Preference { on_click, .. }) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    *on_click = listener;
     Ok(JValue::Null)
 }
 
@@ -1279,12 +1290,20 @@ fn measure_spec_make(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 /// `Toast.makeText(Context, CharSequence, int) -> Toast`.
-fn toast_make_text(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Landroid/widget/Toast;", Native::Opaque)
+fn toast_make_text(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = args
+        .get(1)
+        .copied()
+        .map(|v| charseq_to_string(vm, v))
+        .unwrap_or_default();
+    alloc(vm, "Landroid/widget/Toast;", Native::Toast(text))
 }
 
-fn toast_show(_vm: &mut Vm, _args: &[JValue]) -> R {
-    log::warn!("Toast.show is a no-op on the headless host");
+fn toast_show(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(Native::Toast(text)) = payload(vm, args[0]) {
+        let msg = text.clone();
+        vm.captured_toasts.push(msg);
+    }
     Ok(JValue::Null)
 }
 
@@ -1828,7 +1847,374 @@ fn resources_system(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 fn resources_display_metrics(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Landroid/util/DisplayMetrics;", Native::Opaque)
+    let cid = vm
+        .ensure_class_by_desc("Landroid/util/DisplayMetrics;")
+        .map_err(nat_fatal)?;
+    let id = vm.alloc_instance(cid).map_err(nat_fatal)?;
+    vm.instance_field_set(id, "density", JValue::Float(1.0));
+    vm.instance_field_set(id, "scaledDensity", JValue::Float(1.0));
+    vm.instance_field_set(id, "densityDpi", JValue::Int(160));
+    vm.instance_field_set(id, "widthPixels", JValue::Int(1080));
+    vm.instance_field_set(id, "heightPixels", JValue::Int(1920));
+    Ok(JValue::Obj(id))
+}
+
+// ---------------------------------------------------------------------------
+// Headless Android View / EditText / LinearLayout / AlertDialog / Editable
+// ---------------------------------------------------------------------------
+
+fn charseq_to_string(vm: &mut Vm, v: JValue) -> String {
+    if v.is_null_ref() {
+        return String::new();
+    }
+    if let Some(s) = vm.str_of_jvalue(v) {
+        return s;
+    }
+    if let Ok(res) = vm.invoke_virtual_args(v, "toString", "()Ljava/lang/String;", Vec::new()) {
+        if let Some(s) = vm.str_of_jvalue(res) {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn linear_layout_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let JValue::Obj(id) = args[0] else {
+        return Err(npe(vm));
+    };
+    vm.arena.objects[id as usize].native = Some(Native::ViewGroup {
+        children: Vec::new(),
+    });
+    Ok(JValue::Null)
+}
+
+fn view_group_add_view(vm: &mut Vm, args: &[JValue]) -> R {
+    let child = args[1];
+    let Some(Native::ViewGroup { children }) = payload_mut(vm, args[0]) else {
+        return Ok(JValue::Null);
+    };
+    children.push(child);
+    Ok(JValue::Null)
+}
+
+fn view_group_get_child_count(vm: &mut Vm, args: &[JValue]) -> R {
+    let n = match payload(vm, args[0]) {
+        Some(Native::ViewGroup { children }) => children.len() as i32,
+        _ => 0,
+    };
+    Ok(JValue::Int(n))
+}
+
+fn view_group_get_child_at(vm: &mut Vm, args: &[JValue]) -> R {
+    let idx = int_of(vm, args[1]);
+    let v = match payload(vm, args[0]) {
+        Some(Native::ViewGroup { children }) if idx >= 0 => {
+            children.get(idx as usize).copied().unwrap_or(JValue::Null)
+        }
+        _ => JValue::Null,
+    };
+    Ok(v)
+}
+
+fn view_request_focus(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Int(1))
+}
+
+fn view_set_on_click_listener(vm: &mut Vm, args: &[JValue]) -> R {
+    let listener = args.get(1).copied().filter(|v| !v.is_null_ref());
+    match payload_mut(vm, args[0]) {
+        Some(Native::DialogButton { on_click, .. }) | Some(Native::EditText { on_click, .. }) => {
+            *on_click = listener;
+        }
+        _ => {}
+    }
+    Ok(JValue::Null)
+}
+
+fn edit_text_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let JValue::Obj(id) = args[0] else {
+        return Err(npe(vm));
+    };
+    vm.arena.objects[id as usize].native = Some(Native::EditText {
+        text: String::new(),
+        hint: String::new(),
+        input_type: 1, // TYPE_CLASS_TEXT
+        on_click: None,
+    });
+    Ok(JValue::Null)
+}
+
+fn text_view_set_text(vm: &mut Vm, args: &[JValue]) -> R {
+    let val = charseq_to_string(vm, args[1]);
+    match payload_mut(vm, args[0]) {
+        Some(Native::EditText { text, .. }) | Some(Native::DialogButton { text, .. }) => {
+            *text = val;
+        }
+        _ => {}
+    }
+    Ok(JValue::Null)
+}
+
+fn text_view_set_hint(vm: &mut Vm, args: &[JValue]) -> R {
+    let val = charseq_to_string(vm, args[1]);
+    if let Some(Native::EditText { hint, .. }) = payload_mut(vm, args[0]) {
+        *hint = val;
+    }
+    Ok(JValue::Null)
+}
+
+fn text_view_set_input_type(vm: &mut Vm, args: &[JValue]) -> R {
+    let val = int_of(vm, args[1]);
+    if let Some(Native::EditText { input_type, .. }) = payload_mut(vm, args[0]) {
+        *input_type = val;
+    }
+    Ok(JValue::Null)
+}
+
+fn text_view_get_text(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = match payload(vm, args[0]) {
+        Some(Native::EditText { text, .. }) | Some(Native::DialogButton { text, .. }) => {
+            text.clone()
+        }
+        _ => String::new(),
+    };
+    alloc(vm, "Landroid/text/SpannableStringBuilder;", Native::Str(s))
+}
+
+fn text_view_get_hint(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = match payload(vm, args[0]) {
+        Some(Native::EditText { hint, .. }) => hint.clone(),
+        _ => String::new(),
+    };
+    Ok(new_str(vm, &s))
+}
+
+fn text_view_get_input_type(vm: &mut Vm, args: &[JValue]) -> R {
+    let t = match payload(vm, args[0]) {
+        Some(Native::EditText { input_type, .. }) => *input_type,
+        _ => 1,
+    };
+    Ok(JValue::Int(t))
+}
+
+fn editable_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = match payload(vm, args[0]) {
+        Some(Native::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    Ok(new_str(vm, &s))
+}
+
+fn editable_length(vm: &mut Vm, args: &[JValue]) -> R {
+    let len = match payload(vm, args[0]) {
+        Some(Native::Str(s)) => u16len(s) as i32,
+        _ => 0,
+    };
+    Ok(JValue::Int(len))
+}
+
+fn editable_char_at(vm: &mut Vm, args: &[JValue]) -> R {
+    let idx = int_of(vm, args[1]);
+    let s = match payload(vm, args[0]) {
+        Some(Native::Str(s)) => u16(s),
+        _ => Vec::new(),
+    };
+    let Some(&ch) = usize::try_from(idx).ok().and_then(|i| s.get(i)) else {
+        return Err(ioobe(vm, idx));
+    };
+    Ok(JValue::Int(i32::from(ch)))
+}
+
+fn editable_sub_sequence(vm: &mut Vm, args: &[JValue]) -> R {
+    let start = int_of(vm, args[1]);
+    let end = int_of(vm, args[2]);
+    let s = match payload(vm, args[0]) {
+        Some(Native::Str(s)) => u16(s),
+        _ => Vec::new(),
+    };
+    let (Ok(st), Ok(en)) = (usize::try_from(start), usize::try_from(end)) else {
+        return Err(ioobe(vm, start));
+    };
+    if st > en || en > s.len() {
+        return Err(ioobe(vm, end));
+    }
+    Ok(new_str(vm, &u16str(&s[st..en])))
+}
+
+fn alert_dialog_builder_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let JValue::Obj(id) = args[0] else {
+        return Err(npe(vm));
+    };
+    vm.arena.objects[id as usize].native = Some(Native::AlertDialogBuilder {
+        title: None,
+        message: None,
+        view: None,
+        buttons: Vec::new(),
+    });
+    Ok(JValue::Null)
+}
+
+fn alert_dialog_builder_set_title(vm: &mut Vm, args: &[JValue]) -> R {
+    let val = charseq_to_string(vm, args[1]);
+    if let Some(Native::AlertDialogBuilder { title, .. }) = payload_mut(vm, args[0]) {
+        *title = Some(val);
+    }
+    Ok(args[0])
+}
+
+fn alert_dialog_builder_set_message(vm: &mut Vm, args: &[JValue]) -> R {
+    let val = charseq_to_string(vm, args[1]);
+    if let Some(Native::AlertDialogBuilder { message, .. }) = payload_mut(vm, args[0]) {
+        *message = Some(val);
+    }
+    Ok(args[0])
+}
+
+fn alert_dialog_builder_set_view(vm: &mut Vm, args: &[JValue]) -> R {
+    let v = args[1];
+    if let Some(Native::AlertDialogBuilder { view, .. }) = payload_mut(vm, args[0]) {
+        *view = if v.is_null_ref() { None } else { Some(v) };
+    }
+    Ok(args[0])
+}
+
+fn alert_dialog_builder_set_button(vm: &mut Vm, args: &[JValue], which: i32) -> R {
+    let text = charseq_to_string(vm, args[1]);
+    let listener = args.get(2).copied().filter(|v| !v.is_null_ref());
+    if let Some(Native::AlertDialogBuilder { buttons, .. }) = payload_mut(vm, args[0]) {
+        if let Some(slot) = buttons.iter_mut().find(|(w, _, _)| *w == which) {
+            *slot = (which, text, listener);
+        } else {
+            buttons.push((which, text, listener));
+        }
+    }
+    Ok(args[0])
+}
+
+fn alert_dialog_builder_set_positive(vm: &mut Vm, args: &[JValue]) -> R {
+    alert_dialog_builder_set_button(vm, args, -1)
+}
+
+fn alert_dialog_builder_set_negative(vm: &mut Vm, args: &[JValue]) -> R {
+    alert_dialog_builder_set_button(vm, args, -2)
+}
+
+fn alert_dialog_builder_set_neutral(vm: &mut Vm, args: &[JValue]) -> R {
+    alert_dialog_builder_set_button(vm, args, -3)
+}
+
+fn alert_dialog_builder_noop_self(_vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(args[0])
+}
+
+fn alert_dialog_builder_create(vm: &mut Vm, args: &[JValue]) -> R {
+    let (title, message, view, raw_buttons) = match payload(vm, args[0]) {
+        Some(Native::AlertDialogBuilder {
+            title,
+            message,
+            view,
+            buttons,
+        }) => (title.clone(), message.clone(), *view, buttons.clone()),
+        _ => return Err(npe(vm)),
+    };
+    let dlg_cid = vm
+        .ensure_class_by_desc("Landroid/app/AlertDialog;")
+        .map_err(nat_fatal)?;
+    let dlg_id = vm.arena.alloc(dlg_cid, Vec::new(), None);
+    let btn_cid = vm
+        .ensure_class_by_desc("Landroid/widget/Button;")
+        .map_err(nat_fatal)?;
+    let mut buttons = Vec::with_capacity(raw_buttons.len());
+    for (which, text, listener) in raw_buttons {
+        let btn_id = vm.arena.alloc(
+            btn_cid,
+            Vec::new(),
+            Some(Native::DialogButton {
+                dialog: dlg_id,
+                which,
+                text: text.clone(),
+                on_click: None,
+            }),
+        );
+        buttons.push((which, text, listener, btn_id));
+    }
+    vm.arena.objects[dlg_id as usize].native = Some(Native::AlertDialog {
+        title,
+        message,
+        view,
+        buttons,
+        on_show: None,
+        shown: false,
+        dismissed: false,
+    });
+    Ok(JValue::Obj(dlg_id))
+}
+
+fn alert_dialog_builder_show(vm: &mut Vm, args: &[JValue]) -> R {
+    let dlg = alert_dialog_builder_create(vm, args)?;
+    dialog_show(vm, &[dlg])?;
+    Ok(dlg)
+}
+
+fn dialog_set_on_show_listener(vm: &mut Vm, args: &[JValue]) -> R {
+    let listener = args.get(1).copied().filter(|v| !v.is_null_ref());
+    if let Some(Native::AlertDialog { on_show, .. }) = payload_mut(vm, args[0]) {
+        *on_show = listener;
+    }
+    Ok(JValue::Null)
+}
+
+fn dialog_get_window(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(vm, "Landroid/view/Window;", Native::Opaque)
+}
+
+fn dialog_show(vm: &mut Vm, args: &[JValue]) -> R {
+    let JValue::Obj(dlg_id) = args[0] else {
+        return Err(npe(vm));
+    };
+    let on_show = match payload_mut(vm, args[0]) {
+        Some(Native::AlertDialog {
+            shown,
+            dismissed,
+            on_show,
+            ..
+        }) => {
+            *shown = true;
+            *dismissed = false;
+            *on_show
+        }
+        _ => None,
+    };
+    vm.last_shown_dialog = Some(dlg_id);
+    if let Some(listener) = on_show {
+        vm.invoke_virtual_args(
+            listener,
+            "onShow",
+            "(Landroid/content/DialogInterface;)V",
+            vec![JValue::Obj(dlg_id)],
+        )
+        .map_err(nat_fatal)?;
+    }
+    Ok(JValue::Null)
+}
+
+fn dialog_dismiss(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(Native::AlertDialog { dismissed, .. }) = payload_mut(vm, args[0]) {
+        *dismissed = true;
+    }
+    Ok(JValue::Null)
+}
+
+fn alert_dialog_get_button(vm: &mut Vm, args: &[JValue]) -> R {
+    let want = int_of(vm, args[1]);
+    let btn_id = match payload(vm, args[0]) {
+        Some(Native::AlertDialog { buttons, .. }) => buttons
+            .iter()
+            .find(|(w, _, _, _)| *w == want)
+            .map(|(_, _, _, id)| *id),
+        _ => None,
+    };
+    Ok(btn_id.map(JValue::Obj).unwrap_or(JValue::Null))
 }
 
 // ---------------------------------------------------------------------------
@@ -2246,7 +2632,7 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "setHint",
         "(Ljava/lang/CharSequence;)V",
         true,
-        ui_noop
+        text_view_set_hint
     ),
     ne!(
         "Landroid/widget/TextView;",
@@ -2260,7 +2646,7 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "setInputType",
         "(I)V",
         true,
-        ui_noop
+        text_view_set_input_type
     ),
     ne!(
         "Landroid/widget/TextView;",
@@ -2332,14 +2718,14 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "getChildCount",
         "()I",
         true,
-        ui_zero
+        view_group_get_child_count
     ),
     ne!(
         "Landroid/view/ViewGroup;",
         "getChildAt",
         "(I)Landroid/view/View;",
         true,
-        ui_null
+        view_group_get_child_at
     ),
     ne!(
         "Landroid/view/ViewGroup$LayoutParams;",
@@ -3432,6 +3818,308 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "(Ljava/lang/CharSequence;IILandroid/text/TextPaint;I)Landroid/text/StaticLayout$Builder;",
         false,
         static_layout_builder_obtain_cs
+    ),
+    // ---- wasm: headless Context / View / EditText / LinearLayout / AlertDialog / Editable ----
+    ne!(
+        "Landroid/content/Context;",
+        "getResources",
+        "()Landroid/content/res/Resources;",
+        true,
+        resources_system
+    ),
+    ne!(
+        "Landroid/content/ContextWrapper;",
+        "getResources",
+        "()Landroid/content/res/Resources;",
+        true,
+        resources_system
+    ),
+    ne!(
+        "Landroid/view/View;",
+        "setPadding",
+        "(IIII)V",
+        true,
+        ui_noop
+    ),
+    ne!(
+        "Landroid/view/View;",
+        "setLayoutParams",
+        "(Landroid/view/ViewGroup$LayoutParams;)V",
+        true,
+        ui_noop
+    ),
+    ne!(
+        "Landroid/view/View;",
+        "requestFocus",
+        "()Z",
+        true,
+        view_request_focus
+    ),
+    ne!(
+        "Landroid/view/View;",
+        "setOnClickListener",
+        "(Landroid/view/View$OnClickListener;)V",
+        true,
+        view_set_on_click_listener
+    ),
+    ne!(
+        "Landroid/view/ViewGroup;",
+        "addView",
+        "(Landroid/view/View;)V",
+        true,
+        view_group_add_view
+    ),
+    ne!(
+        "Landroid/view/ViewGroup;",
+        "addView",
+        "(Landroid/view/View;I)V",
+        true,
+        view_group_add_view
+    ),
+    ne!(
+        "Landroid/view/ViewGroup;",
+        "addView",
+        "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",
+        true,
+        view_group_add_view
+    ),
+    ne!(
+        "Landroid/widget/LinearLayout;",
+        "<init>",
+        "(Landroid/content/Context;)V",
+        true,
+        linear_layout_init
+    ),
+    ne!(
+        "Landroid/widget/LinearLayout;",
+        "setOrientation",
+        "(I)V",
+        true,
+        ui_noop
+    ),
+    ne!(
+        "Landroid/widget/EditText;",
+        "<init>",
+        "(Landroid/content/Context;)V",
+        true,
+        edit_text_init
+    ),
+    ne!(
+        "Landroid/widget/EditText;",
+        "getText",
+        "()Landroid/text/Editable;",
+        true,
+        text_view_get_text
+    ),
+    ne!(
+        "Landroid/widget/TextView;",
+        "setText",
+        "(Ljava/lang/CharSequence;)V",
+        true,
+        text_view_set_text
+    ),
+    ne!(
+        "Landroid/widget/TextView;",
+        "getText",
+        "()Ljava/lang/CharSequence;",
+        true,
+        text_view_get_text
+    ),
+    ne!(
+        "Landroid/widget/TextView;",
+        "getHint",
+        "()Ljava/lang/CharSequence;",
+        true,
+        text_view_get_hint
+    ),
+    ne!(
+        "Landroid/widget/TextView;",
+        "getInputType",
+        "()I",
+        true,
+        text_view_get_input_type
+    ),
+    ne!(
+        "Landroid/text/SpannableStringBuilder;",
+        "toString",
+        "()Ljava/lang/String;",
+        true,
+        editable_to_string
+    ),
+    ne!(
+        "Landroid/text/SpannableStringBuilder;",
+        "length",
+        "()I",
+        true,
+        editable_length
+    ),
+    ne!(
+        "Landroid/text/SpannableStringBuilder;",
+        "charAt",
+        "(I)C",
+        true,
+        editable_char_at
+    ),
+    ne!(
+        "Landroid/text/SpannableStringBuilder;",
+        "subSequence",
+        "(II)Ljava/lang/CharSequence;",
+        true,
+        editable_sub_sequence
+    ),
+    ne!(
+        "Landroid/text/Editable;",
+        "toString",
+        "()Ljava/lang/String;",
+        true,
+        editable_to_string
+    ),
+    ne!(
+        "Landroid/text/Editable;",
+        "length",
+        "()I",
+        true,
+        editable_length
+    ),
+    ne!(
+        "Landroid/text/Editable;",
+        "charAt",
+        "(I)C",
+        true,
+        editable_char_at
+    ),
+    ne!(
+        "Landroid/text/Editable;",
+        "subSequence",
+        "(II)Ljava/lang/CharSequence;",
+        true,
+        editable_sub_sequence
+    ),
+    ne!(
+        "Landroid/view/Window;",
+        "setSoftInputMode",
+        "(I)V",
+        true,
+        ui_noop
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "<init>",
+        "(Landroid/content/Context;)V",
+        true,
+        alert_dialog_builder_init
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "<init>",
+        "(Landroid/content/Context;I)V",
+        true,
+        alert_dialog_builder_init
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setTitle",
+        "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_set_title
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setMessage",
+        "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_set_message
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setView",
+        "(Landroid/view/View;)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_set_view
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setPositiveButton",
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_set_positive
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setNegativeButton",
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_set_negative
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setNeutralButton",
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_set_neutral
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "setCancelable",
+        "(Z)Landroid/app/AlertDialog$Builder;",
+        true,
+        alert_dialog_builder_noop_self
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "create",
+        "()Landroid/app/AlertDialog;",
+        true,
+        alert_dialog_builder_create
+    ),
+    ne!(
+        "Landroid/app/AlertDialog$Builder;",
+        "show",
+        "()Landroid/app/AlertDialog;",
+        true,
+        alert_dialog_builder_show
+    ),
+    ne!(
+        "Landroid/app/Dialog;",
+        "setOnShowListener",
+        "(Landroid/content/DialogInterface$OnShowListener;)V",
+        true,
+        dialog_set_on_show_listener
+    ),
+    ne!(
+        "Landroid/app/Dialog;",
+        "getWindow",
+        "()Landroid/view/Window;",
+        true,
+        dialog_get_window
+    ),
+    ne!(
+        "Landroid/app/Dialog;",
+        "show",
+        "()V",
+        true,
+        dialog_show
+    ),
+    ne!(
+        "Landroid/app/Dialog;",
+        "dismiss",
+        "()V",
+        true,
+        dialog_dismiss
+    ),
+    ne!(
+        "Landroid/app/Dialog;",
+        "cancel",
+        "()V",
+        true,
+        dialog_dismiss
+    ),
+    ne!(
+        "Landroid/app/AlertDialog;",
+        "getButton",
+        "(I)Landroid/widget/Button;",
+        true,
+        alert_dialog_get_button
     ),
 ];
 

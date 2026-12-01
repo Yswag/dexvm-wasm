@@ -44,6 +44,7 @@ function buildDex({
   extraProtos = [],
   extraFields = [],
   extraMethods = [],
+  probeIfaces = [],
   probeFields = () => [],
   probeExtraMethods = () => [],
   customGetName = ({ sIdx }) => ({ regs: 2, ins: 1, outs: 0, insns: [0x001a, sIdx('ProbeSource'), 0x0011] }),
@@ -69,6 +70,7 @@ function buildDex({
   const autoStrings = [
     ...extraStrings,
     ...extraTypes,
+    ...probeIfaces,
     ...extraProtos.map(([s]) => s),
     ...extraFields.flatMap(([c, t, n]) => [c, t, n]),
     ...extraMethods.map(([, , , n]) => n),
@@ -94,6 +96,7 @@ function buildDex({
     ...new Set([
       ...baseTypes,
       ...extraTypes,
+      ...probeIfaces,
       ...extraFields.flatMap(([c, t]) => [c, t]),
     ]),
   ].sort((a, b) => sIdx(a) - sIdx(b));
@@ -296,6 +299,15 @@ function buildDex({
       prev = m.idx;
     }
   }
+  let ifaceOff = 0;
+  if (probeIfaces.length) {
+    align4();
+    const b = Buffer.alloc(4 + probeIfaces.length * 2);
+    b.writeUInt32LE(probeIfaces.length, 0);
+    probeIfaces.forEach((iface, idx) => b.writeUInt16LE(tIdx(iface), 4 + idx * 2));
+    ifaceOff = push(b);
+  }
+
   const classDataOff = push(Buffer.from(cdBytes));
   align4();
   const mapOff = cursor;
@@ -350,7 +362,7 @@ function buildDex({
   dex.writeUInt32LE(tIdx('Ltest/ProbeSource;'), classDefsOff);
   dex.writeUInt32LE(1, classDefsOff + 4);
   dex.writeUInt32LE(tIdx('Leu/kanade/tachiyomi/source/online/HttpSource;'), classDefsOff + 8);
-  dex.writeUInt32LE(0, classDefsOff + 12);
+  dex.writeUInt32LE(ifaceOff, classDefsOff + 12);
   dex.writeUInt32LE(0xffffffff, classDefsOff + 16);
   dex.writeUInt32LE(0, classDefsOff + 20);
   dex.writeUInt32LE(classDataOff, classDefsOff + 24);
@@ -911,6 +923,78 @@ test('preferences: 5x repeated calls on GoDa and MangaDex are deeply equal, non-
     assert.equal(other.length, 1);
     assertAllKindsPresent(other);
     assert.deepEqual(vm.call('preferences', { handle, sourceId: sid0 }), first);
+    vm.call('close', { handle });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. sources[].configurable reflects `source is ConfigurableSource` without
+//    invoking setupPreferenceScreen.
+// ---------------------------------------------------------------------------
+test('sources[].configurable reflects ConfigurableSource interface without running setupPreferenceScreen', async () => {
+  const vm = await createDexvm({ wasmBytes, http: () => '{}' });
+
+  // Real fixtures: configurable vs non-configurable
+  const fixtureCases = [
+    ['tachiyomi-zh.baozimhorg-v1.6.39.apk', true],
+    ['tachiyomi-all.mangadex-v1.6.5.apk', true],
+    ['tachiyomi-en.mangapill-v1.6.1.apk', false],
+    ['tachiyomi-en.comickfan-v1.6.4.apk', false],
+  ];
+  for (const [name, want] of fixtureCases) {
+    const apk = fs.readFileSync(path.join(FIXTURES, name));
+    const { handle } = vm.call('open', { apkBase64: apk.toString('base64') });
+    const srcs = vm.call('sources', { handle });
+    assert.ok(srcs.length > 0);
+    for (const s of srcs) {
+      assert.equal(s.configurable, want, `${name} (${s.name}) expected configurable=${want}`);
+    }
+    vm.call('close', { handle });
+  }
+
+  // Synthetic ConfigurableSource whose setupPreferenceScreen throws if ever called:
+  // `sources` must report configurable=true without throwing.
+  {
+    const dex = buildDex({
+      extraStrings: ['setupPreferenceScreen must not be called'],
+      extraTypes: ['Landroidx/preference/PreferenceScreen;', 'Ljava/lang/RuntimeException;'],
+      extraProtos: [
+        ['VL', 'V', ['Landroidx/preference/PreferenceScreen;']],
+        ['VL', 'V', ['Ljava/lang/String;']],
+      ],
+      extraMethods: [
+        ['Ltest/ProbeSource;', 'V', ['Landroidx/preference/PreferenceScreen;'], 'setupPreferenceScreen'],
+        ['Ljava/lang/RuntimeException;', 'V', ['Ljava/lang/String;'], '<init>'],
+      ],
+      probeIfaces: ['Leu/kanade/tachiyomi/source/ConfigurableSource;'],
+      probeExtraMethods: ({ sIdx, tIdx, mIdx }) => [
+        {
+          idx: mIdx('Ltest/ProbeSource;', 'setupPreferenceScreen'),
+          regs: 4,
+          ins: 2,
+          outs: 2,
+          insns: [
+            0x0022, tIdx('Ljava/lang/RuntimeException;'),
+            0x011a, sIdx('setupPreferenceScreen must not be called'),
+            0x2070, mIdx('Ljava/lang/RuntimeException;', '<init>'), 0x0010,
+            0x0027,
+          ],
+        },
+      ],
+    });
+    const { handle } = vm.call('open', { apkBase64: dex.toString('base64') });
+    const srcs = vm.call('sources', { handle });
+    assert.equal(srcs[0].configurable, true);
+    assert.throws(() => vm.call('preferences', { handle, sourceId: srcs[0].id }), /must not be called/);
+    vm.call('close', { handle });
+  }
+
+  // Plain HttpSource (does not implement ConfigurableSource): configurable=false
+  {
+    const dex = buildDex({});
+    const { handle } = vm.call('open', { apkBase64: dex.toString('base64') });
+    const srcs = vm.call('sources', { handle });
+    assert.equal(srcs[0].configurable, false);
     vm.call('close', { handle });
   }
 });

@@ -460,6 +460,27 @@ locks in these behaviors without requiring an external APK.
   job isolation, (c) `Job.join()` inline execution, and (d) `Job.cancel()`
   removal (4/4 passing; 21/21 total unit tests).
 
+### `async` / `awaitAll` HTTP concurrency (2026-12-01)
+
+* **Sequential execution only**: `BuildersKt.async$default` runs each coroutine
+  block eagerly and synchronously inline, so patterns like
+  `(2..totalPages).map { async { chapterPage(mid, it) } }.awaitAll()` (e.g.
+  `zh.xipimanhua` fetching multi-page chapter lists) send requests one by one
+  rather than concurrently.
+* **Architectural reason**:
+  1. `host.http` is a synchronous single-request wasm32-wasip1 import (backed by
+     sync XHR in Web Workers / `execFileSync` in Node) with no JSPI or
+     multi-threading, so a single worker thread cannot issue concurrent sync
+     HTTP calls.
+  2. OkHttp application/network interceptors (including `RateLimitInterceptor`,
+     which enforces `permits` via `Thread.sleep` inside the chain) execute
+     synchronously on the Rust call stack without suspending at I/O boundaries.
+* **What parallel `async` would require**: either JSPI async-import suspension
+  on the host runtime, or a breaking ABI extension (`host.httpBatch` backed by
+  parallel host `fetch` + `SharedArrayBuffer`/`Atomics`) combined with true
+  coroutine suspension at the `OkHttp` network layer and cooperative
+  `RateLimitInterceptor` permit scheduling.
+
 ### Inverse gap scan (2026-11-12)
 
 Instead of copying Suwayomi's `AndroidCompat` class list, the corpus was

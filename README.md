@@ -141,6 +141,8 @@ Other `fd_*` return `EBADF`; `path_*` return `ENOSYS`.
 | `imageRequest` | `sourceId`, `page` | `{ url, method, headers }` |
 | `fetchImage` | `sourceId`, `page` | `{ url, bytes, mime, base64 }` |
 | `preferences` | `sourceId` | `SettingsNode[]` |
+| `clickPreference` | `sourceId`, `key` | `{ dialog?, toasts: string[] }` |
+| `dialogAction` | `dialogId`, `which`, `fields?` | `{ dismissed: boolean, dialog?, toasts: string[] }` |
 | `setPreference` | `sourceId`, `key`, `value` | `{ file, key }` |
 | `exportPrefs` | — | `{ "<prefs file>": { key: value } }` |
 | `runPending` | `maxJobs?` | `{ ran, remaining, nextDueMs? }` |
@@ -149,7 +151,7 @@ Other `fd_*` return `EBADF`; `path_*` return `ENOSYS`.
 
 ```ts
 type Source = { id: string; name: string; lang: string; baseUrl: string;
-                supportsLatest: boolean; nsfw: null };
+                supportsLatest: boolean; configurable: boolean; nsfw: null };
 type Manga = { title: string; author: string; artist: string; description: string;
                genre: string; status: number; thumbnailUrl: string; url: string;
                memo?: string };

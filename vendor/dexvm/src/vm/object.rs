@@ -452,10 +452,50 @@ pub enum Native {
         visible: bool,
         entries: Vec<JValue>,
         entry_values: Vec<JValue>,
+        // wasm: OnPreferenceClickListener installed via setOnPreferenceClickListener.
+        on_click: Option<JValue>,
     },
     PreferenceScreen {
         children: Vec<JValue>,
         title: Option<JValue>,
+    },
+    // wasm: Reflection constructor handle from Class.getConstructor / getDeclaredConstructor.
+    Constructor {
+        class: u32,
+        sig: String,
+    },
+    // wasm: Headless Android UI primitives for clickable Preference AlertDialogs & Toasts.
+    Toast(String),
+    ViewGroup {
+        children: Vec<JValue>,
+    },
+    EditText {
+        text: String,
+        hint: String,
+        input_type: i32,
+        on_click: Option<JValue>,
+    },
+    DialogButton {
+        dialog: u32,
+        which: i32,
+        text: String,
+        on_click: Option<JValue>,
+    },
+    AlertDialogBuilder {
+        title: Option<String>,
+        message: Option<String>,
+        view: Option<JValue>,
+        buttons: Vec<(i32, String, Option<JValue>)>,
+    },
+    AlertDialog {
+        title: Option<String>,
+        message: Option<String>,
+        view: Option<JValue>,
+        /// `(which, text, builder_listener, button_view_obj_id)`
+        buttons: Vec<(i32, String, Option<JValue>, u32)>,
+        on_show: Option<JValue>,
+        shown: bool,
+        dismissed: bool,
     },
     /// android.graphics.Bitmap: ARGB 32-bit pixel buffer.
     Bitmap {
@@ -759,6 +799,12 @@ pub enum Native {
     CharRange(i32, i32),
     /// kotlin.ranges.LongRange (first, last).
     LongRange(i64, i64),
+    /// kotlin.ranges.ComparableOpenEndRange (start, endExclusive).
+    // wasm:
+    ComparableOpenEndRange {
+        start: JValue,
+        end_exclusive: JValue,
+    },
     /// kotlin.text.HexFormat (and its Builder — the builder mutates the
     /// same state until `build()` snapshots it).
     HexFormat(HexFormatState),
@@ -1028,6 +1074,13 @@ impl Native {
                 push(Some(a), out);
                 push(Some(b), out);
             }
+            Native::ComparableOpenEndRange {
+                start,
+                end_exclusive,
+            } => {
+                push(Some(start), out);
+                push(Some(end_exclusive), out);
+            }
             Native::HexFormat(_) => {}
             Native::HexFormatBytesBuilder(parent) => push(Some(parent), out),
             Native::Triple(a, b, c) => {
@@ -1147,6 +1200,7 @@ impl Native {
                 default_value,
                 entries,
                 entry_values,
+                on_click,
                 ..
             } => {
                 push(key.as_ref(), out);
@@ -1155,10 +1209,39 @@ impl Native {
                 push(Some(default_value), out);
                 push_all(entries, out);
                 push_all(entry_values, out);
+                push(on_click.as_ref(), out);
             }
             Native::PreferenceScreen { children, title } => {
                 push_all(children, out);
                 push(title.as_ref(), out);
+            }
+            Native::Constructor { .. } | Native::Toast(_) => {}
+            Native::ViewGroup { children } => push_all(children, out),
+            Native::EditText { on_click, .. } => push(on_click.as_ref(), out),
+            Native::DialogButton {
+                dialog, on_click, ..
+            } => {
+                out.push(*dialog);
+                push(on_click.as_ref(), out);
+            }
+            Native::AlertDialogBuilder { view, buttons, .. } => {
+                push(view.as_ref(), out);
+                for (_, _, listener) in buttons {
+                    push(listener.as_ref(), out);
+                }
+            }
+            Native::AlertDialog {
+                view,
+                buttons,
+                on_show,
+                ..
+            } => {
+                push(view.as_ref(), out);
+                for (_, _, listener, btn_id) in buttons {
+                    push(listener.as_ref(), out);
+                    out.push(*btn_id);
+                }
+                push(on_show.as_ref(), out);
             }
             Native::Canvas { bitmap, .. } => out.push(*bitmap),
             Native::JsonObj(pairs) => {

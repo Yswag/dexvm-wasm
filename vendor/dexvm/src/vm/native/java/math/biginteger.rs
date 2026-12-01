@@ -522,6 +522,13 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ),
     ne!(
         "Ljava/math/BigInteger;",
+        "compareTo",
+        "(Ljava/lang/Object;)I",
+        true,
+        biginteger_compare_to
+    ),
+    ne!(
+        "Ljava/math/BigInteger;",
         "equals",
         "(Ljava/lang/Object;)Z",
         true,

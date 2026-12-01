@@ -1,8 +1,8 @@
 //! Engine registry + the `op` table.
 
 use dexvm::keiyoushi::{
-    Chapter, FilterDef, FilterKind, FilterState, FilterValue, HttpData, HttpResp, Keiyoushi, Manga,
-    PageRef, SortState, Source,
+    Chapter, DialogInfo, FilterDef, FilterKind, FilterState, FilterValue, HttpData, HttpResp,
+    Keiyoushi, Manga, PageRef, SortState, Source,
 };
 use dexvm::vm::error::JvmError;
 use dexvm::vm::object::{Native, PreferenceValue};
@@ -20,6 +20,7 @@ fn err(kind: &str, msg: impl Into<String>) -> Value {
 struct Engine {
     k: Keiyoushi,
     sources: Option<Vec<Source>>,
+    pref_screens: HashMap<i64, u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -614,7 +615,7 @@ fn setting_json(k: &mut Keiyoushi, d: &dexvm::context::SettingDefinition) -> Val
         },
         JValue::Null => Value::Null,
     };
-    json!({
+    let mut obj = json!({
         "key": d.key,
         "title": d.title,
         "summary": d.summary,
@@ -627,6 +628,28 @@ fn setting_json(k: &mut Keiyoushi, d: &dexvm::context::SettingDefinition) -> Val
         "defaultText": d.default_text,
         "defaultValues": d.default_values,
         "children": d.children.iter().map(|c| setting_json(k, c)).collect::<Vec<_>>(),
+    });
+    if d.clickable {
+        obj["clickable"] = json!(true);
+    }
+    obj
+}
+
+fn dialog_json(d: &DialogInfo) -> Value {
+    json!({
+        "id": d.id.to_string(),
+        "title": d.title,
+        "message": d.message,
+        "fields": d.fields.iter().map(|f| json!({
+            "id": f.id.to_string(),
+            "hint": f.hint,
+            "text": f.text,
+            "password": f.password,
+        })).collect::<Vec<_>>(),
+        "buttons": d.buttons.iter().map(|b| json!({
+            "which": b.which,
+            "text": b.text,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -757,6 +780,8 @@ pub fn dispatch(op: &str, req: &Value) -> R<Value> {
                 "imageRequest" => with_engine(h, |e| op_image_request(e, req)),
                 "fetchImage" => with_engine(h, |e| op_fetch_image(e, req)),
                 "preferences" => with_engine(h, |e| op_preferences(e, req)),
+                "clickPreference" => with_engine(h, |e| op_click_preference(e, req)),
+                "dialogAction" => with_engine(h, |e| op_dialog_action(e, req)),
                 "setPreference" => with_engine(h, |e| op_set_preference(e, req)),
                 "exportPrefs" => with_engine(h, |e| op_export_prefs(e)),
                 "runPending" => with_engine(h, |e| op_run_pending(e, req)),
@@ -880,7 +905,7 @@ fn op_open(req: &Value) -> R<Value> {    use base64::Engine as _;
 
     let handle = ENGINES.with(|e| {
         let mut v = e.borrow_mut();
-        v.push(Some(Engine { k, sources: None }));
+        v.push(Some(Engine { k, sources: None, pref_screens: HashMap::new() }));
         (v.len() - 1) as u32
     });
 
@@ -894,6 +919,7 @@ fn sources_json(k: &mut Keiyoushi, srcs: &[Source]) -> Value {
         let name = k.source_name(src).unwrap_or_default();
         let lang = k.source_lang(src).unwrap_or_default();
         let supports_latest = k.supports_latest(src).unwrap_or(false);
+        let configurable = k.is_configurable(src);
         let base_url = k
             .ctx()
             .invoke_on(src.inst(), "getBaseUrl", "()Ljava/lang/String;", &[])
@@ -908,6 +934,7 @@ fn sources_json(k: &mut Keiyoushi, srcs: &[Source]) -> Value {
             "lang": lang,
             "baseUrl": base_url,
             "supportsLatest": supports_latest,
+            "configurable": configurable,
             "nsfw": Value::Null,
         }));
     }
@@ -1129,16 +1156,84 @@ fn op_fetch_image(e: &mut Engine, req: &Value) -> R<Value> {
 fn op_preferences(e: &mut Engine, req: &Value) -> R<Value> {
     let id = id_arg(req);
     let src = source_by_id(e, id)?;
-    match e.k.preference_definitions(&src) {
-        Ok(defs) => {
+    if !e.k.has_preference_screen(&src) {
+        return Ok(Value::Array(Vec::new()));
+    }
+    match e.k.preference_screen(&src) {
+        Ok((screen_id, defs)) => {
+            e.pref_screens.insert(id, screen_id);
             let mut out = Vec::new();
             for d in &defs {
                 out.push(setting_json(&mut e.k, d));
             }
             Ok(Value::Array(out))
         }
-        // Sources without ConfigurableSource simply declare nothing.
-        Err(JvmError::Resolution(_)) => Ok(Value::Array(Vec::new())),
+        Err(er) => Err(java_err(&mut e.k, er)),
+    }
+}
+
+fn op_click_preference(e: &mut Engine, req: &Value) -> R<Value> {
+    let id = id_arg(req);
+    let key = req
+        .get("key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| err("bad_args", "missing \"key\""))?
+        .to_string();
+    let src = source_by_id(e, id)?;
+    let screen_id = match e.pref_screens.get(&id).copied() {
+        Some(sid) => sid,
+        None => {
+            let (sid, _) = e
+                .k
+                .preference_screen(&src)
+                .map_err(|er| java_err(&mut e.k, er))?;
+            e.pref_screens.insert(id, sid);
+            sid
+        }
+    };
+    match e.k.click_preference(screen_id, &key) {
+        Ok(outcome) => {
+            let mut out = json!({ "toasts": outcome.toasts });
+            if let Some(dlg) = &outcome.dialog {
+                out["dialog"] = dialog_json(dlg);
+            }
+            Ok(out)
+        }
+        Err(er) => Err(java_err(&mut e.k, er)),
+    }
+}
+
+fn op_dialog_action(e: &mut Engine, req: &Value) -> R<Value> {
+    let dialog_id = match req.get("dialogId") {
+        Some(Value::String(s)) => s.parse::<u32>().ok(),
+        Some(v) => v.as_u64().map(|n| n as u32),
+        None => None,
+    }
+    .ok_or_else(|| err("bad_args", "missing or invalid \"dialogId\""))?;
+    let which = req
+        .get("which")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| err("bad_args", "missing \"which\""))? as i32;
+    let mut fields = Vec::new();
+    if let Some(obj) = req.get("fields").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Ok(fid) = k.parse::<u32>() {
+                let text = v.as_str().unwrap_or_default().to_string();
+                fields.push((fid, text));
+            }
+        }
+    }
+    match e.k.dialog_action(dialog_id, which, &fields) {
+        Ok(outcome) => {
+            let mut out = json!({
+                "dismissed": outcome.dismissed,
+                "toasts": outcome.toasts,
+            });
+            if let Some(dlg) = &outcome.dialog {
+                out["dialog"] = dialog_json(dlg);
+            }
+            Ok(out)
+        }
         Err(er) => Err(java_err(&mut e.k, er)),
     }
 }
