@@ -6,7 +6,6 @@ use crate::vm::native::okhttp::resp_body_bytes;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256, Sha512};
-use std::io::Write as _;
 
 // ---- okio.ByteString: an immutable byte sequence, backed by a plain byte array ----
 
@@ -121,8 +120,9 @@ pub(crate) fn okio_source_file(vm: &mut Vm, args: &[JValue]) -> R {
         vm,
         &Permission::Filesystem(FilesystemPermission::ReadPath(path.clone())),
     )?;
-    let bytes =
-        std::fs::read(&path).map_err(|_| fnf(vm, format!("{path} (No such file or directory)")))?;
+    let bytes = vm
+        .fs_read(&path)
+        .map_err(|_| fnf(vm, format!("{path} (No such file or directory)")))?;
     alloc(
         vm,
         "Lokio/BufferedSource;",
@@ -241,12 +241,7 @@ pub(crate) fn okio_sink_file(vm: &mut Vm, args: &[JValue]) -> R {
         &Permission::Filesystem(FilesystemPermission::WritePath(path.clone())),
     )?;
     let append = args.get(1).is_some_and(|v| int_of(vm, *v) != 0);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(!append)
-        .append(append)
-        .open(&path)
+    vm.fs_open_write(&path, !append, append)
         .map_err(|e| fnf(vm, e.to_string()))?;
     alloc(
         vm,
@@ -322,12 +317,7 @@ fn flush_sink(vm: &mut Vm, sink: JValue) -> Result<(), NatErr> {
         vm,
         &Permission::Filesystem(FilesystemPermission::WritePath(path.clone())),
     )?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| fnf(vm, e.to_string()))?;
-    file.write_all(&pending[start..])
+    vm.fs_append(&path, &pending[start..])
         .map_err(|e| ioe(vm, e.to_string()))?;
     if let Some(Native::OkioSink { flushed, .. }) = payload_mut(vm, sink) {
         *flushed = pending.len();

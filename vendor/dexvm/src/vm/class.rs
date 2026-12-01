@@ -846,8 +846,22 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "android")]
     shim!(
-        "Landroidx/preference/PreferenceScreen;",
+        "Landroidx/preference/PreferenceGroup;",
         Some("Landroidx/preference/Preference;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "android")]
+    shim!(
+        "Landroidx/preference/PreferenceCategory;",
+        Some("Landroidx/preference/PreferenceGroup;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "android")]
+    shim!(
+        "Landroidx/preference/PreferenceScreen;",
+        Some("Landroidx/preference/PreferenceGroup;"),
         &[],
         0
     ),

@@ -529,7 +529,7 @@ pub(crate) fn prefs_obj(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let desc = vm.str_of(vm.classes[vm.arena.objects[this as usize].class as usize].descriptor);
     vm.arena.objects[this as usize].native =
-        Some(if desc == "Landroidx/preference/PreferenceScreen;" {
+        Some(if desc == "Landroidx/preference/PreferenceScreen;" || desc == "Landroidx/preference/PreferenceCategory;" || desc == "Landroidx/preference/PreferenceGroup;" {
             Native::PreferenceScreen {
                 children: Vec::new(),
                 title: None,
@@ -907,11 +907,7 @@ fn check_file_write(vm: &mut Vm, path: &str) -> Result<(), NatErr> {
 pub(crate) fn file_output_stream_init(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[1])?;
     check_file_write(vm, &path)?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
+    vm.fs_open_write(&path, true, false)
         .map_err(|e| fnf(vm, e.to_string()))?;
     let JValue::Obj(id) = args[0] else {
         return Err(npe(vm));
@@ -941,12 +937,7 @@ pub(crate) fn file_output_stream_flush(vm: &mut Vm, args: &[JValue]) -> R {
         return Ok(JValue::Null);
     }
     check_file_write(vm, &path)?;
-    use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .map_err(|e| fnf(vm, e.to_string()))?;
-    file.write_all(&pending[start..])
+    vm.fs_append(&path, &pending[start..])
         .map_err(|e| ioe(vm, e.to_string()))?;
     if let Some(Native::OkioSink { flushed, .. }) = payload_mut(vm, args[0]) {
         *flushed = pending.len();
@@ -967,12 +958,11 @@ pub(crate) fn file_output_stream_close(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn file_list_files(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    let Ok(entries) = std::fs::read_dir(&path) else {
+    let Some(entries) = vm.fs_list_files(&path) else {
         return Ok(JValue::Null);
     };
     let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path().to_string_lossy().into_owned();
+    for p in entries {
         items.push(alloc(vm, "Ljava/io/File;", Native::File { path: p })?);
     }
     alloc_arr(vm, "Ljava/io/File;", items.len(), move || {
@@ -984,16 +974,14 @@ pub(crate) fn file_list_files(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn file_mkdirs(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_write(vm, &path)?;
-    Ok(JValue::Int(i32::from(
-        std::fs::create_dir_all(&path).is_ok(),
-    )))
+    Ok(JValue::Int(i32::from(vm.fs_mkdirs(&path))))
 }
 
 /// `File.exists() -> boolean`: real filesystem check.
 pub(crate) fn file_exists(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    Ok(JValue::Int(i32::from(std::fs::metadata(&path).is_ok())))
+    Ok(JValue::Int(i32::from(vm.fs_exists(&path))))
 }
 
 /// `File.lastModified() -> long`: real mtime in epoch millis (0 when the
@@ -1001,55 +989,34 @@ pub(crate) fn file_exists(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn file_last_modified(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    let millis = std::fs::metadata(&path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| {
-            t.duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        })
-        .unwrap_or(0);
-    Ok(JValue::Long(millis))
+    Ok(JValue::Long(vm.fs_last_modified(&path)))
 }
 
 /// `File.length() -> long`: real size in bytes (0 when missing).
 pub(crate) fn file_length(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    Ok(JValue::Long(len as i64))
+    Ok(JValue::Long(vm.fs_length(&path)))
 }
 
 /// `File.isDirectory() -> boolean`: real check.
 pub(crate) fn file_is_directory(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    Ok(JValue::Int(i32::from(
-        std::fs::metadata(&path)
-            .map(|m| m.is_dir())
-            .unwrap_or(false),
-    )))
+    Ok(JValue::Int(i32::from(vm.fs_is_dir(&path))))
 }
 
 pub(crate) fn file_is_file(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    Ok(JValue::Int(i32::from(
-        std::fs::metadata(path).is_ok_and(|m| m.is_file()),
-    )))
+    Ok(JValue::Int(i32::from(vm.fs_is_file(&path))))
 }
 
 pub(crate) fn file_create_new_file(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_write(vm, &path)?;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(_) => Ok(JValue::Int(1)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(JValue::Int(0)),
+    match vm.fs_create_new_file(&path) {
+        Ok(created) => Ok(JValue::Int(i32::from(created))),
         Err(e) => Err(fnf(vm, e.to_string())),
     }
 }
@@ -1058,11 +1025,7 @@ pub(crate) fn file_create_new_file(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn file_delete(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_write(vm, &path)?;
-    Ok(JValue::Int(i32::from(
-        std::fs::remove_file(&path)
-            .or_else(|_| std::fs::remove_dir(&path))
-            .is_ok(),
-    )))
+    Ok(JValue::Int(i32::from(vm.fs_delete(&path))))
 }
 
 /// `File.getAbsolutePath() -> String` / `File.getPath()`: the real path.
@@ -1086,8 +1049,8 @@ pub(crate) fn file_get_absolute_path(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn file_get_canonical_path(vm: &mut Vm, args: &[JValue]) -> R {
     let path = file_path(vm, args[0])?;
     check_file_read(vm, &path)?;
-    let canonical = std::fs::canonicalize(&path).map_err(|e| ioe(vm, e.to_string()))?;
-    Ok(new_str(vm, &canonical.to_string_lossy()))
+    let canonical = vm.fs_canonicalize(&path).map_err(|e| ioe(vm, e.to_string()))?;
+    Ok(new_str(vm, &canonical))
 }
 
 pub(crate) fn file_get_name(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1128,7 +1091,7 @@ pub(crate) fn file_create_temp_file(vm: &mut Vm, args: &[JValue]) -> R {
     let suffix = jstr(vm, args[1]).unwrap_or_default();
     let dir = file_path(vm, args[2])?;
     check_file_write(vm, &dir)?;
-    let path = match tempfile_in(&dir, &prefix, &suffix) {
+    let path = match vm.fs_create_temp_file(&dir, &prefix, &suffix) {
         Ok(p) => p,
         Err(_) => return Err(fnf(vm, "createTempFile failed")),
     };
@@ -1140,9 +1103,9 @@ pub(crate) fn file_create_temp_file(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn file_create_temp_file_default_dir(vm: &mut Vm, args: &[JValue]) -> R {
     let prefix = jstr(vm, args[0]).unwrap_or_default();
     let suffix = jstr(vm, args[1]).unwrap_or_default();
-    let dir = std::env::temp_dir().to_string_lossy().into_owned();
+    let dir = Vm::default_temp_dir();
     check_file_write(vm, &dir)?;
-    let path = match tempfile_in(&dir, &prefix, &suffix) {
+    let path = match vm.fs_create_temp_file(&dir, &prefix, &suffix) {
         Ok(p) => p,
         Err(_) => return Err(fnf(vm, "createTempFile failed")),
     };
@@ -1155,18 +1118,7 @@ pub(crate) fn file_rename_to(vm: &mut Vm, args: &[JValue]) -> R {
     let to = file_path(vm, args[1])?;
     check_file_write(vm, &from)?;
     check_file_write(vm, &to)?;
-    Ok(JValue::Int(i32::from(std::fs::rename(&from, &to).is_ok())))
-}
-
-fn tempfile_in(dir: &str, prefix: &str, suffix: &str) -> std::io::Result<String> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-    std::fs::create_dir_all(dir)?;
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = dir.trim_end_matches('/');
-    let path = format!("{base}/{prefix}dexvm{}-{}{}", std::process::id(), n, suffix);
-    std::fs::write(&path, [])?;
-    Ok(path)
+    Ok(JValue::Int(i32::from(vm.fs_rename(&from, &to))))
 }
 
 /// `kotlin.io.FilesKt.resolve(File, String) -> File`: real path join.

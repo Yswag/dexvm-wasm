@@ -237,6 +237,55 @@ pub fn run_pending_jobs(vm: &mut Vm, max_jobs: Option<usize>) -> (usize, usize, 
     (ran, remaining, next_due_ms)
 }
 
+/// Runs currently-due detached jobs that were enqueued at or after `start_idx`
+/// without touching earlier unrelated jobs. Returns `(ran, all_succeeded)`.
+// wasm: used by KeiSource filter fetching to synchronously complete the
+// background `fetchFilterData()` job spawned by `getFilterList()`.
+pub fn run_pending_jobs_from(vm: &mut Vm, start_idx: usize) -> (usize, bool) {
+    let mut ran = 0usize;
+    let mut all_ok = true;
+    let mut deferred = Vec::new();
+
+    while vm.pending_jobs.len() > start_idx {
+        let now_ms = Vm::monotonic_ms();
+        let Some(rel_pos) = vm.pending_jobs[start_idx..]
+            .iter()
+            .position(|j| j.due_at_ms <= now_ms)
+        else {
+            break;
+        };
+        let pos = start_idx + rel_pos;
+        let mut job = vm.pending_jobs.remove(pos);
+        let job_id = job.job_obj;
+        vm.job_states.insert(job_id, crate::vm::JobState::Running);
+        ran += 1;
+
+        match execute_pending_step(vm, &mut job, true) {
+            Ok(true) => {
+                // Suspended via delay(); re-queue for later without blocking here.
+                if vm.job_states.get(&job_id) != Some(&crate::vm::JobState::Cancelled) {
+                    vm.job_states.insert(job_id, crate::vm::JobState::Pending);
+                    deferred.push(job);
+                }
+            }
+            Ok(false) => {
+                if vm.job_states.get(&job_id) != Some(&crate::vm::JobState::Cancelled) {
+                    vm.job_states.insert(job_id, crate::vm::JobState::Completed);
+                }
+            }
+            Err(e) => {
+                all_ok = false;
+                let desc = format_jvm_error(vm, &e);
+                log::warn!("dexvm pending job failed: {desc}");
+                vm.job_states.insert(job_id, crate::vm::JobState::Completed);
+            }
+        }
+    }
+
+    vm.pending_jobs.extend(deferred);
+    (ran, all_ok)
+}
+
 pub(crate) fn coroutines_launch_default(vm: &mut Vm, args: &[JValue]) -> R {
     // wasm: structured concurrency scopes (`coroutineScope { launch {} }`,
     // `supervisorScope`, `withContext`) run inline; detached launches

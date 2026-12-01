@@ -31,6 +31,9 @@ pub use crate::vm::native::keiyoushi::{HttpData, HttpResp};
 /// A live engine: one extension dex plus the host bridge.
 pub struct Keiyoushi {
     ctx: Context,
+    // wasm: per-source cached JsonElement for direct KeiSource filter fetching
+    // (`supportsFilterFetching` / `fetchFilterData()` / `getFilterList(JsonElement?)`).
+    filter_data_cache: HashMap<i64, JValue>,
 }
 
 /// A source instance (arena id stable for the context lifetime).
@@ -131,6 +134,7 @@ impl Keiyoushi {
     pub fn new(data: &[u8]) -> Result<Self, ContextError> {
         Ok(Keiyoushi {
             ctx: Context::new_with(data, SandboxOptions::allow_all())?,
+            filter_data_cache: HashMap::new(),
         })
     }
 
@@ -146,6 +150,7 @@ impl Keiyoushi {
     pub fn new_with_libraries(data: &[u8], libraries: &[&[u8]]) -> Result<Self, ContextError> {
         Ok(Keiyoushi {
             ctx: Context::new_with_libraries(data, libraries, SandboxOptions::allow_all())?,
+            filter_data_cache: HashMap::new(),
         })
     }
 
@@ -207,13 +212,13 @@ impl Keiyoushi {
             let cid = vm.ensure_class_by_desc("Landroid/content/Context;")?;
             vm.alloc_instance(cid)?
         };
-        if let Ok(_screen) = self.ctx.invoke_on(
+        if let Ok(screen) = self.ctx.invoke_on(
             src.inst,
             "createPreferenceScreen",
             "(Landroid/content/Context;)Landroidx/preference/PreferenceScreen;",
             &[JValue::Obj(ctx_inst)],
         ) {
-            return Ok(self.get_all_setting_definitions());
+            return Ok(self.ctx.setting_definitions_for_screen(screen));
         }
         let screen = {
             let vm = self.vm();
@@ -233,7 +238,7 @@ impl Keiyoushi {
             "(Landroidx/preference/PreferenceScreen;)V",
             &[JValue::Obj(screen)],
         )?;
-        Ok(self.get_all_setting_definitions())
+        Ok(self.ctx.setting_definitions_for_screen(JValue::Obj(screen)))
     }
 
     pub fn get_all_setting_definitions(&self) -> Vec<SettingDefinition> {
@@ -688,13 +693,111 @@ impl Keiyoushi {
     }
 
     pub fn filters(&mut self, src: &Source) -> Result<Vec<FilterDef>, JvmError> {
-        let flist = self.ctx.invoke_on(
-            src.inst,
-            "getFilterList",
-            "()Leu/kanade/tachiyomi/source/model/FilterList;",
-            &[],
-        )?;
+        let flist = self.obtain_filter_list(src)?;
         self.read_filters(flist)
+    }
+
+    /// Obtains the extension's `FilterList` following both the classic
+    /// `HttpSource.getFilterList()` and the `KeiSource` filter-fetching flow:
+    /// - When 0-arg `getFilterList()` is in DEX (including R8-minified
+    ///   `KeiSource` extensions), invokes it; if it returns a `FilterList` and
+    ///   spawns a background filter-fetch job (`GlobalScope.launch` ->
+    ///   `fetchFilterData()` + `writeFilterCache()`), executes that job inline
+    ///   and re-invokes `getFilterList()` so the populated filters are returned
+    ///   immediately and cached in the VM's cache dir for the lifetime of the
+    ///   handle.
+    /// - When only the 1-arg `getFilterList(JsonElement?)` is in DEX
+    ///   (unminified / direct `KeiSource` subclasses), checks
+    ///   `getSupportsFilterFetching()Z`, runs suspend `fetchFilterData()` once
+    ///   per source (cached in `filter_data_cache`), and passes the resulting
+    ///   `JsonElement` (or `null` when disabled / failed) to
+    ///   `getFilterList(JsonElement?)`.
+    // wasm:
+    fn obtain_filter_list(&mut self, src: &Source) -> Result<JValue, JvmError> {
+        const GET_FILTER_LIST_0: &str = "()Leu/kanade/tachiyomi/source/model/FilterList;";
+        const GET_FILTER_LIST_1: &str =
+            "(Lkotlinx/serialization/json/JsonElement;)Leu/kanade/tachiyomi/source/model/FilterList;";
+        const SUPPORTS_FETCH: &str = "()Z";
+        const FETCH_FILTER_DATA: &str = "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;";
+
+        if !self.has_dex_method(src, "getFilterList", GET_FILTER_LIST_0)
+            && self.has_dex_method(src, "getFilterList", GET_FILTER_LIST_1)
+        {
+            let supports = if self.has_dex_method(src, "getSupportsFilterFetching", SUPPORTS_FETCH) {
+                match self
+                    .ctx
+                    .invoke_on(src.inst, "getSupportsFilterFetching", SUPPORTS_FETCH, &[])
+                {
+                    Ok(v) => v.as_int() != 0,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            let data = if supports {
+                let sid = self.source_id(src).unwrap_or(-1);
+                if let Some(&cached) = self.filter_data_cache.get(&sid) {
+                    cached
+                } else {
+                    match self.suspend_cont().and_then(|cont| {
+                        self.ctx.invoke_on(
+                            src.inst,
+                            "fetchFilterData",
+                            FETCH_FILTER_DATA,
+                            &[cont],
+                        )
+                    }) {
+                        Ok(val) => {
+                            self.filter_data_cache.insert(sid, val);
+                            val
+                        }
+                        Err(e) => {
+                            let desc = self.describe_error(&e);
+                            log::warn!("dexvm fetchFilterData failed: {desc}");
+                            JValue::Null
+                        }
+                    }
+                }
+            } else {
+                JValue::Null
+            };
+
+            return self
+                .ctx
+                .invoke_on(src.inst, "getFilterList", GET_FILTER_LIST_1, &[data]);
+        }
+
+        let (pending_before, cache_reads_before, fs_writes_before) = {
+            let vm = self.ctx.vm();
+            (vm.pending_jobs.len(), vm.cache_dir_reads, vm.fs_writes)
+        };
+        let flist = self
+            .ctx
+            .invoke_on(src.inst, "getFilterList", GET_FILTER_LIST_0, &[])?;
+
+        let is_filter_list = matches!(self.ctx.vm().payload_of(flist), Some(Native::SFilterList(_)));
+        let spawned = self.ctx.vm().pending_jobs.len() > pending_before;
+        if is_filter_list && spawned {
+            let cache_touched = self.ctx.vm().cache_dir_reads > cache_reads_before;
+            let (ran, all_ok) =
+                crate::vm::native::kotlinx::coroutines::run_pending_jobs_from(
+                    self.ctx.vm(),
+                    pending_before,
+                );
+            if ran > 0 {
+                let wrote_cache = self.ctx.vm().fs_writes > fs_writes_before;
+                if wrote_cache || (!cache_touched && all_ok) {
+                    return self.ctx.invoke_on(
+                        src.inst,
+                        "getFilterList",
+                        GET_FILTER_LIST_0,
+                        &[],
+                    );
+                }
+            }
+        }
+        Ok(flist)
     }
 }
 
@@ -1192,19 +1295,15 @@ impl Keiyoushi {
     }
 
     // wasm: follow Mihon UI — obtain the extension's real FilterList via
-    // getFilterList() and mutate the host-supplied states onto those actual
+    // obtain_filter_list() (which handles both classic and KeiSource filter
+    // fetching + caching) and mutate the host-supplied states onto those actual
     // subclass instances so `is XxxFilter` / `filterIsInstance<T>()` work.
     fn build_filter_list(
         &mut self,
         src: &Source,
         states: &[FilterState],
     ) -> Result<JValue, JvmError> {
-        let flist = match self.ctx.invoke_on(
-            src.inst,
-            "getFilterList",
-            "()Leu/kanade/tachiyomi/source/model/FilterList;",
-            &[],
-        ) {
+        let flist = match self.obtain_filter_list(src) {
             Ok(v) if matches!(self.ctx.vm().payload_of(v), Some(Native::SFilterList(_))) => v,
             Ok(_) | Err(JvmError::Resolution(_)) => {
                 let cid = self.ctx.vm().ensure_class_by_desc(FILTER_LIST)?;

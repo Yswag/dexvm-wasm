@@ -44,7 +44,7 @@ pub struct SettingDefinition {
     pub visible: bool,
     pub children: Vec<SettingDefinition>,
     /// Dotted class name of the AndroidX preference, e.g.
-    /// `androidx.preference.ListPreference` (None for preference screens).
+    /// `androidx.preference.ListPreference` or `androidx.preference.PreferenceScreen`.
     pub kind: Option<String>,
     /// `ListPreference` entry display names.
     pub entries: Vec<String>,
@@ -252,9 +252,7 @@ impl Context {
         self.vm.perms.revoke(p);
     }
 
-    /// Returns all AndroidX preference definitions currently materialized by
-    /// the extension, including nested preference screens.
-    pub fn get_all_setting_definitions(&self) -> Vec<SettingDefinition> {
+    fn walk_setting_definition(vm: &Vm, v: JValue) -> Option<SettingDefinition> {
         fn text(vm: &Vm, v: Option<JValue>) -> Option<String> {
             let JValue::Obj(id) = v? else { return None };
             match vm
@@ -267,66 +265,84 @@ impl Context {
                 _ => None,
             }
         }
-        fn walk(vm: &Vm, v: JValue) -> Option<SettingDefinition> {
-            let id = v.as_obj() as usize;
-            match vm.arena.objects.get(id).and_then(|o| o.native.as_ref()) {
-                Some(Native::Preference {
-                    key,
-                    title,
-                    summary,
-                    default_value,
-                    enabled,
-                    visible,
-                    entries,
-                    entry_values,
-                    ..
-                }) => Some(SettingDefinition {
-                    key: text(vm, *key),
-                    title: text(vm, *title),
-                    summary: text(vm, *summary),
-                    default_value: *default_value,
-                    enabled: *enabled,
-                    visible: *visible,
-                    children: Vec::new(),
-                    kind: vm.arena.objects.get(id).map(|o| vm.class_desc_str(o.class)),
-                    entries: entries.iter().filter_map(|e| text(vm, Some(*e))).collect(),
-                    entry_values: entry_values
-                        .iter()
-                        .filter_map(|e| text(vm, Some(*e)))
-                        .collect(),
-                    default_text: text(vm, Some(*default_value)),
-                    default_values: match default_value {
-                        JValue::Obj(id) => match vm
-                            .arena
-                            .objects
-                            .get(*id as usize)
-                            .and_then(|o| o.native.as_ref())
-                        {
-                            Some(Native::Set(items)) => {
-                                items.iter().filter_map(|e| text(vm, Some(*e))).collect()
-                            }
-                            _ => Vec::new(),
-                        },
+        let JValue::Obj(id) = v else { return None };
+        let id = id as usize;
+        let kind = vm.arena.objects.get(id).map(|o| vm.class_desc_str(o.class));
+        match vm.arena.objects.get(id).and_then(|o| o.native.as_ref()) {
+            Some(Native::Preference {
+                key,
+                title,
+                summary,
+                default_value,
+                enabled,
+                visible,
+                entries,
+                entry_values,
+                ..
+            }) => Some(SettingDefinition {
+                key: text(vm, *key),
+                title: text(vm, *title),
+                summary: text(vm, *summary),
+                default_value: *default_value,
+                enabled: *enabled,
+                visible: *visible,
+                children: Vec::new(),
+                kind,
+                entries: entries.iter().filter_map(|e| text(vm, Some(*e))).collect(),
+                entry_values: entry_values
+                    .iter()
+                    .filter_map(|e| text(vm, Some(*e)))
+                    .collect(),
+                default_text: text(vm, Some(*default_value)),
+                default_values: match default_value {
+                    JValue::Obj(id) => match vm
+                        .arena
+                        .objects
+                        .get(*id as usize)
+                        .and_then(|o| o.native.as_ref())
+                    {
+                        Some(Native::Set(items)) => {
+                            items.iter().filter_map(|e| text(vm, Some(*e))).collect()
+                        }
                         _ => Vec::new(),
                     },
-                }),
-                Some(Native::PreferenceScreen { children, title }) => Some(SettingDefinition {
-                    key: None,
-                    title: text(vm, *title),
-                    summary: None,
-                    default_value: JValue::Null,
-                    enabled: true,
-                    visible: true,
-                    children: children.iter().filter_map(|c| walk(vm, *c)).collect(),
-                    kind: None,
-                    entries: Vec::new(),
-                    entry_values: Vec::new(),
-                    default_text: None,
-                    default_values: Vec::new(),
-                }),
-                _ => None,
-            }
+                    _ => Vec::new(),
+                },
+            }),
+            Some(Native::PreferenceScreen { children, title }) => Some(SettingDefinition {
+                key: None,
+                title: text(vm, *title),
+                summary: None,
+                default_value: JValue::Null,
+                enabled: true,
+                visible: true,
+                children: children
+                    .iter()
+                    .filter_map(|c| Self::walk_setting_definition(vm, *c))
+                    .collect(),
+                kind,
+                entries: Vec::new(),
+                entry_values: Vec::new(),
+                default_text: None,
+                default_values: Vec::new(),
+            }),
+            _ => None,
         }
+    }
+
+    /// Returns the AndroidX preference definition tree rooted at a single
+    /// freshly-created `PreferenceScreen` (does not scan stale screens from
+    /// earlier calls in the VM arena).
+    // wasm:
+    pub fn setting_definitions_for_screen(&self, screen: JValue) -> Vec<SettingDefinition> {
+        Self::walk_setting_definition(&self.vm, screen)
+            .into_iter()
+            .collect()
+    }
+
+    /// Returns all AndroidX preference definitions currently materialized by
+    /// the extension, including nested preference screens.
+    pub fn get_all_setting_definitions(&self) -> Vec<SettingDefinition> {
         let mut child_ids = std::collections::HashSet::new();
         for object in &self.vm.arena.objects {
             if let Some(Native::PreferenceScreen { children, .. }) = object.native.as_ref() {
@@ -348,7 +364,7 @@ impl Context {
                         Some(Native::PreferenceScreen { .. }) | Some(Native::Preference { .. })
                     )
             })
-            .filter_map(|(id, _)| walk(&self.vm, JValue::Obj(id as u32)))
+            .filter_map(|(id, _)| Self::walk_setting_definition(&self.vm, JValue::Obj(id as u32)))
             .collect()
     }
 
@@ -1169,7 +1185,10 @@ mod tests {
         let defs = ctx.get_all_setting_definitions();
         assert_eq!(defs.len(), 1, "only the root screen is returned");
         let root = &defs[0];
-        assert_eq!(root.kind, None);
+        assert_eq!(
+            root.kind.as_deref(),
+            Some("androidx.preference.PreferenceScreen")
+        );
         assert_eq!(root.children.len(), 3);
         let by_key: std::collections::HashMap<&str, &crate::context::SettingDefinition> = root
             .children

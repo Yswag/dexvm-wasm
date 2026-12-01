@@ -1038,8 +1038,17 @@ fn run_serializer_encode(
             };
         }
         Some(Native::PrimitiveSerializer(kind)) => {
+            let kind = *kind;
+            // wasm: BooleanSerializer shares PrimitiveSerializerKind::Int; preserve JSON boolean.
+            let is_bool = match serializer {
+                JValue::Obj(id) => vm
+                    .str_of(vm.classes[vm.arena.objects[id as usize].class as usize].descriptor)
+                    .contains("BooleanSerializer"),
+                _ => false,
+            };
             return Ok(match kind {
                 PrimitiveSerializerKind::String => JsonVal::Str(jstr(vm, value)?),
+                PrimitiveSerializerKind::Int if is_bool => JsonVal::Bool(int_of(vm, value) != 0),
                 PrimitiveSerializerKind::Int => JsonVal::Int(i64::from(int_of(vm, value))),
                 PrimitiveSerializerKind::Long => JsonVal::Int(long_of(vm, value)),
                 PrimitiveSerializerKind::Float => JsonVal::Double(f64::from(float_of(vm, value))),
@@ -1054,6 +1063,55 @@ fn run_serializer_encode(
                 encoded.push(run_serializer_encode(vm, child, value)?);
             }
             return Ok(JsonVal::Array(encoded));
+        }
+        // wasm: encode Map<K, V> -> JsonObject for toJsonElement() / encodeToJsonElement() / encodeToString().
+        Some(Native::LinkedHashMapSerializer {
+            key: key_ser,
+            value: val_ser,
+        }) => {
+            let (key_ser, val_ser) = (*key_ser, *val_ser);
+            let entries: Vec<(JValue, JValue)> = match payload(vm, value) {
+                Some(Native::Map(entries)) => entries.clone(),
+                Some(Native::Json(JsonVal::Object(entries))) => {
+                    return Ok(JsonVal::Object(entries.clone()));
+                }
+                _ if value.is_null_ref() => Vec::new(),
+                _ => {
+                    // Fallback for custom Map implementations via entrySet().
+                    let entry_set = vm
+                        .invoke_virtual_args(value, "entrySet", "()Ljava/util/Set;", Vec::new())
+                        .map_err(nat_fatal)?;
+                    let mut out = Vec::new();
+                    for entry in coll_elems(vm, entry_set)? {
+                        let k = vm
+                            .invoke_virtual_args(
+                                entry,
+                                "getKey",
+                                "()Ljava/lang/Object;",
+                                Vec::new(),
+                            )
+                            .map_err(nat_fatal)?;
+                        let v = vm
+                            .invoke_virtual_args(
+                                entry,
+                                "getValue",
+                                "()Ljava/lang/Object;",
+                                Vec::new(),
+                            )
+                            .map_err(nat_fatal)?;
+                        out.push((k, v));
+                    }
+                    out
+                }
+            };
+            let mut encoded = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let k_val = run_serializer_encode(vm, key_ser, k)?;
+                let k_str = jsonval_to_string(&k_val);
+                let v_val = run_serializer_encode(vm, val_ser, v)?;
+                encoded.push((k_str, v_val));
+            }
+            return Ok(JsonVal::Object(encoded));
         }
         _ => {}
     }
@@ -2562,6 +2620,14 @@ fn linked_hash_map_deserialize(vm: &mut Vm, args: &[JValue]) -> R {
     decode_map(vm, args[0], element, module, *value)
 }
 
+/// `LinkedHashMapSerializer.serialize(encoder, value)` — encodes a Map into
+/// the encoder's JSON object slot.
+// wasm:
+fn linked_hash_map_serialize(vm: &mut Vm, args: &[JValue]) -> R {
+    let encoded = run_serializer_encode(vm, args[0], args[2])?;
+    encoder_set_value(vm, args[1], encoded)
+}
+
 fn linked_hash_map_descriptor(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(
         vm,
@@ -3513,6 +3579,7 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ),
     ne!("Lkotlinx/serialization/internal/LinkedHashMapSerializer;", "<init>", "(Lkotlinx/serialization/KSerializer;Lkotlinx/serialization/KSerializer;)V", true, linked_hash_map_init),
     ne!("Lkotlinx/serialization/internal/LinkedHashMapSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, linked_hash_map_deserialize),
+    ne!("Lkotlinx/serialization/internal/LinkedHashMapSerializer;", "serialize", "(Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V", true, linked_hash_map_serialize),
     ne!("Lkotlinx/serialization/internal/StringSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, primitive_serializer_deserialize),
     ne!("Lkotlinx/serialization/internal/IntSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, primitive_serializer_deserialize),
     ne!("Lkotlinx/serialization/internal/LongSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, primitive_serializer_deserialize),

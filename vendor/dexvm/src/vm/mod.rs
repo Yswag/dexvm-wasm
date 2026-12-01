@@ -110,6 +110,89 @@ pub enum Target {
     },
 }
 
+// wasm: per-VM in-memory virtual filesystem for wasm32-wasip1 (which has no host FS
+// and where std::env::temp_dir() / std::process::id() panic).
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+struct MemFile {
+    data: Vec<u8>,
+    mtime_ms: i64,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+struct MemFs {
+    files: HashMap<String, MemFile>,
+    dirs: std::collections::HashSet<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl MemFs {
+    fn new() -> Self {
+        let mut dirs = std::collections::HashSet::new();
+        dirs.insert("/".to_string());
+        dirs.insert("/tmp".to_string());
+        Self {
+            files: HashMap::new(),
+            dirs,
+        }
+    }
+
+    fn normalize(path: &str) -> String {
+        let normalized = path.replace('\\', "/");
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in normalized.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(1)
+    }
+
+    fn ensure_parents(&mut self, norm_path: &str) {
+        let mut cur = String::new();
+        let parts: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            cur.push('/');
+            cur.push_str(part);
+            self.dirs.insert(cur.clone());
+        }
+    }
+
+    fn mkdirs(&mut self, path: &str) -> bool {
+        let norm = Self::normalize(path);
+        if self.files.contains_key(&norm) {
+            return false;
+        }
+        let mut cur = String::new();
+        for part in norm.split('/').filter(|s| !s.is_empty()) {
+            cur.push('/');
+            cur.push_str(part);
+            if self.files.contains_key(&cur) {
+                return false;
+            }
+            self.dirs.insert(cur.clone());
+        }
+        true
+    }
+}
+
 /// A resolved field reference.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldRef {
@@ -207,6 +290,12 @@ pub struct Vm {
     /// Real host directory backing `Context.getCacheDir()` (created on first
     /// use so extension cache logic runs against a genuine filesystem).
     pub cache_root: Option<String>,
+    // wasm: counters for observing cache directory access & file writes (used
+    // by KeiSource filter-fetching detection) + in-memory VFS on wasm32.
+    pub cache_dir_reads: u64,
+    pub fs_writes: u64,
+    #[cfg(target_arch = "wasm32")]
+    mem_fs: MemFs,
     /// Per-context Android SharedPreferences store.
     pub shared_preferences: HashMap<String, HashMap<String, PreferenceValue>>,
     /// Optional host-owned persistence file for `shared_preferences`.
@@ -273,6 +362,10 @@ impl Vm {
             injekt_type_by_subclass: HashMap::new(),
             injekt_scanned_classes: 0,
             cache_root: None,
+            cache_dir_reads: 0,
+            fs_writes: 0,
+            #[cfg(target_arch = "wasm32")]
+            mem_fs: MemFs::new(),
             shared_preferences: HashMap::new(),
             shared_preferences_path: None,
             shared_preferences_loaded: false,
@@ -1836,16 +1929,378 @@ impl Vm {
 
     /// Real host directory backing `Context.getCacheDir()`: a fresh
     /// `<tmp>/dexvm-cache-<pid>-<n>` created on first use, so extension
-    /// cache logic runs against a genuine filesystem.
+    /// cache logic runs against a genuine filesystem (or in-memory VFS on wasm32).
     pub fn cache_root_path(&mut self) -> &str {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQ: AtomicUsize = AtomicUsize::new(0);
+        self.cache_dir_reads += 1;
         if self.cache_root.is_none() {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("dexvm-cache-{}-{n}", std::process::id()));
-            self.cache_root = Some(dir.to_string_lossy().into_owned());
+            #[cfg(target_arch = "wasm32")]
+            {
+                let dir = format!("/dexvm-cache-{n}");
+                self.mem_fs.mkdirs(&dir);
+                self.cache_root = Some(dir);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let dir = std::env::temp_dir()
+                    .join(format!("dexvm-cache-{}-{n}", std::process::id()));
+                self.cache_root = Some(dir.to_string_lossy().into_owned());
+            }
         }
         self.cache_root.as_deref().unwrap_or("")
+    }
+
+    // wasm: WASI-safe temp dir & process id helpers (std::env::temp_dir and
+    // std::process::id panic on wasm32-wasip1).
+    pub fn default_temp_dir() -> String {
+        #[cfg(target_arch = "wasm32")]
+        {
+            "/tmp".to_string()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::env::temp_dir().to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn process_id() -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::process::id()
+        }
+    }
+
+    pub fn fs_mkdirs(&mut self, path: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mem_fs.mkdirs(path)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::create_dir_all(path).is_ok()
+        }
+    }
+
+    pub fn fs_exists(&self, path: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs.files.contains_key(&norm) || self.mem_fs.dirs.contains(&norm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::metadata(path).is_ok()
+        }
+    }
+
+    pub fn fs_last_modified(&self, path: &str) -> i64 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs.files.get(&norm).map(|f| f.mtime_ms).unwrap_or(0)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| {
+                    t.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+                })
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn fs_length(&self, path: &str) -> i64 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs
+                .files
+                .get(&norm)
+                .map(|f| f.data.len() as i64)
+                .unwrap_or(0)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+        }
+    }
+
+    pub fn fs_is_dir(&self, path: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs.dirs.contains(&norm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+        }
+    }
+
+    pub fn fs_is_file(&self, path: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs.files.contains_key(&norm)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        }
+    }
+
+    pub fn fs_list_files(&self, path: &str) -> Option<Vec<String>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            if !self.mem_fs.dirs.contains(&norm) {
+                return None;
+            }
+            let prefix = if norm == "/" {
+                "/".to_string()
+            } else {
+                format!("{norm}/")
+            };
+            let mut out = Vec::new();
+            for p in self.mem_fs.files.keys().chain(self.mem_fs.dirs.iter()) {
+                if let Some(rest) = p.strip_prefix(&prefix) {
+                    if !rest.is_empty() && !rest.contains('/') {
+                        out.push(p.clone());
+                    }
+                }
+            }
+            Some(out)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let entries = std::fs::read_dir(path).ok()?;
+            let mut out = Vec::new();
+            for entry in entries.flatten() {
+                out.push(entry.path().to_string_lossy().into_owned());
+            }
+            Some(out)
+        }
+    }
+
+    pub fn fs_create_new_file(&mut self, path: &str) -> std::io::Result<bool> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            if self.mem_fs.files.contains_key(&norm) || self.mem_fs.dirs.contains(&norm) {
+                return Ok(false);
+            }
+            self.mem_fs.ensure_parents(&norm);
+            self.mem_fs.files.insert(
+                norm,
+                MemFile {
+                    data: Vec::new(),
+                    mtime_ms: MemFs::now_ms(),
+                },
+            );
+            self.fs_writes += 1;
+            Ok(true)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => {
+                    self.fs_writes += 1;
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    pub fn fs_delete(&mut self, path: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            if self.mem_fs.files.remove(&norm).is_some() {
+                return true;
+            }
+            if norm != "/" && self.mem_fs.dirs.contains(&norm) {
+                let prefix = format!("{norm}/");
+                let has_child = self
+                    .mem_fs
+                    .files
+                    .keys()
+                    .chain(self.mem_fs.dirs.iter())
+                    .any(|p| p.starts_with(&prefix));
+                if !has_child {
+                    return self.mem_fs.dirs.remove(&norm);
+                }
+            }
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::remove_file(path)
+                .or_else(|_| std::fs::remove_dir(path))
+                .is_ok()
+        }
+    }
+
+    pub fn fs_rename(&mut self, from: &str, to: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let src = MemFs::normalize(from);
+            let dst = MemFs::normalize(to);
+            if let Some(mut f) = self.mem_fs.files.remove(&src) {
+                self.mem_fs.ensure_parents(&dst);
+                f.mtime_ms = MemFs::now_ms();
+                self.mem_fs.files.insert(dst, f);
+                self.fs_writes += 1;
+                return true;
+            }
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ok = std::fs::rename(from, to).is_ok();
+            if ok {
+                self.fs_writes += 1;
+            }
+            ok
+        }
+    }
+
+    pub fn fs_read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs
+                .files
+                .get(&norm)
+                .map(|f| f.data.clone())
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "No such file"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::read(path)
+        }
+    }
+
+    pub fn fs_open_write(
+        &mut self,
+        path: &str,
+        truncate: bool,
+        append: bool,
+    ) -> std::io::Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = append;
+            let norm = MemFs::normalize(path);
+            self.mem_fs.ensure_parents(&norm);
+            let now = MemFs::now_ms();
+            if truncate || !self.mem_fs.files.contains_key(&norm) {
+                self.mem_fs.files.insert(
+                    norm,
+                    MemFile {
+                        data: Vec::new(),
+                        mtime_ms: now,
+                    },
+                );
+            } else if let Some(f) = self.mem_fs.files.get_mut(&norm) {
+                f.mtime_ms = now;
+            }
+            self.fs_writes += 1;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(truncate)
+                .append(append)
+                .open(path)?;
+            self.fs_writes += 1;
+            Ok(())
+        }
+    }
+
+    pub fn fs_append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            self.mem_fs.ensure_parents(&norm);
+            let now = MemFs::now_ms();
+            let entry = self.mem_fs.files.entry(norm).or_insert_with(|| MemFile {
+                data: Vec::new(),
+                mtime_ms: now,
+            });
+            entry.data.extend_from_slice(data);
+            entry.mtime_ms = now;
+            self.fs_writes += 1;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            file.write_all(data)?;
+            self.fs_writes += 1;
+            Ok(())
+        }
+    }
+
+    pub fn fs_canonicalize(&self, path: &str) -> std::io::Result<String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let norm = MemFs::normalize(path);
+            if self.mem_fs.files.contains_key(&norm) || self.mem_fs.dirs.contains(&norm) {
+                Ok(norm)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "No such file",
+                ))
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned())
+        }
+    }
+
+    pub fn fs_create_temp_file(
+        &mut self,
+        dir: &str,
+        prefix: &str,
+        suffix: &str,
+    ) -> std::io::Result<String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        if !self.fs_mkdirs(dir) && !self.fs_is_dir(dir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "cannot create temp directory",
+            ));
+        }
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = dir.trim_end_matches('/');
+        let path = format!("{base}/{prefix}dexvm{}-{n}{suffix}", Self::process_id());
+        self.fs_open_write(&path, true, false)?;
+        Ok(path)
     }
 
     pub fn throwable_of(&mut self, class_desc: &str, message: impl Into<String>) -> u32 {
