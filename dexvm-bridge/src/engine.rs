@@ -142,6 +142,13 @@ fn java_err(k: &mut Keiyoushi, e: JvmError) -> Value {
         JvmError::Fatal(_) => "fatal",
     };
     let mut v = err(kind, msg);
+    if matches!(e, JvmError::Uncaught(_)) {
+        if let Some(stack) = k.take_java_stack() {
+            v["javaStack"] = json!(stack);
+        }
+    } else {
+        let _ = k.take_java_stack();
+    }
     if let Some(net) = take_http_error() {
         v["message"] = json!(format!("{} (network: {})", v["message"].as_str().unwrap_or(""), net));
         v["httpError"] = json!(net);
@@ -747,8 +754,14 @@ fn do_pages(e: &mut Engine, src: &Source, c: &Chapter) -> Result<Vec<PageRef>, S
 
 /// Attaches the last host HTTP error (if any) to a message.
 fn fail(e: &mut Engine, kind: &str, msg: String) -> Value {
-    let _ = e;
     let mut v = err(kind, msg);
+    if kind == "java" {
+        if let Some(stack) = e.k.take_java_stack() {
+            v["javaStack"] = json!(stack);
+        }
+    } else {
+        let _ = e.k.take_java_stack();
+    }
     if let Some(net) = take_http_error() {
         v["message"] = json!(format!("{} (network: {})", v["message"].as_str().unwrap_or(""), net));
         v["httpError"] = json!(net);

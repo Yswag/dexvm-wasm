@@ -1207,6 +1207,12 @@ impl Keiyoushi {
         }
     }
 
+    /// Consumes and returns the formatted Java stack trace for the most recent
+    /// uncaught exception, if any.
+    pub fn take_java_stack(&mut self) -> Option<String> {
+        self.ctx.vm().take_java_stack()
+    }
+
     fn call_str(
         &mut self,
         src: &Source,

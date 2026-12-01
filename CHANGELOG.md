@@ -3,6 +3,23 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.12
+
+### Diagnostics
+- **`DexvmError.javaStack` on uncaught Java exceptions**:
+  - Captures unwound Java bytecode frames (`at class.method:0x<pc>`) and native throw origins (`at [native] <descriptor>::<method>`) across nested native-to-bytecode re-entries, attaching `error.javaStack` in the bridge response whenever a Java exception escapes uncaught.
+
+### VM / Android / OkHttp / Crypto Fixes
+- **`android.preference.PreferenceManager` & `androidx.preference.PreferenceManager`** (fixes MangaDex `all.mangadex` `zh-Hant` `latest`):
+  - Added `getDefaultSharedPreferences(Context)`, `getDefaultSharedPreferencesName(Context)` (`"dexvm.extension_preferences"`), and `getDefaultSharedPreferencesMode()` (`0`), sharing the existing `SharedPreferences` store.
+- **OkHttp `HttpUrl$Builder.<init>()V`, `CancellationException`, and `Cipher.init` null `AlgorithmParameterSpec`** (fixes 禁漫天堂 `zh.jinmantiantang` v1.6.66 `popular` / `latest` / `search`):
+  - Registered `Lokhttp3/HttpUrl$Builder;.<init>()V` (initializing payload to `Native::HttpUrl("http://")`) and made `HttpUrl$Builder.scheme()` case-insensitive.
+  - Registered `Ljava/util/concurrent/CancellationException;` (extending `Ljava/lang/IllegalStateException;`).
+  - Updated `javax.crypto.Cipher.init(int, Key, AlgorithmParameterSpec)` to accept a `null` `AlgorithmParameterSpec` (delegating to `init(int, Key)` for ECB mode).
+
+### Tests
+- Added offline regression suite `test/v0212.test.mjs` and fixture `tachiyomi-zh.jinmantiantang-v1.6.66.apk`: 29/29 fixtures and 59/59 unit tests passing.
+
 ## v0.2.11
 
 ### New Bridge Ops & Response Fields

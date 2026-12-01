@@ -254,6 +254,9 @@ pub struct Vm {
     pub recursion_depth: usize,
     /// Ring of recently entered guest methods (for overflow diagnostics).
     pub trace_ring: VecDeque<String>,
+    // wasm: Java call stack captured when an uncaught exception unwinds.
+    pub last_uncaught_exc: Option<u32>,
+    pub last_uncaught_stack: Vec<String>,
     pub hot: Hot,
     pub frames: Vec<crate::vm::interpret::Frame>,
     /// Host-registered natives (see [`Vm::register_native`]).
@@ -341,6 +344,8 @@ impl Vm {
             depth_limit: 700,
             recursion_depth: 0,
             trace_ring: VecDeque::with_capacity(24),
+            last_uncaught_exc: None,
+            last_uncaught_stack: Vec::new(),
             frames: Vec::new(),
             hot: Hot {
                 clinit: 0,
@@ -2309,6 +2314,47 @@ impl Vm {
         let path = format!("{base}/{prefix}dexvm{}-{n}{suffix}", Self::process_id());
         self.fs_open_write(&path, true, false)?;
         Ok(path)
+    }
+
+    pub fn record_uncaught_frames(
+        &mut self,
+        exc: u32,
+        native_origin: Option<String>,
+        frames: Vec<String>,
+    ) {
+        if self.last_uncaught_exc == Some(exc) {
+            // Same exception propagating out of a nested native->bytecode re-entry:
+            // append outer caller frames below the inner throwing frames.
+            if let Some(lbl) = native_origin {
+                if !lbl.is_empty() {
+                    self.last_uncaught_stack.push(format!("[native] {lbl}"));
+                }
+            }
+            self.last_uncaught_stack.extend(frames);
+        } else {
+            self.last_uncaught_exc = Some(exc);
+            self.last_uncaught_stack.clear();
+            if let Some(lbl) = native_origin {
+                if !lbl.is_empty() {
+                    self.last_uncaught_stack.push(format!("[native] {lbl}"));
+                }
+            }
+            self.last_uncaught_stack.extend(frames);
+        }
+    }
+
+    pub fn take_java_stack(&mut self) -> Option<String> {
+        self.last_uncaught_exc = None;
+        if self.last_uncaught_stack.is_empty() {
+            return None;
+        }
+        let stack = self
+            .last_uncaught_stack
+            .drain(..)
+            .map(|f| format!("    at {f}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(stack)
     }
 
     pub fn throwable_of(&mut self, class_desc: &str, message: impl Into<String>) -> u32 {

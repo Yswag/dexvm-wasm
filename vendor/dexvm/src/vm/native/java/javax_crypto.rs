@@ -94,6 +94,9 @@ fn iv_parameter_spec_init(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn cipher_init(vm: &mut Vm, args: &[JValue]) -> R {
+    if args[3].is_null_ref() {
+        return cipher_init_key(vm, &args[..3]);
+    }
     let mode = int_of(vm, args[1]);
     let key = match payload(vm, args[2]) {
         Some(Native::Key(k)) => k.clone(),

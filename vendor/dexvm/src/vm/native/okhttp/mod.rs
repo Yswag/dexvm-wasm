@@ -1980,8 +1980,16 @@ pub(crate) fn http_url_is_https(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(i32::from(url.starts_with("https://"))))
 }
 
+pub(crate) fn http_url_builder_init(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Lokhttp3/HttpUrl$Builder;",
+        Native::HttpUrl("http://".to_string()),
+    )
+}
+
 pub(crate) fn http_url_builder_scheme(vm: &mut Vm, args: &[JValue]) -> R {
-    let scheme = jstr(vm, args[1])?;
+    let scheme = jstr(vm, args[1])?.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return Err(iae(vm, "unexpected scheme"));
     }
@@ -1990,6 +1998,8 @@ pub(crate) fn http_url_builder_scheme(vm: &mut Vm, args: &[JValue]) -> R {
     };
     if let Some(end) = url.find("://") {
         url.replace_range(..end, &scheme);
+    } else {
+        *url = format!("{scheme}://{url}");
     }
     Ok(args[0])
 }
@@ -3143,6 +3153,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     // wasm:
     ne!("Lokhttp3/HttpUrl;", "defaultPort", "(Ljava/lang/String;)I", false, okhttp_http_url_default_port),
     ne!("Lokhttp3/HttpUrl;", "newBuilder", "()Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_new_builder),
+    ne!("Lokhttp3/HttpUrl$Builder;", "<init>", "()V", true, http_url_builder_init),
     ne!("Lokhttp3/HttpUrl$Builder;", "addQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_add_query),
     ne!("Lokhttp3/HttpUrl$Builder;", "addPathSegment", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_add_path_segment),
     ne!("Lokhttp3/HttpUrl$Builder;", "addPathSegments", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_add_path_segments),

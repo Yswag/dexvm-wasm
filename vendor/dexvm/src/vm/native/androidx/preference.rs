@@ -4,6 +4,27 @@ use crate::vm::native::*;
 
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!(
+        "Landroidx/preference/PreferenceManager;",
+        "getDefaultSharedPreferences",
+        "(Landroid/content/Context;)Landroid/content/SharedPreferences;",
+        false,
+        crate::vm::native::android::pref_manager_get_default_shared_prefs
+    ),
+    ne!(
+        "Landroidx/preference/PreferenceManager;",
+        "getDefaultSharedPreferencesName",
+        "(Landroid/content/Context;)Ljava/lang/String;",
+        false,
+        crate::vm::native::android::pref_manager_get_default_name
+    ),
+    ne!(
+        "Landroidx/preference/PreferenceManager;",
+        "getDefaultSharedPreferencesMode",
+        "()I",
+        false,
+        crate::vm::native::android::pref_manager_get_default_mode
+    ),
+    ne!(
         "Landroidx/preference/PreferenceGroup;",
         "addPreference",
         "(Landroidx/preference/Preference;)Z",

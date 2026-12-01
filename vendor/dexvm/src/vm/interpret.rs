@@ -103,11 +103,17 @@ pub fn run(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<JVal
             .natives
             .get(&key)
             .ok_or_else(|| JvmError::Fatal(format!("no native for {key:?}")))?;
-        return match f(vm, &args) {
+        let native_name = format!("{}.{}", vm.class_desc_str(class), vm.str_of(m.name));
+        let r = match f(vm, &args) {
             Ok(v) => Ok(v),
-            Err(NatErr::Throw(ex)) => Err(JvmError::Uncaught(ex)),
+            Err(NatErr::Throw(ex)) => {
+                vm.record_uncaught_frames(ex, Some(native_name), Vec::new());
+                Err(JvmError::Uncaught(ex))
+            }
             Err(NatErr::Fatal(e)) => Err(e),
         };
+        vm.recursion_depth -= 1;
+        return r;
     }
     let saved = std::mem::take(&mut vm.frames);
     let r = (|| {
@@ -416,10 +422,11 @@ impl Vm {
                                     }
                                     Err(NatErr::Throw(ex)) => {
                                         let (dbg_c, dbg_s) = (f.class, f.slot);
+                                        let native_lbl = self.native_label(nf);
                                         f.pc = ret_pc;
                                         f.pending_exc = Some(JValue::Obj(ex));
                                         self.frames.push(f);
-                                        match self.unwind()? {
+                                        match self.unwind(Some(native_lbl))? {
                                             true => {
                                                 f = self.frames.pop().ok_or_else(|| {
                                                     JvmError::Fatal(
@@ -633,7 +640,7 @@ impl Vm {
                     let (dbg_c, dbg_s) = (f.class, f.slot);
                     f.pending_exc = Some(ex);
                     self.frames.push(f);
-                    match self.unwind()? {
+                    match self.unwind(None)? {
                         true => {
                             f = self.frames.pop().ok_or_else(|| {
                                 JvmError::Fatal("empty frame stack after unwind".into())
@@ -663,18 +670,30 @@ impl Vm {
 impl Vm {
     /// Finds the nearest enclosing handler for the top frame's `pending_exc`
     /// and jumps there. Returns false when the exception escapes everything.
-    fn unwind(&mut self) -> Result<bool, JvmError> {
+    fn unwind(&mut self, native_origin: Option<String>) -> Result<bool, JvmError> {
         let mut carried: Option<JValue> = None;
+        let mut unwound_frames: Vec<String> = Vec::new();
+        let mut exc_id: Option<u32> = None;
         loop {
-            let (dex, insn_addr, tries, exc) = {
+            let (dex, f_class, f_slot, insn_addr, tries, exc) = {
                 let f = match self.frames.last_mut() {
                     Some(f) => f,
-                    None => return Ok(false),
+                    None => {
+                        if let Some(id) = exc_id {
+                            self.record_uncaught_frames(id, native_origin, unwound_frames);
+                        }
+                        return Ok(false);
+                    }
                 };
                 let exc = match f.pending_exc.take().or_else(|| carried.take()) {
                     Some(e) => e,
                     None => return Err(JvmError::Fatal("unwind without pending exception".into())),
                 };
+                if exc_id.is_none() {
+                    if let JValue::Obj(id) = exc {
+                        exc_id = Some(id);
+                    }
+                }
                 // err_pc is a code-unit offset; find the exact instruction
                 // address to match against try-region spans.
                 let idx = f
@@ -683,8 +702,14 @@ impl Vm {
                     .binary_search(&(f.err_pc as u32))
                     .unwrap_or_else(|i| i.saturating_sub(1));
                 let insn_addr = f.decoded.units.get(idx).copied().unwrap_or(0);
-                (f.dex, insn_addr, f.tries.clone(), exc)
+                (f.dex, f.class, f.slot, insn_addr, f.tries.clone(), exc)
             };
+            let frame_label = format!(
+                "{}.{}:0x{:04x}",
+                self.class_desc_str(f_class),
+                self.str_of(self.classes[f_class as usize].methods[f_slot as usize].name),
+                insn_addr
+            );
             let catch_addr = {
                 for t in tries.iter() {
                     let end = t.start_addr + u32::from(t.insn_count);
@@ -728,6 +753,10 @@ impl Vm {
             match catch_addr {
                 Some(addr) => {
                     debug!("DBG unwind catch @ {:04x}", addr);
+                    if self.last_uncaught_exc == exc_id && exc_id.is_some() {
+                        self.last_uncaught_exc = None;
+                        self.last_uncaught_stack.clear();
+                    }
                     let Some(f) = self.frames.last_mut() else {
                         return Err(JvmError::Fatal(
                             "empty frame stack while installing catch".into(),
@@ -741,6 +770,7 @@ impl Vm {
                     return Ok(true);
                 }
                 None => {
+                    unwound_frames.push(frame_label);
                     carried = Some(exc);
                     self.frames.pop();
                 }

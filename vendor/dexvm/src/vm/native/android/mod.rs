@@ -36,6 +36,25 @@ pub(crate) fn context_get_shared_prefs(vm: &mut Vm, args: &[JValue]) -> R {
     )
 }
 
+pub(crate) fn pref_manager_get_default_name(vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(new_str(vm, "dexvm.extension_preferences"))
+}
+
+pub(crate) fn pref_manager_get_default_mode(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Int(0))
+}
+
+pub(crate) fn pref_manager_get_default_shared_prefs(vm: &mut Vm, _args: &[JValue]) -> R {
+    let name = "dexvm.extension_preferences".to_string();
+    load_shared_preferences(vm)?;
+    vm.shared_preferences.entry(name.clone()).or_default();
+    alloc(
+        vm,
+        "Landroid/content/SharedPreferences;",
+        Native::SharedPreferences(name),
+    )
+}
+
 const PREFS_MAGIC: &[u8] = b"DEXVM-PREFS\0\x01";
 
 fn pref_u32(out: &mut Vec<u8>, value: usize) -> std::io::Result<()> {
@@ -2429,6 +2448,27 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
         true,
         context_get_shared_prefs
+    ),
+    ne!(
+        "Landroid/preference/PreferenceManager;",
+        "getDefaultSharedPreferences",
+        "(Landroid/content/Context;)Landroid/content/SharedPreferences;",
+        false,
+        pref_manager_get_default_shared_prefs
+    ),
+    ne!(
+        "Landroid/preference/PreferenceManager;",
+        "getDefaultSharedPreferencesName",
+        "(Landroid/content/Context;)Ljava/lang/String;",
+        false,
+        pref_manager_get_default_name
+    ),
+    ne!(
+        "Landroid/preference/PreferenceManager;",
+        "getDefaultSharedPreferencesMode",
+        "()I",
+        false,
+        pref_manager_get_default_mode
     ),
     ne!(
         "Landroid/content/Context;",

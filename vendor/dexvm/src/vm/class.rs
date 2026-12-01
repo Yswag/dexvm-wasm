@@ -845,6 +845,20 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "android")]
     shim!(
+        "Landroid/preference/PreferenceManager;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "android")]
+    shim!(
+        "Landroidx/preference/PreferenceManager;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "android")]
+    shim!(
         "Landroidx/preference/Preference;",
         Some("Ljava/lang/Object;"),
         &[],
@@ -963,6 +977,12 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Ljava/lang/IllegalStateException;",
         Some("Ljava/lang/RuntimeException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/concurrent/CancellationException;",
+        Some("Ljava/lang/IllegalStateException;"),
         &[],
         0
     ),
