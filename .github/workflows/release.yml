@@ -30,19 +30,36 @@ jobs:
       - name: Fixture gate (must pass before publishing)
         run: node test/run.mjs fixtures && node --test test/headers.test.mjs test/sleep.test.mjs test/v023.test.mjs test/pending.test.mjs test/v025.test.mjs test/v026.test.mjs test/v027.test.mjs test/v028.test.mjs test/v029.test.mjs test/v0210.test.mjs test/v0211.test.mjs
 
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.GITHUB_REF_NAME;
+            const md = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n") : "";
+            const marker = "## " + tag + "\n";
+            const idx = md.indexOf(marker);
+            let notes = "";
+            if (idx !== -1) {
+              const rest = md.slice(idx + marker.length);
+              const next = rest.indexOf("\n## ");
+              notes = (next === -1 ? rest : rest.slice(0, next)).trim();
+            }
+            const header = [
+              `\`dexvm_bridge.wasm\` + \`dexvm-host.js\` for **${tag}**.`,
+              "",
+              "Pin both files by the SHA-256 in `SHA256SUMS`; the loader and the wasm binary must be updated together (the ABI is versioned with the release tag).",
+            ].join("\n");
+            const body = notes ? `${notes}\n\n---\n\n${header}\n` : `${header}\n`;
+            fs.writeFileSync("dist/RELEASE_NOTES.md", body);
+          '
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
           files: |
             dist/dexvm_bridge.wasm
             dexvm-host.js
             dist/SHA256SUMS
             dist/BUILDINFO
-          body: |
-            `dexvm_bridge.wasm` + `dexvm-host.js` for **${{ github.ref_name }}**.
-
-            Pin both files by the SHA-256 in `SHA256SUMS`; the loader and the
-            wasm binary must be updated together (the ABI is versioned with the
-            release tag).
-
-            Compatibility: see `COMPAT.md` in the repository.
