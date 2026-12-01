@@ -3,6 +3,16 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.13
+
+### Serialization Fixes
+- **`JsonNull` as `JsonPrimitive`** (fixes H-Comic `zh.hcomic` v1.6.3 `popular` on SvelteKit devalue payloads containing JSON `null`):
+  - `JsonElementKt.getJsonPrimitive` now accepts `JsonNull` (matching kotlinx.serialization where `object JsonNull : JsonPrimitive()`).
+  - `JsonPrimitive.getContent()` now returns `"null"` for `JsonNull` (while `getContentOrNull()` continues returning `null` and `isString()` returns `false`).
+
+### Tests
+- Added offline regression suite `test/v0213.test.mjs` and fixture `tachiyomi-zh.hcomic-v1.6.3.apk` (covering `JsonNull` as `JsonPrimitive` and `zh.jinmantiantang` v1.6.66 `pages` fallback): 30/30 fixtures and 61/61 unit tests passing.
+
 ## v0.2.12
 
 ### Diagnostics

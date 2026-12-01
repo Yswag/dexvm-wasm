@@ -319,6 +319,7 @@ fn json_parse_to_element(vm: &mut Vm, args: &[JValue]) -> R {
 
 fn json_primitive_content(vm: &mut Vm, args: &[JValue]) -> R {
     let content = match payload(vm, args[0]) {
+        Some(Native::Json(JsonVal::Null)) => "null".to_string(),
         Some(Native::Json(value)) => jsonval_to_string(value),
         _ => return Err(npe(vm)),
     };
@@ -328,7 +329,11 @@ fn json_primitive_content(vm: &mut Vm, args: &[JValue]) -> R {
 fn json_element_get_primitive(vm: &mut Vm, args: &[JValue]) -> R {
     match payload(vm, args[0]) {
         Some(Native::Json(
-            JsonVal::Str(_) | JsonVal::Int(_) | JsonVal::Double(_) | JsonVal::Bool(_),
+            JsonVal::Str(_)
+            | JsonVal::Int(_)
+            | JsonVal::Double(_)
+            | JsonVal::Bool(_)
+            | JsonVal::Null,
         )) => Ok(args[0]),
         _ => Err(iae(vm, "JsonElement is not a JsonPrimitive")),
     }
