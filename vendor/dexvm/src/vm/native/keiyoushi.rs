@@ -75,16 +75,47 @@ pub(crate) fn lazy_schapter_companion(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Leu/kanade/tachiyomi/source/model/SChapter$Companion;")
 }
 
+// wasm: ALWAYS_UPDATE (ordinal 0) and ONLY_FETCH_ONCE (ordinal 1) match Mihon's UpdateStrategy enum.
+pub(crate) fn lazy_update_strategy_always(vm: &mut Vm) -> JValue {
+    alloc(
+        vm,
+        "Leu/kanade/tachiyomi/source/model/UpdateStrategy;",
+        Native::Enum {
+            name: "ALWAYS_UPDATE".into(),
+            ordinal: 0,
+        },
+    )
+    .unwrap_or(JValue::Null)
+}
+
 pub(crate) fn lazy_update_strategy_once(vm: &mut Vm) -> JValue {
     alloc(
         vm,
         "Leu/kanade/tachiyomi/source/model/UpdateStrategy;",
         Native::Enum {
             name: "ONLY_FETCH_ONCE".into(),
-            ordinal: 0,
+            ordinal: 1,
         },
     )
     .unwrap_or(JValue::Null)
+}
+
+// wasm: ResolvableSource UriType data object singletons (ext-lib 1.5+).
+pub(crate) fn lazy_uri_type_manga(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Leu/kanade/tachiyomi/source/online/UriType$Manga;")
+}
+
+pub(crate) fn lazy_uri_type_chapter(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Leu/kanade/tachiyomi/source/online/UriType$Chapter;")
+}
+
+pub(crate) fn lazy_uri_type_unknown(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Leu/kanade/tachiyomi/source/online/UriType$Unknown;")
+}
+
+// wasm: PkceUtil Kotlin object singleton.
+pub(crate) fn lazy_pkce_util_inst(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Leu/kanade/tachiyomi/util/PkceUtil;")
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +625,13 @@ fn http_source_get_url(vm: &mut Vm, src: JValue, obj: JValue) -> R {
     Ok(new_str(vm, &full))
 }
 
+/// Host default for `getHomeUrl()` (ext-lib 1.6): returns `baseUrl`.
+// wasm:
+pub(crate) fn http_source_get_home_url(vm: &mut Vm, args: &[JValue]) -> R {
+    let base = source_base_url(vm, args[0])?;
+    Ok(new_str(vm, &base))
+}
+
 /// Host default for `getMangaUrl` when the extension does not override it:
 /// `baseUrl + manga.url` (used for "open in browser" / share actions).
 pub(crate) fn http_source_get_manga_url(vm: &mut Vm, args: &[JValue]) -> R {
@@ -869,7 +907,8 @@ pub(crate) fn empty_schapter() -> Native {
         url: String::new(),
         date_upload: 0,
         scanlator: String::new(),
-        chapter_number: 0.0,
+        // wasm: Mihon SChapterImpl defaults chapter_number to -1f (unset).
+        chapter_number: -1.0,
         memo: JValue::Null,
     }
 }
@@ -943,7 +982,11 @@ pub(crate) fn schapter_get_chapter_number(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn schapter_set_chapter_number(vm: &mut Vm, args: &[JValue]) -> R {
-    let v = float_of(vm, args[1]);
+    // wasm: Dalvik `const` loads float literals as raw IEEE-754 bits in JValue::Int.
+    let v = match args[1] {
+        JValue::Int(bits) => f32::from_bits(bits as u32),
+        other => float_of(vm, other),
+    };
     match payload_mut(vm, args[0]) {
         Some(Native::SChapter { chapter_number, .. }) => *chapter_number = v,
         _ => return Err(npe(vm)),
@@ -1680,26 +1723,227 @@ pub(crate) fn network_helper_default_user_agent_provider(vm: &mut Vm, _args: &[J
     Ok(new_str(vm, &ua))
 }
 
-pub(crate) fn requests_kt_post_default(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(url) = jstr(vm, args[0]).ok() else {
-        return Err(npe(vm));
+fn requests_kt_with_method(vm: &mut Vm, args: &[JValue], method: &str) -> R {
+    let url = match payload(vm, args[0]) {
+        Some(Native::HttpUrl(u)) => u.clone(),
+        _ => match jstr(vm, args[0]) {
+            Ok(s) => s,
+            Err(_) => return Err(npe(vm)),
+        },
     };
-    let headers = match payload(vm, args[1]) {
+    let headers = match args.get(1).and_then(|v| payload(vm, *v)) {
         Some(Native::Headers(h)) => h.clone(),
         _ => Vec::new(),
     };
-    let body = args[2];
+    let body = args.get(2).copied().filter(|v| !v.is_null_ref());
     alloc(
         vm,
         "Lokhttp3/Request;",
         Native::Request {
             url,
-            method: "POST".into(),
+            method: method.into(),
             headers,
-            body: Some(body),
+            body,
             tags: Vec::new(),
         },
     )
+}
+
+pub(crate) fn requests_kt_post_default(vm: &mut Vm, args: &[JValue]) -> R {
+    requests_kt_with_method(vm, args, "POST")
+}
+
+// wasm: RequestsKt.PUT / DELETE (including $default overloads).
+pub(crate) fn requests_kt_put_default(vm: &mut Vm, args: &[JValue]) -> R {
+    requests_kt_with_method(vm, args, "PUT")
+}
+
+pub(crate) fn requests_kt_delete_default(vm: &mut Vm, args: &[JValue]) -> R {
+    requests_kt_with_method(vm, args, "DELETE")
+}
+
+// wasm: eu.kanade.tachiyomi.util.PkceUtil.generateCodeVerifier()
+pub(crate) fn pkce_util_generate_code_verifier(vm: &mut Vm, _args: &[JValue]) -> R {
+    use base64::Engine as _;
+    let mut bytes = [0u8; 50];
+    let mut i = 0;
+    while i < bytes.len() {
+        let r = next_random_u64().to_le_bytes();
+        let n = (bytes.len() - i).min(r.len());
+        bytes[i..i + n].copy_from_slice(&r[..n]);
+        i += n;
+    }
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    Ok(new_str(vm, &encoded))
+}
+
+// wasm: RateLimitInterceptorKt.rateLimit & SpecificHostRateLimitInterceptorKt.rateLimitHost
+fn time_unit_to_millis(vm: &Vm, period: i64, unit: JValue) -> i64 {
+    if unit.is_null_ref() {
+        return period.saturating_mul(1_000);
+    }
+    let name = match payload(vm, unit) {
+        Some(Native::Enum { name, .. }) => name.as_str(),
+        _ => return period.saturating_mul(1_000),
+    };
+    match name {
+        "NANOSECONDS" => period / 1_000_000,
+        "MICROSECONDS" => period / 1_000,
+        "MILLISECONDS" => period,
+        "SECONDS" => period.saturating_mul(1_000),
+        "MINUTES" => period.saturating_mul(60_000),
+        "HOURS" => period.saturating_mul(3_600_000),
+        "DAYS" => period.saturating_mul(86_400_000),
+        _ => period.saturating_mul(1_000),
+    }
+}
+
+fn extract_host_from_url(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|s| &s[1..]).unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn attach_rate_limiter(
+    vm: &mut Vm,
+    builder: JValue,
+    host: Option<String>,
+    permits: i32,
+    period_ms: i64,
+) -> R {
+    let interceptor = alloc(
+        vm,
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptor;",
+        Native::RateLimiter {
+            host,
+            permits: permits.max(1) as usize,
+            period_ms: period_ms.max(0),
+            timestamps: Vec::new(),
+        },
+    )?;
+    if let Some(Native::OkHttpBuilder { interceptors, .. }) = payload_mut(vm, builder) {
+        interceptors.push(interceptor);
+    }
+    Ok(builder)
+}
+
+pub(crate) fn rate_limit_time_unit(vm: &mut Vm, args: &[JValue]) -> R {
+    let builder = args[0];
+    let permits = int_of(vm, args[1]);
+    let mask = args.get(4).map(|v| int_of(vm, *v)).unwrap_or(0);
+    let period = if mask & 2 != 0 { 1 } else { long_of(vm, args[2]) };
+    let unit = if mask & 4 != 0 { JValue::Null } else { args[3] };
+    let period_ms = time_unit_to_millis(vm, period, unit);
+    attach_rate_limiter(vm, builder, None, permits, period_ms)
+}
+
+pub(crate) fn rate_limit_duration(vm: &mut Vm, args: &[JValue]) -> R {
+    let builder = args[0];
+    let permits = int_of(vm, args[1]);
+    let mask = args.get(3).map(|v| int_of(vm, *v)).unwrap_or(0);
+    let period_ms = if mask & 2 != 0 {
+        1_000
+    } else {
+        long_of(vm, args[2])
+    };
+    attach_rate_limiter(vm, builder, None, permits, period_ms)
+}
+
+fn rate_limit_host_arg(vm: &Vm, arg: JValue) -> Option<String> {
+    if arg.is_null_ref() {
+        return None;
+    }
+    match payload(vm, arg) {
+        Some(Native::HttpUrl(u)) => extract_host_from_url(u),
+        Some(Native::Str(s)) => extract_host_from_url(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn rate_limit_host_time_unit(vm: &mut Vm, args: &[JValue]) -> R {
+    let builder = args[0];
+    let host = rate_limit_host_arg(vm, args[1]);
+    let permits = int_of(vm, args[2]);
+    let mask = args.get(5).map(|v| int_of(vm, *v)).unwrap_or(0);
+    let period = if mask & 4 != 0 { 1 } else { long_of(vm, args[3]) };
+    let unit = if mask & 8 != 0 { JValue::Null } else { args[4] };
+    let period_ms = time_unit_to_millis(vm, period, unit);
+    attach_rate_limiter(vm, builder, host, permits, period_ms)
+}
+
+pub(crate) fn rate_limit_host_duration(vm: &mut Vm, args: &[JValue]) -> R {
+    let builder = args[0];
+    let host = rate_limit_host_arg(vm, args[1]);
+    let permits = int_of(vm, args[2]);
+    let mask = args.get(4).map(|v| int_of(vm, *v)).unwrap_or(0);
+    let period_ms = if mask & 4 != 0 {
+        1_000
+    } else {
+        long_of(vm, args[3])
+    };
+    attach_rate_limiter(vm, builder, host, permits, period_ms)
+}
+
+pub(crate) fn rate_limit_interceptor_intercept(vm: &mut Vm, args: &[JValue]) -> R {
+    let self_obj = args[0];
+    let chain = args[1];
+    let request = match payload(vm, chain) {
+        Some(Native::Chain { request, .. }) => *request,
+        _ => return Err(npe(vm)),
+    };
+    let req_host = match payload(vm, request) {
+        Some(Native::Request { url, .. }) => extract_host_from_url(url),
+        _ => None,
+    };
+    let should_limit = match payload(vm, self_obj) {
+        Some(Native::RateLimiter { host, period_ms, .. }) => {
+            *period_ms > 0
+                && match host {
+                    None => true,
+                    Some(h) => req_host.as_deref() == Some(h.as_str()),
+                }
+        }
+        _ => false,
+    };
+    if should_limit {
+        loop {
+            let now = now_millis();
+            let wait_ms = match payload_mut(vm, self_obj) {
+                Some(Native::RateLimiter {
+                    permits,
+                    period_ms,
+                    timestamps,
+                    ..
+                }) => {
+                    let cutoff = now.saturating_sub(*period_ms);
+                    timestamps.retain(|&ts| ts > cutoff);
+                    if timestamps.len() < *permits {
+                        timestamps.push(now);
+                        0
+                    } else {
+                        let earliest = timestamps[0];
+                        (earliest.saturating_add(*period_ms) - now).max(1)
+                    }
+                }
+                _ => 0,
+            };
+            if wait_ms <= 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+        }
+    }
+    crate::vm::native::okhttp::chain_proceed(vm, &[chain, request])
 }
 
 // ---------------------------------------------------------------------------
@@ -1988,6 +2232,133 @@ pub const KEIYOUSHI_TABLE: &[NativeEntry] = &[
         "(I)V",
         true,
         http_exception_init
+    ),
+    // wasm: P0 Mihon host API shims (cloudflareClient, PUT/DELETE, getHomeUrl, PkceUtil, rateLimit/rateLimitHost).
+    ne!(
+        "Leu/kanade/tachiyomi/network/NetworkHelper;",
+        "getCloudflareClient",
+        "()Lokhttp3/OkHttpClient;",
+        true,
+        network_helper_get_client
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/RequestsKt;",
+        "PUT",
+        "(Ljava/lang/String;Lokhttp3/Headers;Lokhttp3/RequestBody;Lokhttp3/CacheControl;)Lokhttp3/Request;",
+        false,
+        requests_kt_put_default
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/RequestsKt;",
+        "PUT$default",
+        "(Ljava/lang/String;Lokhttp3/Headers;Lokhttp3/RequestBody;Lokhttp3/CacheControl;ILjava/lang/Object;)Lokhttp3/Request;",
+        false,
+        requests_kt_put_default
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/RequestsKt;",
+        "DELETE",
+        "(Ljava/lang/String;Lokhttp3/Headers;Lokhttp3/RequestBody;Lokhttp3/CacheControl;)Lokhttp3/Request;",
+        false,
+        requests_kt_delete_default
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/RequestsKt;",
+        "DELETE$default",
+        "(Ljava/lang/String;Lokhttp3/Headers;Lokhttp3/RequestBody;Lokhttp3/CacheControl;ILjava/lang/Object;)Lokhttp3/Request;",
+        false,
+        requests_kt_delete_default
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/source/online/HttpSource;",
+        "getHomeUrl",
+        "()Ljava/lang/String;",
+        true,
+        http_source_get_home_url
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/util/PkceUtil;",
+        "generateCodeVerifier",
+        "()Ljava/lang/String;",
+        true,
+        pkce_util_generate_code_verifier
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptorKt;",
+        "rateLimit",
+        "(Lokhttp3/OkHttpClient$Builder;IJLjava/util/concurrent/TimeUnit;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_time_unit
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptorKt;",
+        "rateLimit$default",
+        "(Lokhttp3/OkHttpClient$Builder;IJLjava/util/concurrent/TimeUnit;ILjava/lang/Object;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_time_unit
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptorKt;",
+        "rateLimit",
+        "(Lokhttp3/OkHttpClient$Builder;IJ)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_duration
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptorKt;",
+        "rateLimit$default",
+        "(Lokhttp3/OkHttpClient$Builder;IJILjava/lang/Object;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_duration
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        "rateLimitHost",
+        "(Lokhttp3/OkHttpClient$Builder;Lokhttp3/HttpUrl;IJLjava/util/concurrent/TimeUnit;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_host_time_unit
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        "rateLimitHost$default",
+        "(Lokhttp3/OkHttpClient$Builder;Lokhttp3/HttpUrl;IJLjava/util/concurrent/TimeUnit;ILjava/lang/Object;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_host_time_unit
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        "rateLimitHost",
+        "(Lokhttp3/OkHttpClient$Builder;Lokhttp3/HttpUrl;IJ)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_host_duration
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        "rateLimitHost$default",
+        "(Lokhttp3/OkHttpClient$Builder;Lokhttp3/HttpUrl;IJILjava/lang/Object;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_host_duration
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        "rateLimitHost",
+        "(Lokhttp3/OkHttpClient$Builder;Ljava/lang/String;IJ)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_host_duration
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        "rateLimitHost$default",
+        "(Lokhttp3/OkHttpClient$Builder;Ljava/lang/String;IJILjava/lang/Object;)Lokhttp3/OkHttpClient$Builder;",
+        false,
+        rate_limit_host_duration
+    ),
+    ne!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptor;",
+        "intercept",
+        "(Lokhttp3/Interceptor$Chain;)Lokhttp3/Response;",
+        true,
+        rate_limit_interceptor_intercept
     ),
 ];
 

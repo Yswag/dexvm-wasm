@@ -3,6 +3,30 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.14
+
+### Mihon Source Compatibility (P0)
+- **Host JS engines & Mihon Network / Utility APIs**:
+  - Added `eu.kanade.tachiyomi.network.JavaScriptEngine` (`<init>(Context)`, `evaluate(String, Continuation)`) and `com.squareup.duktape.Duktape` (`create`, `evaluate`, `close`) backed by `host.eval_js`.
+  - Added `NetworkHelper.getCloudflareClient()` and `RequestsKt.PUT` / `DELETE` (including `$default` overloads).
+  - Added `RateLimitInterceptorKt.rateLimit` and `SpecificHostRateLimitInterceptorKt.rateLimitHost` (`TimeUnit` and Kotlin `Duration` overloads, with inline-class mangling fallback in method resolution) backed by a real sliding-window `RateLimitInterceptor` routed through WASI `poll_oneoff` / host `sleep`.
+  - Added `eu.kanade.tachiyomi.util.PkceUtil.INSTANCE` and `generateCodeVerifier()`.
+- **Model Fields & URL Ops**:
+  - Exposed `Manga.updateStrategy` (`ALWAYS_UPDATE` / `ONLY_FETCH_ONCE`, adding `UpdateStrategy.ALWAYS_UPDATE`) and `Chapter.chapterNumber` (default `-1.0`, fixing Dalvik IEEE-754 float-bits decoding in `SChapter.setChapter_number`).
+  - Exposed `sources[].homeUrl` (`HttpSource.getHomeUrl()`) and added `homeUrl`, `mangaUrl`, and `chapterUrl` bridge ops.
+- **Manifest `<meta-data>` & App Icon**:
+  - Binary `AndroidManifest.xml` parser now extracts `versionCode` and `<application><meta-data>` entries, exposing `nsfw` (derived from `tachiyomix.contentWarning` / `tachiyomi.extension.nsfw`), `contentWarning`, `extensionLib`, `sourceClass`, `sourceFactory`, and `metaData` on `open.manifest` (and `sources[].nsfw`).
+  - Added `icon` bridge op returning `{ bytes, mime, base64 }` from the APK launcher icon.
+- **`ResolvableSource` (ext-lib 1.5+)**:
+  - Added `ResolvableSource` & `UriType` (`Manga` / `Chapter` / `Unknown`) shims, `sources[].resolvable: boolean`, and `resolveUri` op (`{ type, manga?, chapter? }`).
+
+### OkHttp & Diagnostics Fixes
+- **`Response.Builder.<init>()V`, `ResponseBody.contentType()`, and direct native `javaStack`** (fixes `zh.hikarinagi` v1.6.5 `fetchImage` AES-256-GCM decryption & 404 stack traces):
+  - Added `Lokhttp3/Response$Builder;.<init>()V`, `addHeader`, and `ResponseBody` `MediaType` propagation to `Response` `Content-Type`.
+
+### Tests
+- Added `test/v0214.test.mjs` and `test/p0.test.mjs`: all fixture APKs and 70/70 unit tests passing.
+
 ## v0.2.13
 
 ### Serialization Fixes

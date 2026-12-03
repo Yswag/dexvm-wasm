@@ -351,11 +351,19 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         Some("Ljava/lang/Enum;"),
         &[],
         0,
-        [sdef!(
-            "ONLY_FETCH_ONCE",
-            "Leu/kanade/tachiyomi/source/model/UpdateStrategy;",
-            ShimValue::Lazy(native::lazy_update_strategy_once)
-        ),]
+        [
+            // wasm: expose both ALWAYS_UPDATE (ordinal 0) and ONLY_FETCH_ONCE (ordinal 1).
+            sdef!(
+                "ALWAYS_UPDATE",
+                "Leu/kanade/tachiyomi/source/model/UpdateStrategy;",
+                ShimValue::Lazy(native::lazy_update_strategy_always)
+            ),
+            sdef!(
+                "ONLY_FETCH_ONCE",
+                "Leu/kanade/tachiyomi/source/model/UpdateStrategy;",
+                ShimValue::Lazy(native::lazy_update_strategy_once)
+            ),
+        ]
     ),
     // org.jsoup host shims (parsed via dom_query)
     #[cfg(feature = "jsoup")]
@@ -3956,6 +3964,92 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
             "INSTANCE",
             "Leu/kanade/tachiyomi/AppInfo;",
             ShimValue::Lazy(native::lazy_app_info_inst)
+        )]
+    ),
+    // wasm: PkceUtil is a Kotlin object; expose INSTANCE for OAuth2 PKCE code verifiers.
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/util/PkceUtil;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!(
+            "INSTANCE",
+            "Leu/kanade/tachiyomi/util/PkceUtil;",
+            ShimValue::Lazy(native::lazy_pkce_util_inst)
+        )]
+    ),
+    // wasm: RateLimitInterceptor & extension-function holders (ext-lib 1.3-1.5).
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptor;",
+        Some("Ljava/lang/Object;"),
+        &["Lokhttp3/Interceptor;"],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/network/interceptor/RateLimitInterceptorKt;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/network/interceptor/SpecificHostRateLimitInterceptorKt;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    // wasm: ResolvableSource & UriType (ext-lib 1.5+).
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/source/online/ResolvableSource;",
+        None,
+        &["Leu/kanade/tachiyomi/source/Source;"],
+        ACC_INTERFACE
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/source/online/UriType;",
+        None,
+        &[],
+        ACC_INTERFACE
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/source/online/UriType$Manga;",
+        Some("Ljava/lang/Object;"),
+        &["Leu/kanade/tachiyomi/source/online/UriType;"],
+        0,
+        [sdef!(
+            "INSTANCE",
+            "Leu/kanade/tachiyomi/source/online/UriType$Manga;",
+            ShimValue::Lazy(native::lazy_uri_type_manga)
+        )]
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/source/online/UriType$Chapter;",
+        Some("Ljava/lang/Object;"),
+        &["Leu/kanade/tachiyomi/source/online/UriType;"],
+        0,
+        [sdef!(
+            "INSTANCE",
+            "Leu/kanade/tachiyomi/source/online/UriType$Chapter;",
+            ShimValue::Lazy(native::lazy_uri_type_chapter)
+        )]
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Leu/kanade/tachiyomi/source/online/UriType$Unknown;",
+        Some("Ljava/lang/Object;"),
+        &["Leu/kanade/tachiyomi/source/online/UriType;"],
+        0,
+        [sdef!(
+            "INSTANCE",
+            "Leu/kanade/tachiyomi/source/online/UriType$Unknown;",
+            ShimValue::Lazy(native::lazy_uri_type_unknown)
         )]
     ),
     #[cfg(feature = "tachiyomi")]

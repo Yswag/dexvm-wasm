@@ -59,18 +59,35 @@ pub struct Manga {
     pub status: i32,
     pub thumbnail_url: String,
     pub url: String,
+    // wasm: Mihon SManga.update_strategy ("ALWAYS_UPDATE" | "ONLY_FETCH_ONCE").
+    pub update_strategy: Option<String>,
     // wasm: ext-lib 1.6 SManga.memo (JSON-encoded JsonObject).
     pub memo: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Chapter {
     pub name: String,
     pub url: String,
     pub date_upload: i64,
     pub scanlator: String,
+    // wasm: Mihon SChapter.chapter_number (-1.0 when unset).
+    pub chapter_number: f32,
     // wasm: ext-lib 1.6 SChapter.memo (JSON-encoded JsonObject).
     pub memo: Option<String>,
+}
+
+impl Default for Chapter {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            date_upload: 0,
+            scanlator: String::new(),
+            chapter_number: -1.0,
+            memo: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -741,6 +758,112 @@ impl Keiyoushi {
         vm.is_assignable(obj_class, target).unwrap_or(false)
     }
 
+    // wasm: true iff the source implements `ResolvableSource` (ext-lib 1.5+).
+    pub fn is_resolvable(&mut self, src: &Source) -> bool {
+        let vm = self.ctx.vm();
+        let Some(obj_class) = vm.arena.objects.get(src.inst as usize).map(|o| o.class) else {
+            return false;
+        };
+        let Ok(target) =
+            vm.ensure_class_by_desc("Leu/kanade/tachiyomi/source/online/ResolvableSource;")
+        else {
+            return false;
+        };
+        vm.is_assignable(obj_class, target).unwrap_or(false)
+    }
+
+    // wasm: HttpSource.getHomeUrl() (ext-lib 1.6), falling back to getBaseUrl().
+    pub fn home_url(&mut self, src: &Source) -> Result<String, JvmError> {
+        let v = self
+            .ctx
+            .invoke_on(src.inst, "getHomeUrl", "()Ljava/lang/String;", &[])
+            .or_else(|_| self.ctx.invoke_on(src.inst, "getBaseUrl", "()Ljava/lang/String;", &[]))?;
+        Ok(self.ctx.vm().str_of_jvalue(v).unwrap_or_default())
+    }
+
+    // wasm: HttpSource.getMangaUrl(SManga) (ext-lib 1.4+).
+    pub fn manga_url(&mut self, src: &Source, manga: &Manga) -> Result<String, JvmError> {
+        let sm = self.alloc_manga(manga)?;
+        let v = self.ctx.invoke_on(
+            src.inst,
+            "getMangaUrl",
+            "(Leu/kanade/tachiyomi/source/model/SManga;)Ljava/lang/String;",
+            &[sm],
+        )?;
+        Ok(self.ctx.vm().str_of_jvalue(v).unwrap_or_default())
+    }
+
+    // wasm: HttpSource.getChapterUrl(SChapter) (ext-lib 1.4+).
+    pub fn chapter_url(&mut self, src: &Source, chapter: &Chapter) -> Result<String, JvmError> {
+        let sc = self.alloc_chapter(chapter)?;
+        let v = self.ctx.invoke_on(
+            src.inst,
+            "getChapterUrl",
+            "(Leu/kanade/tachiyomi/source/model/SChapter;)Ljava/lang/String;",
+            &[sc],
+        )?;
+        Ok(self.ctx.vm().str_of_jvalue(v).unwrap_or_default())
+    }
+
+    // wasm: ResolvableSource.getUriType(String) -> "manga" | "chapter" | "unknown".
+    pub fn uri_type(&mut self, src: &Source, uri: &str) -> Result<String, JvmError> {
+        let uri_obj = self.ctx.vm().alloc_string(uri);
+        let v = self.ctx.invoke_on(
+            src.inst,
+            "getUriType",
+            "(Ljava/lang/String;)Leu/kanade/tachiyomi/source/online/UriType;",
+            &[uri_obj],
+        )?;
+        let desc = match v {
+            JValue::Obj(o) => {
+                let vm = self.ctx.vm();
+                vm.arena
+                    .objects
+                    .get(o as usize)
+                    .map(|obj| vm.str_of(vm.classes[obj.class as usize].descriptor).to_string())
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        Ok(match desc.as_str() {
+            "Leu/kanade/tachiyomi/source/online/UriType$Manga;" => "manga".into(),
+            "Leu/kanade/tachiyomi/source/online/UriType$Chapter;" => "chapter".into(),
+            _ => "unknown".into(),
+        })
+    }
+
+    // wasm: ResolvableSource.getManga(String) -> Option<Manga>.
+    pub fn resolve_manga(&mut self, src: &Source, uri: &str) -> Result<Option<Manga>, JvmError> {
+        let uri_obj = self.ctx.vm().alloc_string(uri);
+        let cont = self.suspend_cont()?;
+        let v = self.ctx.invoke_on(
+            src.inst,
+            "getManga",
+            "(Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+            &[uri_obj, cont],
+        )?;
+        if v.is_null_ref() {
+            return Ok(None);
+        }
+        self.read_manga(v)
+    }
+
+    // wasm: ResolvableSource.getChapter(String) -> Option<Chapter>.
+    pub fn resolve_chapter(&mut self, src: &Source, uri: &str) -> Result<Option<Chapter>, JvmError> {
+        let uri_obj = self.ctx.vm().alloc_string(uri);
+        let cont = self.suspend_cont()?;
+        let v = self.ctx.invoke_on(
+            src.inst,
+            "getChapter",
+            "(Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+            &[uri_obj, cont],
+        )?;
+        if v.is_null_ref() {
+            return Ok(None);
+        }
+        Ok(self.read_chapter(v))
+    }
+
     pub fn popular(&mut self, src: &Source, page: i32) -> Result<MangaPages, JvmError> {
         const FETCH_SIG: &str = "(I)Lrx/Observable;";
         if self.has_dex_method(src, "fetchPopularManga", FETCH_SIG) {
@@ -1306,9 +1429,13 @@ impl Keiyoushi {
                 status,
                 thumbnail_url,
                 url,
+                update_strategy,
                 memo,
-                ..
             }) => {
+                let update_strategy = match self.ctx.vm().payload_of(update_strategy) {
+                    Some(Native::Enum { name, .. }) => Some(name),
+                    _ => None,
+                };
                 let memo = self.read_memo(memo);
                 Ok(Some(Manga {
                     title,
@@ -1319,10 +1446,35 @@ impl Keiyoushi {
                     status,
                     thumbnail_url,
                     url,
+                    update_strategy,
                     memo,
                 }))
             }
             _ => Ok(None),
+        }
+    }
+
+    fn read_chapter(&mut self, c: JValue) -> Option<Chapter> {
+        if let Some(Native::SChapter {
+            name,
+            url,
+            date_upload,
+            scanlator,
+            chapter_number,
+            memo,
+        }) = self.ctx.vm().payload_of(c)
+        {
+            let memo = self.read_memo(memo);
+            Some(Chapter {
+                name,
+                url,
+                date_upload,
+                scanlator,
+                chapter_number,
+                memo,
+            })
+        } else {
+            None
         }
     }
 
@@ -1354,23 +1506,8 @@ impl Keiyoushi {
         };
         let mut out = Vec::with_capacity(items.len());
         for c in items {
-            if let Some(Native::SChapter {
-                name,
-                url,
-                date_upload,
-                scanlator,
-                memo,
-                ..
-            }) = self.ctx.vm().payload_of(c)
-            {
-                let memo = self.read_memo(memo);
-                out.push(Chapter {
-                    name,
-                    url,
-                    date_upload,
-                    scanlator,
-                    memo,
-                });
+            if let Some(ch) = self.read_chapter(c) {
+                out.push(ch);
             }
         }
         Ok(out)
@@ -1616,6 +1753,11 @@ impl Keiyoushi {
 
     fn alloc_manga(&mut self, m: &Manga) -> Result<JValue, JvmError> {
         let memo = self.alloc_memo(m.memo.as_deref())?;
+        let update_strategy = match m.update_strategy.as_deref() {
+            Some("ONLY_FETCH_ONCE") => crate::vm::native::lazy_update_strategy_once(self.ctx.vm()),
+            Some("ALWAYS_UPDATE") => crate::vm::native::lazy_update_strategy_always(self.ctx.vm()),
+            _ => JValue::Null,
+        };
         let cid = self.ctx.vm().ensure_class_by_desc(SMANGA)?;
         let payload = Native::SManga {
             title: m.title.clone(),
@@ -1626,7 +1768,7 @@ impl Keiyoushi {
             status: m.status,
             thumbnail_url: m.thumbnail_url.clone(),
             url: m.url.clone(),
-            update_strategy: JValue::Null,
+            update_strategy,
             memo,
         };
         Ok(JValue::Obj(self.ctx.vm().arena.alloc(
@@ -1636,7 +1778,7 @@ impl Keiyoushi {
         )))
     }
 
-    // wasm: allocate SChapter preserving date_upload, scanlator, and ext-lib 1.6 memo.
+    // wasm: allocate SChapter preserving date_upload, scanlator, chapter_number, and ext-lib 1.6 memo.
     fn alloc_chapter(&mut self, c: &Chapter) -> Result<JValue, JvmError> {
         let memo = self.alloc_memo(c.memo.as_deref())?;
         let cid = self.ctx.vm().ensure_class_by_desc(SCHAPTER)?;
@@ -1645,7 +1787,7 @@ impl Keiyoushi {
             url: c.url.clone(),
             date_upload: c.date_upload,
             scanlator: c.scanlator.clone(),
-            chapter_number: 0.0,
+            chapter_number: c.chapter_number,
             memo,
         };
         Ok(JValue::Obj(self.ctx.vm().arena.alloc(

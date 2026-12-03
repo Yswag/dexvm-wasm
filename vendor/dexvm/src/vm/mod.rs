@@ -1704,6 +1704,35 @@ impl Vm {
                 slot = Some((iface, s));
             }
         }
+        // wasm: Kotlin inline-class mangling fallback for shim methods (e.g.
+        // `rateLimit-exY8QGI` -> `rateLimit`, `rateLimit-exY8QGI$default` -> `rateLimit$default`).
+        if slot.is_none() {
+            let raw_name = self.str_of(mref.name).to_string();
+            if let Some((base, suffix)) = raw_name.split_once('-') {
+                let unmangled = if suffix.ends_with("$default") {
+                    format!("{base}$default")
+                } else {
+                    base.to_string()
+                };
+                let unmangled_id = self.intern(&unmangled);
+                let ukey = (unmangled_id, mref.sig);
+                let mut uc = c0;
+                loop {
+                    if let Some(s) = self
+                        .classes
+                        .get(uc as usize)
+                        .and_then(|cl| cl.dispatch.get(&ukey).copied())
+                    {
+                        slot = Some((uc, s));
+                        break;
+                    }
+                    match self.classes.get(uc as usize).and_then(|cl| cl.superclass) {
+                        Some(s) => uc = s,
+                        None => break,
+                    }
+                }
+            }
+        }
         let (found_class, slot) = slot.ok_or_else(|| {
             JvmError::Resolution(format!(
                 "no method {} {} found (on {} starting from {})",

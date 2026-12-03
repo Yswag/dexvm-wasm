@@ -21,6 +21,7 @@ struct Engine {
     k: Keiyoushi,
     sources: Option<Vec<Source>>,
     pref_screens: HashMap<i64, u32>,
+    manifest_nsfw: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -233,6 +234,7 @@ fn manga_json(m: &Manga) -> Value {
         "status": m.status,
         "thumbnailUrl": m.thumbnail_url,
         "url": m.url,
+        "updateStrategy": m.update_strategy.as_deref().unwrap_or("ALWAYS_UPDATE"),
     });
     if let Some(memo) = &m.memo {
         v["memo"] = json!(memo);
@@ -250,6 +252,11 @@ fn manga_from(v: &Value) -> Manga {
         status: v.get("status").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
         thumbnail_url: s(v, "thumbnailUrl"),
         url: s(v, "url"),
+        update_strategy: v
+            .get("updateStrategy")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
         memo: memo_from(v),
     }
 }
@@ -260,6 +267,7 @@ fn chapter_json(c: &Chapter) -> Value {
         "url": c.url,
         "dateUpload": c.date_upload,
         "scanlator": c.scanlator,
+        "chapterNumber": c.chapter_number,
     });
     if let Some(memo) = &c.memo {
         v["memo"] = json!(memo);
@@ -273,6 +281,11 @@ fn chapter_from(v: &Value) -> Chapter {
         url: s(v, "url"),
         date_upload: v.get("dateUpload").and_then(|x| x.as_i64()).unwrap_or(0),
         scanlator: s(v, "scanlator"),
+        chapter_number: v
+            .get("chapterNumber")
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(-1.0),
         memo: memo_from(v),
     }
 }
@@ -792,7 +805,16 @@ pub fn dispatch(op: &str, req: &Value) -> R<Value> {
         _ => {
             let h = handle_of(req)?;
             match op {
-                "sources" => with_engine(h, |e| { let srcs = sources_of(e)?; Ok(sources_json(&mut e.k, &srcs)) }),
+                "sources" => with_engine(h, |e| {
+                    let srcs = sources_of(e)?;
+                    let nsfw = e.manifest_nsfw;
+                    Ok(sources_json(&mut e.k, &srcs, nsfw))
+                }),
+                "icon" => with_engine(h, |e| op_icon(e)),
+                "homeUrl" => with_engine(h, |e| op_home_url(e, req)),
+                "mangaUrl" => with_engine(h, |e| op_manga_url(e, req)),
+                "chapterUrl" => with_engine(h, |e| op_chapter_url(e, req)),
+                "resolveUri" => with_engine(h, |e| op_resolve_uri(e, req)),
                 "headers" => with_engine(h, |e| op_headers(e, req)),
                 "popular" | "latest" => with_engine(h, |e| op_list(e, req, op)),
                 "filters" => with_engine(h, |e| op_filters(e, req)),
@@ -914,30 +936,66 @@ fn op_open(req: &Value) -> R<Value> {    use base64::Engine as _;
     }
 
     let manifest = k.manifest().ok();
+    let manifest_nsfw = manifest.as_ref().and_then(derive_manifest_nsfw);
     let manifest_json = match &manifest {
-        Some(m) => json!({
-            "packageId": m.package_id,
-            "appName": m.app_name,
-            "versionName": m.version_name,
-            "minSdk": m.min_sdk,
-            "targetSdk": m.target_sdk,
-            "iconResourceId": m.icon_resource_id,
-            // Mihon keeps NSFW in the extension index, not in the APK.
-            "nsfw": Value::Null,
-        }),
+        Some(m) => {
+            let meta = &m.meta_data;
+            json!({
+                "packageId": m.package_id,
+                "appName": m.app_name,
+                "versionName": m.version_name,
+                "versionCode": m.version_code,
+                "minSdk": m.min_sdk,
+                "targetSdk": m.target_sdk,
+                "iconResourceId": m.icon_resource_id,
+                "nsfw": manifest_nsfw,
+                "contentWarning": meta.get("tachiyomix.contentWarning"),
+                "extensionLib": meta.get("tachiyomix.extensionLib"),
+                "sourceClass": meta.get("tachiyomi.extension.class"),
+                "sourceFactory": meta.get("tachiyomi.extension.factory"),
+                "metaData": meta,
+            })
+        }
         None => Value::Null,
     };
 
     let handle = ENGINES.with(|e| {
         let mut v = e.borrow_mut();
-        v.push(Some(Engine { k, sources: None, pref_screens: HashMap::new() }));
+        v.push(Some(Engine {
+            k,
+            sources: None,
+            pref_screens: HashMap::new(),
+            manifest_nsfw,
+        }));
         (v.len() - 1) as u32
     });
 
     Ok(json!({"handle": handle, "manifest": manifest_json}))
 }
 
-fn sources_json(k: &mut Keiyoushi, srcs: &[Source]) -> Value {
+fn derive_manifest_nsfw(m: &dexvm::manifest::AppManifest) -> Option<bool> {
+    if let Some(cw) = m.meta_data.get("tachiyomix.contentWarning") {
+        let up = cw.trim().to_ascii_uppercase();
+        if up == "0" || up.contains("SAFE") || up == "NONE" {
+            return Some(false);
+        }
+        if up == "1" || up == "2" || up.contains("NSFW") || up.contains("MIXED") || up.contains("ADULT") {
+            return Some(true);
+        }
+    }
+    if let Some(v) = m.meta_data.get("tachiyomi.extension.nsfw") {
+        let low = v.trim().to_ascii_lowercase();
+        if low == "1" || low == "true" {
+            return Some(true);
+        }
+        if low == "0" || low == "false" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn sources_json(k: &mut Keiyoushi, srcs: &[Source], manifest_nsfw: Option<bool>) -> Value {
     let mut out = Vec::new();
     for src in srcs {
         let id = k.source_id(src).unwrap_or(-1);
@@ -945,12 +1003,14 @@ fn sources_json(k: &mut Keiyoushi, srcs: &[Source]) -> Value {
         let lang = k.source_lang(src).unwrap_or_default();
         let supports_latest = k.supports_latest(src).unwrap_or(false);
         let configurable = k.is_configurable(src);
+        let resolvable = k.is_resolvable(src);
         let base_url = k
             .ctx()
             .invoke_on(src.inst(), "getBaseUrl", "()Ljava/lang/String;", &[])
             .ok()
             .and_then(|v| str_of_opt(k, v))
             .unwrap_or_default();
+        let home_url = k.home_url(src).unwrap_or_else(|_| base_url.clone());
         out.push(json!({
             // i64 source ids do not survive a JSON number round-trip through
             // JS doubles (they exceed 2^53), so they are sent as strings.
@@ -958,12 +1018,99 @@ fn sources_json(k: &mut Keiyoushi, srcs: &[Source]) -> Value {
             "name": name,
             "lang": lang,
             "baseUrl": base_url,
+            "homeUrl": home_url,
             "supportsLatest": supports_latest,
             "configurable": configurable,
-            "nsfw": Value::Null,
+            "resolvable": resolvable,
+            "nsfw": manifest_nsfw,
         }));
     }
     Value::Array(out)
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn op_icon(e: &mut Engine) -> R<Value> {
+    use base64::Engine as _;
+    match e.k.app_icon() {
+        Some(bytes) => {
+            let mime = sniff_image_mime(&bytes);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            Ok(json!({
+                "bytes": bytes.len(),
+                "mime": mime,
+                "base64": b64,
+            }))
+        }
+        None => Ok(Value::Null),
+    }
+}
+
+fn op_home_url(e: &mut Engine, req: &Value) -> R<Value> {
+    let id = id_arg(req);
+    let src = source_by_id(e, id)?;
+    match e.k.home_url(&src) {
+        Ok(url) => Ok(json!({ "url": url })),
+        Err(er) => Err(java_err(&mut e.k, er)),
+    }
+}
+
+fn op_manga_url(e: &mut Engine, req: &Value) -> R<Value> {
+    let id = id_arg(req);
+    let manga = manga_from(req.get("manga").unwrap_or(&Value::Null));
+    let src = source_by_id(e, id)?;
+    match e.k.manga_url(&src, &manga) {
+        Ok(url) => Ok(json!({ "url": url })),
+        Err(er) => Err(java_err(&mut e.k, er)),
+    }
+}
+
+fn op_chapter_url(e: &mut Engine, req: &Value) -> R<Value> {
+    let id = id_arg(req);
+    let chapter = chapter_from(req.get("chapter").unwrap_or(&Value::Null));
+    let src = source_by_id(e, id)?;
+    match e.k.chapter_url(&src, &chapter) {
+        Ok(url) => Ok(json!({ "url": url })),
+        Err(er) => Err(java_err(&mut e.k, er)),
+    }
+}
+
+fn op_resolve_uri(e: &mut Engine, req: &Value) -> R<Value> {
+    let id = id_arg(req);
+    let uri = s(req, "uri");
+    let src = source_by_id(e, id)?;
+    if !e.k.is_resolvable(&src) {
+        return Ok(json!({ "type": "unknown" }));
+    }
+    let kind = match e.k.uri_type(&src, &uri) {
+        Ok(k) => k,
+        Err(er) => return Err(java_err(&mut e.k, er)),
+    };
+    match kind.as_str() {
+        "manga" => match e.k.resolve_manga(&src, &uri) {
+            Ok(Some(m)) => Ok(json!({ "type": "manga", "manga": manga_json(&m) })),
+            Ok(None) => Ok(json!({ "type": "manga", "manga": Value::Null })),
+            Err(er) => Err(java_err(&mut e.k, er)),
+        },
+        "chapter" => match e.k.resolve_chapter(&src, &uri) {
+            Ok(Some(c)) => Ok(json!({ "type": "chapter", "chapter": chapter_json(&c) })),
+            Ok(None) => Ok(json!({ "type": "chapter", "chapter": Value::Null })),
+            Err(er) => Err(java_err(&mut e.k, er)),
+        },
+        _ => Ok(json!({ "type": "unknown" })),
+    }
 }
 
 fn op_list(e: &mut Engine, req: &Value, op: &str) -> R<Value> {

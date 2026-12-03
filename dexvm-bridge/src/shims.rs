@@ -216,6 +216,14 @@ fn quickjs_close(_vm: &mut Vm, _args: &[JValue]) -> Result<JValue, NatErr> {
     Ok(JValue::Null)
 }
 
+fn duktape_create(vm: &mut Vm, _args: &[JValue]) -> Result<JValue, NatErr> {
+    let cid = vm
+        .ensure_class_by_desc("Lcom/squareup/duktape/Duktape;")
+        .map_err(NatErr::Fatal)?;
+    let inst = vm.alloc_instance(cid).map_err(NatErr::Fatal)?;
+    Ok(JValue::Obj(inst))
+}
+
 // --- android.webkit.CookieManager ------------------------------------------
 // Backed by the bridge's cookie jar, which `host.http` also reads/writes, so
 // cookies set by an extension (or pushed in by the host's WebView flow) are
@@ -404,5 +412,49 @@ pub const EXTRA_NATIVES: &[NativeEntry] = &[
         "(Ljava/lang/String;)Ljava/lang/String;",
         true,
         headers_builder_get,
+    ),
+    // eu.kanade.tachiyomi.network.JavaScriptEngine (ext-lib 1.4+)
+    entry!(
+        "Leu/kanade/tachiyomi/network/JavaScriptEngine;",
+        "<init>",
+        "(Landroid/content/Context;)V",
+        true,
+        noop,
+    ),
+    entry!(
+        "Leu/kanade/tachiyomi/network/JavaScriptEngine;",
+        "evaluate",
+        "(Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+        true,
+        quickjs_evaluate,
+    ),
+    // com.squareup.duktape.Duktape (legacy JS engine)
+    entry!(
+        "Lcom/squareup/duktape/Duktape;",
+        "create",
+        "()Lcom/squareup/duktape/Duktape;",
+        false,
+        duktape_create,
+    ),
+    entry!(
+        "Lcom/squareup/duktape/Duktape;",
+        "evaluate",
+        "(Ljava/lang/String;)Ljava/lang/Object;",
+        true,
+        quickjs_evaluate,
+    ),
+    entry!(
+        "Lcom/squareup/duktape/Duktape;",
+        "evaluate",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+        true,
+        quickjs_evaluate,
+    ),
+    entry!(
+        "Lcom/squareup/duktape/Duktape;",
+        "close",
+        "()V",
+        true,
+        quickjs_close,
     ),
 ];

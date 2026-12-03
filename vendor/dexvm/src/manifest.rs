@@ -25,6 +25,8 @@ pub struct AppManifest {
     pub app_name: String,
     /// The `manifest` `android:versionName`, when declared.
     pub version_name: Option<String>,
+    /// wasm: The `manifest` `android:versionCode`, when declared.
+    pub version_code: Option<i64>,
     /// The `uses-sdk` `android:minSdkVersion`, when declared.
     pub min_sdk: Option<u32>,
     /// The `uses-sdk` `android:targetSdkVersion`, when declared.
@@ -34,6 +36,8 @@ pub struct AppManifest {
     /// [`ResourceTable::path`] and to the icon file with
     /// [`crate::Context::icon_bytes`].
     pub icon_resource_id: Option<u32>,
+    /// wasm: `<application><meta-data android:name="..." android:value="..."/></application>` entries.
+    pub meta_data: HashMap<String, String>,
 }
 
 /// Errors produced while parsing an APK's manifest or resource table.
@@ -298,9 +302,11 @@ pub fn parse_manifest(
         package_id: String::new(),
         app_name: String::new(),
         version_name: None,
+        version_code: None,
         min_sdk: None,
         target_sdk: None,
         icon_resource_id: None,
+        meta_data: HashMap::new(),
     };
     let mut off = 8usize;
     while off + 8 <= data.len() {
@@ -324,6 +330,8 @@ pub fn parse_manifest(
                 stack.push(el_name.clone());
                 let mut label: Option<AttrValue> = None;
                 let mut icon: Option<AttrValue> = None;
+                let mut meta_name: Option<String> = None;
+                let mut meta_value: Option<AttrValue> = None;
                 for i in 0..attr_count {
                     let a = off + 16 + attr_start + i * attr_size;
                     if a + 20 > end {
@@ -353,11 +361,27 @@ pub fn parse_manifest(
                                     manifest.version_name = Some(s);
                                 }
                             }
+                            Some("versionCode") => {
+                                if let AttrValue::Int(v) = value {
+                                    manifest.version_code = Some(i64::from(v));
+                                }
+                            }
                             _ => {}
                         },
                         "application" => match name.as_deref() {
                             Some("label") => label = Some(value),
                             Some("icon") => icon = Some(value),
+                            _ => {}
+                        },
+                        "meta-data" => match name.as_deref() {
+                            Some("name") => {
+                                if let AttrValue::Str(s) = value {
+                                    meta_name = Some(s);
+                                }
+                            }
+                            Some("value") | Some("resource") => {
+                                meta_value = Some(value);
+                            }
                             _ => {}
                         },
                         "uses-sdk" => match name.as_deref() {
@@ -374,6 +398,19 @@ pub fn parse_manifest(
                             _ => {}
                         },
                         _ => {}
+                    }
+                }
+                if let (Some(k), Some(v)) = (meta_name, meta_value) {
+                    let resolved = match v {
+                        AttrValue::Str(s) => Some(s),
+                        AttrValue::Int(n) => Some(n.to_string()),
+                        AttrValue::Ref(id) => resources
+                            .and_then(|r| r.string(id))
+                            .or_else(|| Some(format!("@0x{id:08x}"))),
+                        AttrValue::Other => None,
+                    };
+                    if let Some(val) = resolved {
+                        manifest.meta_data.insert(k, val);
                     }
                 }
                 if let Some(AttrValue::Ref(id)) = icon {
@@ -536,7 +573,10 @@ fn attr_name(strings: &[String], raw: u32) -> Option<String> {
             0x0101_0001 => Some("label".into()),
             0x0101_0002 => Some("icon".into()),
             0x0101_0003 => Some("name".into()),
-            0x0101_021b => Some("versionName".into()),
+            0x0101_0024 => Some("value".into()),
+            0x0101_0025 => Some("resource".into()),
+            0x0101_021b => Some("versionCode".into()),
+            0x0101_021c => Some("versionName".into()),
             0x0101_020c => Some("minSdkVersion".into()),
             0x0101_0270 => Some("targetSdkVersion".into()),
             _ => None,

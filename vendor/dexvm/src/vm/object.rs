@@ -570,6 +570,13 @@ pub enum Native {
         interceptors: Vec<JValue>,
         network_interceptors: Vec<JValue>,
     },
+    /// wasm: eu.kanade.tachiyomi.network.interceptor.RateLimitInterceptor state.
+    RateLimiter {
+        host: Option<String>,
+        permits: usize,
+        period_ms: i64,
+        timestamps: Vec<i64>,
+    },
     /// okhttp3.HttpUrl / HttpUrl$Builder: URL being built.
     HttpUrl(String),
     /// okhttp3.FormBody / FormBody$Builder: name/value pairs.
@@ -1355,7 +1362,8 @@ impl Native {
             | Native::EcPrivateKeySpec { .. }
             | Native::EcPublicKey { .. }
             | Native::EcPrivateKey { .. }
-            | Native::KeyAgreement { .. } => {}
+            | Native::KeyAgreement { .. }
+            | Native::RateLimiter { .. } => {}
         }
     }
 }
