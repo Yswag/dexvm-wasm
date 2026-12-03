@@ -574,6 +574,18 @@ fn response_bytes(k: &mut Keiyoushi, resp: JValue) -> Result<Vec<u8>, String> {
     }
 }
 
+fn response_content_type(k: &mut Keiyoushi, resp: JValue) -> Option<String> {
+    match k.ctx().vm().payload_of(resp) {
+        Some(Native::Response { headers, .. }) => headers
+            .iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.split(';').next().unwrap_or("").trim().to_string())
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
 
 fn preference_value(v: &Value) -> PreferenceValue {
     match v {
@@ -1146,18 +1158,19 @@ fn op_fetch_image(e: &mut Engine, req: &Value) -> R<Value> {
     LAST_CONTENT_TYPE.with(|c| *c.borrow_mut() = None);
     DEFAULT_REFERER.with(|c| *c.borrow_mut() = base_url_of(&mut e.k, &src));
     take_http_error();
-    let bytes = match image_response(&mut e.k, &src, &page, &url) {
+    let (bytes, resp_mime) = match image_response(&mut e.k, &src, &page, &url) {
         Ok(resp) => match response_bytes(&mut e.k, resp) {
-            Ok(b) => b,
+            Ok(b) => (b, response_content_type(&mut e.k, resp)),
             Err(msg) => return Err(fail(e, "java", msg)),
         },
         Err(JvmError::Resolution(_)) => match e.k.image_data(&src, &url) {
-            Ok(b) => b,
+            Ok(b) => (b, None),
             Err(er) => return Err(java_err(&mut e.k, er)),
         },
         Err(er) => return Err(java_err(&mut e.k, er)),
     };
-    let mime = LAST_CONTENT_TYPE.with(|c| c.borrow_mut().take());
+    let last_mime = LAST_CONTENT_TYPE.with(|c| c.borrow_mut().take());
+    let mime = resp_mime.or(last_mime);
     Ok(json!({
         "url": url,
         "bytes": bytes.len(),

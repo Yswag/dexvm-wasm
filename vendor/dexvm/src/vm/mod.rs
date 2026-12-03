@@ -1547,7 +1547,16 @@ impl Vm {
                             set_current_native(None);
                         }
                         match err {
-                            NatErr::Throw(ex) => Err(JvmError::Uncaught(ex)),
+                            NatErr::Throw(ex) => {
+                                let native_name = format!(
+                                    "{}::{}{}",
+                                    self.str_of(key.0),
+                                    self.str_of(key.1),
+                                    self.str_of(key.2)
+                                );
+                                self.record_uncaught_frames(ex, Some(native_name), Vec::new());
+                                Err(JvmError::Uncaught(ex))
+                            }
                             NatErr::Fatal(e) => Err(e),
                         }
                     }

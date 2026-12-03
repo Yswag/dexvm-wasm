@@ -400,7 +400,7 @@ fn binary_body_plumbing() {
 
         // Response.body() -> ResponseBody with RespBody payload
         let body = response_body(vm, &[resp]).unwrap();
-        assert!(matches!(payload(vm, body), Some(Native::RespBody(_))));
+        assert!(matches!(payload(vm, body), Some(Native::RespBody { .. })));
 
         // byteStream -> ByteArrayInputStream; BufferedReader-ish read back
         let stream = response_body_bytes_stream(vm, &[body]).unwrap();

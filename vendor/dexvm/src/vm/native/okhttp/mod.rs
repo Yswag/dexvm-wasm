@@ -501,14 +501,22 @@ pub(crate) fn response_header_default(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn response_body(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::Response { body, .. }) = payload(vm, args[0]) else {
+    let Some(Native::Response { body, headers, .. }) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
+    let content_type = headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone());
     match body {
         Some(bytes) => alloc(
             vm,
             "Lokhttp3/ResponseBody;",
-            Native::RespBody(bytes.clone()),
+            Native::RespBody {
+                bytes: bytes.clone(),
+                content_type,
+            },
         ),
         None => alloc(vm, "Lokhttp3/ResponseBody;", Native::Str(String::new())),
     }
@@ -532,7 +540,7 @@ pub(crate) fn response_body_bytes_arr(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn resp_body_bytes(vm: &mut Vm, v: JValue) -> Result<Vec<u8>, NatErr> {
     match payload(vm, v) {
-        Some(Native::RespBody(b)) => Ok(b.clone()),
+        Some(Native::RespBody { bytes, .. }) => Ok(bytes.clone()),
         Some(Native::Str(s)) => Ok(s.as_bytes().to_vec()),
         _ => Err(npe(vm)),
     }
@@ -551,7 +559,7 @@ pub(crate) fn response_close(_vm: &mut Vm, _args: &[JValue]) -> R {
 
 pub(crate) fn response_body_len(vm: &mut Vm, args: &[JValue]) -> R {
     let len = match payload(vm, args[0]) {
-        Some(Native::RespBody(b)) => b.len(),
+        Some(Native::RespBody { bytes, .. }) => bytes.len(),
         Some(Native::Str(s)) => s.len(),
         _ => return Err(npe(vm)),
     };
@@ -560,7 +568,7 @@ pub(crate) fn response_body_len(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn response_body_string(vm: &mut Vm, args: &[JValue]) -> R {
     let s = match payload(vm, args[0]) {
-        Some(Native::RespBody(b)) => String::from_utf8_lossy(b).into_owned(),
+        Some(Native::RespBody { bytes, .. }) => String::from_utf8_lossy(bytes).into_owned(),
         _ => match jstr(vm, args[0]) {
             Ok(s) => s,
             Err(_) => return Err(npe(vm)),
@@ -1602,25 +1610,51 @@ pub(crate) fn response_body_companion_create_source(vm: &mut Vm, args: &[JValue]
         Some(Native::OkioBuf { bytes, pos }) => bytes[*pos..].to_vec(),
         _ => Vec::new(),
     };
-    alloc(vm, "Lokhttp3/ResponseBody;", Native::RespBody(bytes))
+    let content_type = args.get(2).and_then(|&v| media_type_of(vm, v));
+    alloc(
+        vm,
+        "Lokhttp3/ResponseBody;",
+        Native::RespBody {
+            bytes,
+            content_type,
+        },
+    )
 }
 
 pub(crate) fn response_body_companion_create_bytes(vm: &mut Vm, args: &[JValue]) -> R {
     let bytes = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
-    alloc(vm, "Lokhttp3/ResponseBody;", Native::RespBody(bytes))
+    let content_type = args.get(2).and_then(|&v| media_type_of(vm, v));
+    alloc(
+        vm,
+        "Lokhttp3/ResponseBody;",
+        Native::RespBody {
+            bytes,
+            content_type,
+        },
+    )
 }
 
 pub(crate) fn response_body_companion_create_string(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[1])?;
+    let content_type = args.get(2).and_then(|&v| media_type_of(vm, v));
     alloc(
         vm,
         "Lokhttp3/ResponseBody;",
-        Native::RespBody(s.into_bytes()),
+        Native::RespBody {
+            bytes: s.into_bytes(),
+            content_type,
+        },
     )
 }
 
-pub(crate) fn response_body_content_type(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Null)
+pub(crate) fn response_body_content_type(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::RespBody { content_type, .. }) = payload(vm, args[0]) else {
+        return Ok(JValue::Null);
+    };
+    match content_type {
+        Some(mt) => alloc(vm, "Lokhttp3/MediaType;", Native::Str(mt.clone())),
+        None => Ok(JValue::Null),
+    }
 }
 
 pub(crate) fn cookie_name(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2225,11 +2259,25 @@ pub(crate) fn request_builder_delete_default(vm: &mut Vm, args: &[JValue]) -> R 
 }
 
 pub(crate) fn response_peek_body(vm: &mut Vm, args: &[JValue]) -> R {
-    let bytes = match payload(vm, args[0]) {
-        Some(Native::Response { body, .. }) => body.clone().unwrap_or_default(),
+    let (bytes, content_type) = match payload(vm, args[0]) {
+        Some(Native::Response { body, headers, .. }) => {
+            let ct = headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone());
+            (body.clone().unwrap_or_default(), ct)
+        }
         _ => return Err(npe(vm)),
     };
-    alloc(vm, "Lokhttp3/ResponseBody;", Native::RespBody(bytes))
+    alloc(
+        vm,
+        "Lokhttp3/ResponseBody;",
+        Native::RespBody {
+            bytes,
+            content_type,
+        },
+    )
 }
 
 pub(crate) fn response_is_redirect(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2367,7 +2415,7 @@ pub(crate) fn form_body_content_type(vm: &mut Vm, _args: &[JValue]) -> R {
 pub(crate) fn request_body_content_length(vm: &mut Vm, args: &[JValue]) -> R {
     let len = match payload(vm, args[0]) {
         Some(Native::Str(s)) => s.len(),
-        Some(Native::RespBody(b)) => b.len(),
+        Some(Native::RespBody { bytes, .. }) => bytes.len(),
         Some(Native::RequestBody { data, .. }) => data.len(),
         _ => 0,
     };
@@ -2401,7 +2449,7 @@ fn form_encode_component(value: &str) -> String {
 pub(crate) fn request_body_write_to(vm: &mut Vm, args: &[JValue]) -> R {
     let data = match payload(vm, args[0]) {
         Some(Native::Str(s)) => s.as_bytes().to_vec(),
-        Some(Native::RespBody(b)) => b.clone(),
+        Some(Native::RespBody { bytes, .. }) => bytes.clone(),
         Some(Native::RequestBody { data, .. }) => data.clone(),
         Some(Native::FormBody(fields)) => fields
             .iter()
@@ -2413,7 +2461,7 @@ pub(crate) fn request_body_write_to(vm: &mut Vm, args: &[JValue]) -> R {
             let kind = match other {
                 Native::Opaque => "Opaque",
                 Native::Str(_) => "Str",
-                Native::RespBody(_) => "RespBody",
+                Native::RespBody { .. } => "RespBody",
                 Native::RequestBody { .. } => "RequestBody",
                 Native::FormBody(_) => "FormBody",
                 _ => "other",
@@ -2575,7 +2623,9 @@ pub(crate) fn http_url_query(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn response_body_companion_create_source_default(vm: &mut Vm, args: &[JValue]) -> R {
-    response_body_companion_create_source(vm, &[args[0], args[1], args[2], args[3]])
+    let mask = args.get(4).map(|&v| int_of(vm, v)).unwrap_or(0);
+    let mt = if mask & 1 != 0 { JValue::Null } else { args[2] };
+    response_body_companion_create_source(vm, &[args[0], args[1], mt, args[3]])
 }
 
 pub(crate) fn request_body_companion_create_string_default(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2935,11 +2985,19 @@ pub(crate) fn response_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
         *prior,
     );
     // wasm: OkHttp Response.newBuilder() preserves body and priorResponse!
+    let content_type = headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone());
     let body_obj = match body_bytes {
         Some(bytes) => Some(alloc(
             vm,
             "Lokhttp3/ResponseBody;",
-            Native::RespBody(bytes),
+            Native::RespBody {
+                bytes,
+                content_type,
+            },
         )?),
         None => None,
     };
@@ -2958,11 +3016,34 @@ pub(crate) fn response_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
     )
 }
 
+pub(crate) fn response_builder_init(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Lokhttp3/Response$Builder;",
+        Native::ResponseBuilder {
+            code: 200,
+            message: String::new(),
+            headers: Vec::new(),
+            body: None,
+            request: None,
+            prior: None,
+        },
+    )
+}
+
 pub(crate) fn response_builder_body(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::ResponseBuilder { body, .. }) = payload_mut(vm, args[0]) else {
+    let body_ct = match payload(vm, args[1]) {
+        Some(Native::RespBody { content_type, .. }) => content_type.clone(),
+        _ => None,
+    };
+    let Some(Native::ResponseBuilder { body, headers, .. }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     *body = Some(args[1]);
+    if let Some(ct) = body_ct {
+        headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case("content-type"));
+        headers.push(("Content-Type".to_string(), ct));
+    }
     Ok(args[0])
 }
 
@@ -2973,6 +3054,16 @@ pub(crate) fn response_builder_header(vm: &mut Vm, args: &[JValue]) -> R {
         return Err(npe(vm));
     };
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+    headers.push((name, value));
+    Ok(args[0])
+}
+
+pub(crate) fn response_builder_add_header(vm: &mut Vm, args: &[JValue]) -> R {
+    let name = jstr(vm, args[1])?;
+    let value = jstr(vm, args[2])?;
+    let Some(Native::ResponseBuilder { headers, .. }) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
     headers.push((name, value));
     Ok(args[0])
 }
@@ -3034,7 +3125,7 @@ pub(crate) fn response_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let body = match body {
         Some(b) => match payload(vm, b) {
-            Some(Native::RespBody(bs)) => Some(bs.clone()),
+            Some(Native::RespBody { bytes, .. }) => Some(bytes.clone()),
             Some(Native::Str(s)) => Some(s.clone().into_bytes()),
             _ => vm.object_bytes(b),
         },
@@ -3118,8 +3209,10 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/Response;", "priorResponse", "()Lokhttp3/Response;", true, response_prior_response),
     ne!("Lokhttp3/Interceptor$Chain;", "connection", "()Lokhttp3/Connection;", true, chain_connection),
     ne!("Lokhttp3/Response;", "newBuilder", "()Lokhttp3/Response$Builder;", true, response_new_builder),
+    ne!("Lokhttp3/Response$Builder;", "<init>", "()V", true, response_builder_init),
     ne!("Lokhttp3/Response$Builder;", "body", "(Lokhttp3/ResponseBody;)Lokhttp3/Response$Builder;", true, response_builder_body),
     ne!("Lokhttp3/Response$Builder;", "header", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Response$Builder;", true, response_builder_header),
+    ne!("Lokhttp3/Response$Builder;", "addHeader", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Response$Builder;", true, response_builder_add_header),
     ne!("Lokhttp3/Response$Builder;", "code", "(I)Lokhttp3/Response$Builder;", true, response_builder_code),
     ne!("Lokhttp3/Response$Builder;", "message", "(Ljava/lang/String;)Lokhttp3/Response$Builder;", true, response_builder_message),
     ne!("Lokhttp3/Response$Builder;", "priorResponse", "(Lokhttp3/Response;)Lokhttp3/Response$Builder;", true, response_builder_prior_response),

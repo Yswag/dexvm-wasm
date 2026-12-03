@@ -264,8 +264,11 @@ pub enum Native {
     },
     /// java.util.regex.Matcher.
     Matcher(MatcherState),
-    /// okhttp3.ResponseBody with a binary payload (image bytes etc.).
-    RespBody(Vec<u8>),
+    /// okhttp3.ResponseBody with a binary payload (image bytes etc.) and optional MediaType.
+    RespBody {
+        bytes: Vec<u8>,
+        content_type: Option<String>,
+    },
     /// okhttp3.RequestBody: serialized bytes plus the media type supplied by
     /// the extension (used for the `Content-Type` request header).
     RequestBody {
@@ -1322,7 +1325,7 @@ impl Native {
             | Native::CharRange(..)
             | Native::LongRange(..)
             | Native::ArrayDesc(_)
-            | Native::RespBody(_)
+            | Native::RespBody { .. }
             | Native::RequestBody { .. }
             | Native::ByteArrayInputStream { .. }
             | Native::Reader(_)
