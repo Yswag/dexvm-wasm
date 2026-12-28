@@ -304,6 +304,11 @@ pub enum Native {
     Mutex {
         locked: bool,
     },
+    /// kotlinx.coroutines Semaphore state (synchronous cooperative VM).
+    Semaphore {
+        permits: i32,
+        max: i32,
+    },
     /// java.time.LocalDate (signed days since epoch).
     LocalDay(i64),
     /// java.time.Instant / ZonedDateTime (epoch millis).
@@ -1136,6 +1141,7 @@ impl Native {
             Native::Array(ArrayData::Obj(v)) => push_all(v, out),
             Native::Base64(_) => {}
             Native::Comparator { selectors, .. } => push_all(selectors, out),
+            Native::Semaphore { .. } => {}
             // ProtoDecoder holds no JValue references (only wire data).
             Native::ProtoDecoder { .. } => {}
             Native::Throwable { cause, .. } => push(Some(cause), out),

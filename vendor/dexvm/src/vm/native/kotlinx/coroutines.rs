@@ -92,6 +92,48 @@ pub(crate) fn completable_deferred_value(vm: &mut Vm, args: &[JValue]) -> R {
         },
     )
 }
+pub(crate) fn semaphore_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let permits = int_of(vm, args[0]);
+    let mask = int_of(vm, args[2]);
+    let acquired = if mask & 2 != 0 { 0 } else { int_of(vm, args[1]) };
+    if permits < 0 || acquired < 0 || acquired > permits {
+        return Err(iae(vm, "Semaphore permits must be non-negative and acquired <= permits"));
+    }
+    alloc(
+        vm,
+        "Lkotlinx/coroutines/sync/Semaphore;",
+        Native::Semaphore {
+            permits: permits - acquired,
+            max: permits,
+        },
+    )
+}
+pub(crate) fn semaphore_acquire(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::Semaphore { permits, .. }) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    if *permits > 0 {
+        *permits -= 1;
+    }
+    Ok(JValue::Null)
+}
+pub(crate) fn semaphore_release(vm: &mut Vm, args: &[JValue]) -> R {
+    let count = if args.len() > 1 { int_of(vm, args[1]) } else { 1 };
+    if count < 0 {
+        return Err(iae(vm, "Semaphore release count must be non-negative"));
+    }
+    let Some(Native::Semaphore { permits, max }) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    *permits = (*permits).saturating_add(count).min(*max);
+    Ok(JValue::Null)
+}
+pub(crate) fn semaphore_available(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::Semaphore { permits, .. }) => Ok(JValue::Int(*permits)),
+        _ => Err(npe(vm)),
+    }
+}
 pub(crate) fn mutex_default(vm: &mut Vm, args: &[JValue]) -> R {
     // `Mutex$default(Z, I, Object)`: bit 0 of the mask means `locked` is
     // defaulted to false; otherwise honour the passed initial state.
@@ -739,6 +781,11 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/AwaitKt;", "awaitAll", "(Ljava/util/Collection;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, deferred_await_all),
     ne!("Lkotlinx/coroutines/AwaitKt;", "awaitAll", "([Lkotlinx/coroutines/Deferred;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, deferred_await_all_vararg),
     ne!("Lkotlinx/coroutines/sync/MutexKt;", "Mutex$default", "(ZILjava/lang/Object;)Lkotlinx/coroutines/sync/Mutex;", false, mutex_default),
+    ne!("Lkotlinx/coroutines/sync/SemaphoreKt;", "Semaphore$default", "(IIILjava/lang/Object;)Lkotlinx/coroutines/sync/Semaphore;", false, semaphore_default),
+    ne!("Lkotlinx/coroutines/sync/Semaphore;", "acquire", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, semaphore_acquire),
+    ne!("Lkotlinx/coroutines/sync/Semaphore;", "release", "()V", true, semaphore_release),
+    ne!("Lkotlinx/coroutines/sync/Semaphore;", "release", "(I)V", true, semaphore_release),
+    ne!("Lkotlinx/coroutines/sync/Semaphore;", "getAvailablePermits", "()I", true, semaphore_available),
     ne!("Lkotlinx/coroutines/sync/Mutex;", "lock", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, mutex_lock),
     // wasm: Kotlin Mutex.lock/tryLock/unlock take an optional `owner: Any?` parameter.
     ne!("Lkotlinx/coroutines/sync/Mutex;", "lock", "(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, mutex_lock),
