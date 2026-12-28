@@ -3,6 +3,13 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.19
+
+### Fixes (v0.2.18 regressions)
+- **Infinite sequences**: `Sequence.iterator()` now returns a lazy cursor that pulls one item per `next()` instead of materialising the whole sequence, so `generateSequence(0L) { it + 1 }.first { ... }` (包子 GatekeeperInterceptor) terminates instead of hitting the interpreter budget and trapping.
+- **Quoted JSON numbers/booleans**: `Int`, `Long`, `Bool`, `Float` and `Double` deserializers accept string literals such as `"12"` regardless of `isLenient`, matching kotlinx and fixing `Expected int literal but got str(12)` on GoDa, TIBIU and 崩坏3.
+- **Cookie Domain**: a `Set-Cookie` whose `Domain` equals the request host is stored domain-scoped again so subdomains receive it (`img.example.com` for `Domain=example.com`); IP hosts remain host-only.
+
 ## v0.2.18
 
 ### Fixes (second audit pass)
