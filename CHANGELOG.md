@@ -3,6 +3,23 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.17
+
+### Fixes (found by running real extensions and a code audit of the host shims)
+- **Madara search**: added `awaitAll(vararg Deferred)`; keyword search failed with `no method awaitAll` on 165 extensions.
+- **Mangabz**: `Evaluator.Class`/`Evaluator.Id` were compared against the class descriptor without its trailing `;`, so class names were used as tag names and lists came back empty.
+- **XML parsing**: `Parser.xmlParser()` now builds a real XML tree (CDATA, self-closing tags, `<link>` text, `ns|tag` and `*|tag` selectors), and `Jsoup.parse(InputStream, charset, baseUri, Parser)` exists. Fixes SpoilerPlus filters and sitemap/RSS parsing.
+- **Charsets**: byte-order marks (UTF-16 pages, e.g. ComicsGate `setting.xml`), ISO-8859-1 bodies, UTF-16/US-ASCII `String` conversion.
+- **URLs**: `HttpUrl.host()` strips userinfo, port and IPv6 brackets; `pathSegments` is decoded; `parse` canonicalises scheme/host and adds `/`; query builders encode values and keep fragments; `addQueryParameter` encodes spaces/`&`/`=`/`#`; `queryParameterNames`/`Values`/`query`/`fragment` decode; `username`/`password` setters work; `addPathSegment` handles `.`/`..`. Relative links resolve per RFC 3986 (`?` query, `#` fragment, `//host`, embedded `://`).
+- **OkHttp/okio**: header values are trimmed, `MediaType.subtype()` drops parameters, `peekBody(byteCount)` honours the count, `isRedirect` excludes 304, `ByteString.decodeBase64` accepts unpadded/whitespace/URL-safe input, `readByteArray` throws `EOFException`, `FormBody` is sent percent-encoded with a `Content-Type`.
+- **JsonArray/JsonPrimitive Companion static fields**, plus `JsonElement` `toString`/`equals`/`hashCode`, surrogate-pair `\u` escapes, catchable JSON decode errors and unknown enums, `isElementOptional`.
+- **Kotlin**: `Regex.replace`/`replaceFirst` use Java replacement syntax (`$1x`, `\$`); `matches`/`matchEntire` are anchored; `find`/`findAll` honour `startIndex` (overlap, UTF-16 bounds); optional match groups are `null`; `mapOf`/`toMap` de-duplicate keys; `listOf(null)` keeps the element; `append(builder, array)` handles non-strings; `toIntOrNull` does not trim; `lines()` keeps the trailing empty line; `trimIndent` matches Kotlin; `joinToString(limit = 0)`; `coerceIn` on an empty range throws; `roundToInt`/`roundToLong` follow `Math.round`; `String.replace(ignoreCase)` fixes; Turkish `toLowerCase`/`toUpperCase`; `String.matches` anchored; `String.format` positional `%1$s` and `%b`; `SimpleDateFormat` parses `SSS`, zones, English month names and two-digit years.
+- **jsoup**: comma-separated selectors (including several `:contains`), case-insensitive `hasClass`, `isBlock` uses the full block tag set, `Elements.text`/`eachText`/`html`/`select`/`eachAttr`, whitespace-normalised `TextNode.text()`, `<br>` newlines in `wholeText`, `Element.data()`.
+- **New native APIs** for gaps found across all 1834 extensions: `TimeSource.Monotonic`/`TimeMark` and `Duration` arithmetic, `Headers.values`, `StringsKt.single`, `removeSurrounding(prefix, suffix)`, `Iterable.minus(element)`, `reversedArray(ByteArray)`, `Grouping.eachCount`, `CRC32`, `Buffer.write(Buffer, long)`, `Instant.now`/`plus`, `LocalDateTime.getYear`, `ZoneOffset.ofHours`, `Year`, `JsonObject.keySet`, `Element.className`, `Locale.FRENCH`/`ITALIAN` and companion objects.
+
+### Tests
+- Added `test/v0217.test.mjs` and fixtures `en.mangasushi` v1.6.72, `zh.mangabz` v1.6.3, `ja.spoilerplus` v1.6.3; `test/run.mjs apks` now reports APKs without a matching source as `SKIP`.
+
 ## v0.2.16
 
 ### Fixes
