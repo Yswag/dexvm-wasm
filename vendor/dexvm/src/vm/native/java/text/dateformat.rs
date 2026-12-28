@@ -22,7 +22,7 @@ pub(crate) fn date_format_format_date(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Date(m)) => *m,
         Some(Native::EpochMillis(m)) => *m,
         _ => return Err(npe(vm)),
-    } + zone_offset_ms(&zone);
+    } + super::super::civil::zone_offset_ms(&zone);
     let (year, month, day, hour, minute, second, _) = super::super::civil::components(millis);
     let mut out = String::new();
     let pb = pattern.as_bytes();
@@ -58,21 +58,6 @@ pub(crate) fn date_format_format_date(vm: &mut Vm, args: &[JValue]) -> R {
         pi += run;
     }
     Ok(new_str(vm, &out))
-}
-
-/// Parse "UTC", "GMT", "GMT+HH:MM" style zone ids into an offset in millis.
-fn zone_offset_ms(zone: &str) -> i64 {
-    let z = zone.trim();
-    if z == "UTC" || z == "GMT" || z == "Z" || z.is_empty() {
-        return 0;
-    }
-    let rest = z.strip_prefix("GMT+").or_else(|| z.strip_prefix("UTC+"));
-    let sign: i64 = if z.contains('-') { -1 } else { 1 };
-    let Some(r) = rest else { return 0 };
-    let parts: Vec<&str> = r.split(':').collect();
-    let h: i64 = parts.first().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let m: i64 = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
-    sign * (h * 3_600_000 + m * 60_000)
 }
 
 // DateFormat shares the date_format_* impls with SimpleDateFormat (see simpledateformat.rs).

@@ -152,6 +152,25 @@ pub(crate) fn zdt_minus_years(vm: &mut Vm, args: &[JValue]) -> R {
     delta_field(vm, args, -1, FieldUnit::Years)
 }
 
+/// wasm: `minus(amount, ChronoUnit)`.
+pub(crate) fn zdt_minus_unit(vm: &mut Vm, args: &[JValue]) -> R {
+    let unit = match payload(vm, args[2]) {
+        Some(Native::Str(s)) => s.clone(),
+        _ => return Err(npe(vm)),
+    };
+    let minus = match unit.as_str() {
+        "SECONDS" => zdt_minus_seconds,
+        "MINUTES" => zdt_minus_minutes,
+        "HOURS" => zdt_minus_hours,
+        "DAYS" => zdt_minus_days,
+        "WEEKS" => zdt_minus_weeks,
+        "MONTHS" => zdt_minus_months,
+        "YEARS" => zdt_minus_years,
+        _ => return Err(uoe(vm, format!("Unsupported unit: {unit}"))),
+    };
+    minus(vm, args)
+}
+
 pub(crate) fn zdt_truncated_to(vm: &mut Vm, args: &[JValue]) -> R {
     let millis = millis_of(vm, args[0]).ok_or_else(|| npe(vm))?;
     let unit = match payload(vm, args[1]) {
@@ -214,9 +233,12 @@ pub(crate) fn parse_pattern_millis(text: &str, pattern: &str) -> Option<i64> {
             pi += run;
             continue;
         }
+        // Fields without a separator ("yyyyMMdd") are as wide as their pattern.
+        let adjacent = pb.get(pi + run).is_some_and(u8::is_ascii_alphabetic);
+        let width = if adjacent { run } else { 4 };
         let read = |pos: &mut usize| -> Option<i64> {
             let start = *pos;
-            while *pos < bytes.len() && bytes[*pos].is_ascii_digit() && *pos - start < 4 {
+            while *pos < bytes.len() && bytes[*pos].is_ascii_digit() && *pos - start < width {
                 *pos += 1;
             }
             if *pos == start {
@@ -290,6 +312,9 @@ fn temporal_format(vm: &mut Vm, args: &[JValue]) -> R {
 /// Ljava/time/ZonedDateTime; and Ljava/time/OffsetDateTime; (all share the
 /// same UTC-epoch-millis representation).
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/time/ZonedDateTime;", "minus", "(JLjava/time/temporal/TemporalUnit;)Ljava/time/ZonedDateTime;", true, zdt_minus_unit),
+    ne!("Ljava/time/LocalDateTime;", "minusDays", "(J)Ljava/time/LocalDateTime;", true, zdt_minus_days),
+    ne!("Ljava/time/LocalDateTime;", "truncatedTo", "(Ljava/time/temporal/TemporalUnit;)Ljava/time/LocalDateTime;", true, zdt_truncated_to),
     ne!(
         "Ljava/time/chrono/ChronoZonedDateTime;",
         "toInstant",

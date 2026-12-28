@@ -419,3 +419,45 @@ fn empty_selection() {
         assert!(elements_last(vm, &[els]).unwrap().is_null());
     });
 }
+
+#[test]
+fn contains_pseudo_applies_where_it_is_written() {
+    let doc = Document::from(
+        r#"<div id=root>
+          <span><strong>Author:</strong><a>Ann</a></span>
+          <span><strong>Genre:</strong><a>Action</a></span>
+          <h3><i>icon</i>Popular  now</h3><p>one</p><p>two</p>
+          <h3>Latest</h3>
+        </div>"#,
+    );
+    let texts = |selector: &str| -> Vec<String> {
+        select_matches(&doc, doc.root(), selector)
+            .into_iter()
+            .map(|id| NodeRef::new(id, &doc.tree).text().to_string())
+            .collect()
+    };
+    assert_eq!(texts("span:has(> strong:contains(Author)) a"), ["Ann"]);
+    assert_eq!(texts("h3:containsOwn(popular now) ~ p"), ["one", "two"]);
+    assert_eq!(texts("h3:containsOwn(icon) ~ p"), Vec::<String>::new());
+    assert_eq!(texts("strong:contains(genre) + a"), ["Action"]);
+    assert_eq!(texts("h3:contains(latest)"), ["Latest"]);
+    assert_eq!(
+        texts("strong:contains(Author), strong:contains(Genre)"),
+        ["Author:", "Genre:"]
+    );
+    assert!(!doc.html().contains("data-dexvm"));
+}
+
+#[test]
+fn text_follows_jsoup_whitespace_rules() {
+    let doc = Document::from(
+        "<p id=a>\n  One   <b>two</b>three\n<br>four <script>no()</script></p>\
+         <ul id=b><li>x</li><li>y</li></ul><div id=c>k<div>l</div>m</div><pre id=d>a\n  b</pre>",
+    );
+    let node = |id: &str| doc.select(&format!("#{id}")).nodes()[0];
+    assert_eq!(soup_text(node("a")), "One twothree four");
+    assert_eq!(soup_own_text(node("a")), "One three four");
+    assert_eq!(soup_text(node("b")), "x y");
+    assert_eq!(soup_text(node("c")), "k l m");
+    assert_eq!(soup_text(node("d")), "a\n  b");
+}

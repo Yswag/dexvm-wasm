@@ -76,3 +76,62 @@ mod tests {
         }
     }
 }
+
+/// Offset in millis of a zone id: `Z`/`UTC`/`GMT`, an offset such as `+08:00` or
+/// `GMT+8`, or one of the DST-free Asian zones sources use. There is no tz
+/// database, so any other region counts as UTC.
+pub(crate) fn zone_offset_ms(zone: &str) -> i64 {
+    const HOUR_MS: i64 = 3_600_000;
+    let zone = zone.trim();
+    match zone {
+        "Asia/Shanghai" | "Asia/Chongqing" | "Asia/Taipei" | "Asia/Hong_Kong" | "Asia/Macau"
+        | "Asia/Singapore" | "Asia/Kuala_Lumpur" | "Asia/Manila" | "PRC" | "Hongkong" => {
+            return 8 * HOUR_MS
+        }
+        "Asia/Tokyo" | "Asia/Seoul" | "Japan" => return 9 * HOUR_MS,
+        "Asia/Ho_Chi_Minh" | "Asia/Saigon" | "Asia/Bangkok" | "Asia/Jakarta" => {
+            return 7 * HOUR_MS
+        }
+        "Asia/Kolkata" => return 11 * HOUR_MS / 2,
+        _ => {}
+    }
+    let offset = ["UTC", "GMT", "UT"]
+        .iter()
+        .find_map(|prefix| zone.strip_prefix(prefix))
+        .unwrap_or(zone);
+    let (sign, digits) = match (offset.strip_prefix('+'), offset.strip_prefix('-')) {
+        (Some(digits), _) => (1, digits),
+        (_, Some(digits)) => (-1, digits),
+        _ => return 0,
+    };
+    let (hours, minutes) = match digits.split_once(':') {
+        Some(parts) => parts,
+        None if digits.len() == 4 => digits.split_at(2),
+        None => (digits, "0"),
+    };
+    let (Ok(hours), Ok(minutes)) = (hours.parse::<i64>(), minutes.parse::<i64>()) else {
+        return 0;
+    };
+    sign * (hours * HOUR_MS + minutes * 60_000)
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::zone_offset_ms;
+
+    #[test]
+    fn parses_zone_offsets() {
+        for (zone, minutes) in [
+            ("Z", 0),
+            ("UTC", 0),
+            ("Asia/Shanghai", 480),
+            ("+08:00", 480),
+            ("GMT+8", 480),
+            ("GMT-3", -180),
+            ("-0330", -210),
+            ("Europe/Paris", 0),
+        ] {
+            assert_eq!(zone_offset_ms(zone), minutes * 60_000, "{zone}");
+        }
+    }
+}

@@ -642,6 +642,9 @@ pub enum Native {
         value: JValue,
         error: JValue,
     },
+    /// wasm: kotlinx.coroutines CancellableContinuationImpl. `None` until
+    /// resumed, so a `null` success value stays distinct from "not resumed".
+    CancellableContinuation(Option<Result<JValue, JValue>>),
     /// RxJava 1 Observable/BlockingObservable. Execution is synchronous, but
     /// callable sources and operators remain lazy until the stream is consumed.
     RxObservable {
@@ -730,6 +733,7 @@ pub enum Native {
         thumbnail_url: String,
         url: String,
         update_strategy: JValue,
+        initialized: bool,
         memo: JValue,
     },
     /// eu.kanade.tachiyomi.source.model.SChapter.
@@ -879,10 +883,20 @@ pub enum Native {
         /// after `addElement`), used by the protobuf decoder to map wire
         /// field numbers (@ProtoNumber) back to descriptor indexes.
         element_annotations: Vec<Vec<JValue>>,
+        /// wasm: per-element `isOptional` flag from the serialization plugin,
+        /// i.e. whether the property has a default value.
+        optional: Vec<bool>,
         // wasm: SerialKind class descriptor & owning serializer for getKind/getElementDescriptor.
         kind_desc: &'static str,
         owner: JValue,
     },
+    /// wasm: ReferenceArraySerializer(elementClass, elementSerializer).
+    ReferenceArraySerializer {
+        class: JValue,
+        child: JValue,
+    },
+    /// wasm: PairSerializer / TripleSerializer component serializers.
+    TupleSerializer(Vec<JValue>),
     /// kotlinx.serialization JsonElement serializer marker.
     JsonElementSerializer,
     /// kotlinx.serialization EnumSerializer (constants in order + serial
@@ -1032,6 +1046,9 @@ impl Native {
             Native::Deferred { value, error } => {
                 push(Some(value), out);
                 push(Some(error), out);
+            }
+            Native::CancellableContinuation(result) => {
+                push(result.as_ref().map(|(Ok(v) | Err(v))| v), out);
             }
             Native::RxObservable {
                 values,
@@ -1193,6 +1210,11 @@ impl Native {
                 }
             }
             Native::ArrayListSerializer { child } => push(Some(child), out),
+            Native::ReferenceArraySerializer { class, child } => {
+                push(Some(class), out);
+                push(Some(child), out);
+            }
+            Native::TupleSerializer(children) => push_all(children, out),
             Native::LinkedHashMapSerializer { key, value } => {
                 push(Some(key), out);
                 push(Some(value), out);

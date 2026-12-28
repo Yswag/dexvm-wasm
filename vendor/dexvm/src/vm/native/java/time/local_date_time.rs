@@ -27,15 +27,20 @@ pub(crate) fn ldt_at_zone(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::EpochMillis(m)) => *m,
         _ => return Err(npe(vm)),
     };
+    let millis = millis - super::zone_id::offset_of(vm, args[1]);
     alloc(vm, "Ljava/time/ZonedDateTime;", Native::EpochMillis(millis))
 }
 
-/// `LocalDateTime.now()` (any overload) — current UTC wall clock.
-pub(crate) fn ldt_now(vm: &mut Vm, _args: &[JValue]) -> R {
+/// `LocalDateTime.now()` (any overload): the wall clock in the given zone, or UTC.
+pub(crate) fn ldt_now(vm: &mut Vm, args: &[JValue]) -> R {
+    let offset = args
+        .first()
+        .map_or(0, |zone| super::zone_id::offset_of(vm, *zone));
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + offset;
     alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
 }
 

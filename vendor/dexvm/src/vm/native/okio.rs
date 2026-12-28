@@ -380,6 +380,69 @@ pub(crate) fn okio_get_buffer(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(vm, "Lokio/Buffer;", Native::OkioBuf { bytes, pos })
 }
 
+/// wasm: `BufferedSource.peek()`: reads ahead without consuming this source.
+fn okio_peek(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = okio_bytes_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    alloc(vm, "Lokio/Buffer;", Native::OkioBuf { bytes, pos: 0 })
+}
+
+/// wasm: `BufferedSource.indexOf(byte)`, relative to the unread cursor.
+fn okio_index_of_byte(vm: &mut Vm, args: &[JValue]) -> R {
+    let wanted = int_of(vm, args[1]) as u8;
+    let bytes = okio_bytes_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    let index = bytes.iter().position(|b| *b == wanted);
+    Ok(JValue::Long(index.map_or(-1, |i| i as i64)))
+}
+
+/// wasm: `BufferedSource.rangeEquals(offset, ByteString)`.
+fn okio_range_equals(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = okio_bytes_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    let expected = byte_string_bytes(vm, &args[2..]).ok_or_else(|| npe(vm))?;
+    let equal = usize::try_from(long_of(vm, args[1]))
+        .ok()
+        .and_then(|offset| bytes.get(offset..))
+        .is_some_and(|rest| rest.starts_with(&expected));
+    Ok(JValue::Int(i32::from(equal)))
+}
+
+/// wasm: `BufferedSource.inputStream()`: hands the unread bytes over.
+fn okio_input_stream(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = okio_bytes_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    if let Some(Native::OkioBuf { bytes, pos }) = payload_mut(vm, args[0]) {
+        *pos = bytes.len();
+    }
+    alloc(
+        vm,
+        "Ljava/io/ByteArrayInputStream;",
+        Native::ByteArrayInputStream { bytes, pos: 0 },
+    )
+}
+
+/// wasm: `Buffer.write(ByteString)`.
+fn okio_buffer_write_byte_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let input = byte_string_bytes(vm, &args[1..]).ok_or_else(|| npe(vm))?;
+    match payload_mut(vm, args[0]) {
+        Some(Native::OkioBuf { bytes, .. }) => bytes.extend_from_slice(&input),
+        _ => return Err(npe(vm)),
+    }
+    Ok(args[0])
+}
+
+fn byte_string_decode_hex(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = jstr(vm, args[1])?;
+    let digits: Option<Vec<u8>> = s
+        .chars()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect();
+    match digits {
+        Some(digits) if digits.len() % 2 == 0 => {
+            let bytes = digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect();
+            byte_string_alloc(vm, bytes)
+        }
+        _ => Err(iae(vm, format!("Unexpected hex string: {s}"))),
+    }
+}
+
 pub(crate) fn okio_request(vm: &mut Vm, args: &[JValue]) -> R {
     let want = int_of(vm, args[1]).max(0) as usize;
     let Some(Native::OkioBuf { bytes, pos }) = payload(vm, args[0]) else {
@@ -856,6 +919,13 @@ fn okio_buffer_output_stream(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const OKIO_TABLE: &[NativeEntry] = &[
+    ne!("Lokio/BufferedSource;", "peek", "()Lokio/BufferedSource;", true, okio_peek),
+    ne!("Lokio/BufferedSource;", "indexOf", "(B)J", true, okio_index_of_byte),
+    ne!("Lokio/BufferedSource;", "rangeEquals", "(JLokio/ByteString;)Z", true, okio_range_equals),
+    ne!("Lokio/BufferedSource;", "inputStream", "()Ljava/io/InputStream;", true, okio_input_stream),
+    ne!("Lokio/BufferedSource;", "read", "(Lokio/Buffer;J)J", true, okio_forwarding_source_read),
+    ne!("Lokio/Buffer;", "write", "(Lokio/ByteString;)Lokio/Buffer;", true, okio_buffer_write_byte_string),
+    ne!("Lokio/ByteString$Companion;", "decodeHex", "(Ljava/lang/String;)Lokio/ByteString;", true, byte_string_decode_hex),
     ne!(
         "Lokio/ByteString$Companion;",
         "decodeBase64",

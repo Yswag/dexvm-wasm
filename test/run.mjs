@@ -178,7 +178,7 @@ async function newVm() {
 
 async function openApk(vm, apkPath) {
   const t = performance.now();
-  const req = { apkBase64: enc(fs.readFileSync(apkPath)) };
+  const req = { apkBase64: enc(fs.readFileSync(apkPath)), defaultUserAgent: defaultUa };
   if (process.env.DEXVM_OPEN_LOG) req.logLevel = Number(process.env.DEXVM_OPEN_LOG);
   const opened = vm.call('open', req);
   return { ...opened, ms: ms(t), path: apkPath };
@@ -266,6 +266,11 @@ const FIXTURE_APKS = [
   'tachiyomi-zh.komiic-v1.6.11.apk',
   'tachiyomi-zh.manhuagui-v1.6.1.apk',
   'tachiyomi-zh.manhuagui-v1.6.2.apk',
+  'tachiyomi-zh.komiic-v1.6.11-bd99761c.apk',
+  'tachiyomi-zh.manhuagui-v1.6.2-d026ebf1.apk',
+  'tachiyomi-zh.jisumanhua-v1.6.3.apk',
+  'tachiyomi-zh.picacomic-v1.6.15.apk',
+  'tachiyomi-zh.rehanman-v1.6.1.apk',
   'tachiyomi-zh.kaobeimanhua-v1.6.1.apk',
   'tachiyomi-zh.baozimanhua-v1.6.33.apk',
   'tachiyomi-all.mangadex-v1.6.5.apk',

@@ -360,7 +360,8 @@ impl Vm {
                                 }
                                 let mut ri = if kind == InvokeKind::Static { 0 } else { 1 };
                                 for &arg_desc in &mref.args {
-                                    call_args.push(f.regs[args.reg_at(ri) as usize]);
+                                    let value = f.regs[args.reg_at(ri) as usize];
+                                    call_args.push(typed_literal(self.str_of(arg_desc), value));
                                     ri += 1;
                                     if is_wide_desc(self.str_of(arg_desc)) {
                                         ri += 1;
@@ -1060,11 +1061,23 @@ impl Vm {
                 let (va, vb) = (f.regs[*a as usize], f.regs[*b as usize]);
                 let c = match (*kind, va, vb) {
                     (CmpOp::CmpLong, JValue::Long(x), JValue::Long(y)) => x.cmp(&y) as i32,
-                    (CmpOp::CmpgFloat, JValue::Float(x), JValue::Float(y)) => fcmp(x, y, true),
-                    (CmpOp::CmplFloat, JValue::Float(x), JValue::Float(y)) => fcmp(x, y, false),
-                    (CmpOp::CmpgDouble, JValue::Double(x), JValue::Double(y)) => fcmp(x, y, true),
-                    (CmpOp::CmplDouble, JValue::Double(x), JValue::Double(y)) => fcmp(x, y, false),
-                    _ => 0,
+                    (CmpOp::CmpLong, _, _) => 0,
+                    (CmpOp::CmpgFloat | CmpOp::CmplFloat, va, vb) => {
+                        match (typed_literal("F", va), typed_literal("F", vb)) {
+                            (JValue::Float(x), JValue::Float(y)) => {
+                                fcmp(x, y, *kind == CmpOp::CmpgFloat)
+                            }
+                            _ => 0,
+                        }
+                    }
+                    (CmpOp::CmpgDouble | CmpOp::CmplDouble, va, vb) => {
+                        match (typed_literal("D", va), typed_literal("D", vb)) {
+                            (JValue::Double(x), JValue::Double(y)) => {
+                                fcmp(x, y, *kind == CmpOp::CmpgDouble)
+                            }
+                            _ => 0,
+                        }
+                    }
                 };
                 f.regs[*d as usize] = JValue::Int(c);
                 Flow::Next(0)
@@ -1522,6 +1535,16 @@ impl Vm {
 
 fn is_wide_desc(d: &str) -> bool {
     matches!(d, "J" | "D")
+}
+
+/// wasm: registers are untyped, so a float/double literal from const/const-wide
+/// is held as Int/Long bits. Restores its type where `desc` says it is one.
+fn typed_literal(desc: &str, value: JValue) -> JValue {
+    match (desc, value) {
+        ("F", JValue::Int(bits)) => JValue::Float(f32::from_bits(bits as u32)),
+        ("D", JValue::Long(bits)) => JValue::Double(f64::from_bits(bits as u64)),
+        _ => value,
+    }
 }
 
 fn fcmp<T: PartialOrd + PartialEq>(a: T, b: T, nan_is_gt: bool) -> i32 {

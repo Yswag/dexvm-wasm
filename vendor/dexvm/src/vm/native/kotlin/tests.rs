@@ -94,11 +94,11 @@ fn ranges_and_int_iterator_keep_state() {
             Native::IntRange(2, 4),
         )
         .unwrap();
-        assert!(bool_of(int_iterator_has_next(vm, &[iterator]).unwrap()));
-        assert_eq!(int_of(int_iterator_next_int(vm, &[iterator]).unwrap()), 2);
-        assert_eq!(int_of(int_iterator_next_int(vm, &[iterator]).unwrap()), 3);
-        assert_eq!(int_of(int_iterator_next_int(vm, &[iterator]).unwrap()), 4);
-        assert!(!bool_of(int_iterator_has_next(vm, &[iterator]).unwrap()));
+        assert!(bool_of(range_iterator_has_next(vm, &[iterator]).unwrap()));
+        assert_eq!(int_of(range_iterator_next(vm, &[iterator]).unwrap()), 2);
+        assert_eq!(int_of(range_iterator_next(vm, &[iterator]).unwrap()), 3);
+        assert_eq!(int_of(range_iterator_next(vm, &[iterator]).unwrap()), 4);
+        assert!(!bool_of(range_iterator_has_next(vm, &[iterator]).unwrap()));
     });
 }
 

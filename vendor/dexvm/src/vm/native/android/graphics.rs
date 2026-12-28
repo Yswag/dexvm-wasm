@@ -230,7 +230,35 @@ fn decode_image_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         return jpeg_decoded_zune(bytes);
     }
+    if is_webp(bytes) {
+        return webp_decoded(bytes);
+    }
     Err("unsupported image format".into())
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
+}
+
+/// Decodes a still WebP, or the first frame of an animated one.
+fn webp_decoded(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes))
+        .map_err(|e| e.to_string())?;
+    let (width, height) = decoder.dimensions();
+    let size = decoder.output_buffer_size().ok_or("webp: too large")?;
+    let mut data = vec![0; size];
+    if decoder.is_animated() {
+        decoder.read_frame(&mut data).map_err(|e| e.to_string())?;
+    } else {
+        decoder.read_image(&mut data).map_err(|e| e.to_string())?;
+    }
+    if !decoder.has_alpha() {
+        data = data
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect();
+    }
+    Ok((width, height, data))
 }
 
 fn png_decoded_zune(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
@@ -361,8 +389,7 @@ fn rgb_to_argb_words(rgba: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// `BitmapFactory.decodeStream(...)`: PNG/JPEG decode fully via zune; WEBP
-/// only contributes dimensions (pixels are empty) until a real decoder lands.
+/// `BitmapFactory.decodeStream(...)`: PNG and JPEG via zune, WebP via image-webp.
 // wasm: BitmapFactory.decodeStream and decodeByteArray are static (`instance: false`),
 // so the stream / byte array is `args[0]`, not `args[1]`.
 pub(crate) fn bitmap_factory_decode_stream(vm: &mut Vm, args: &[JValue]) -> R {
@@ -400,7 +427,10 @@ pub(crate) fn bitmap_factory_decode_array_opts(vm: &mut Vm, args: &[JValue]) -> 
 }
 
 fn decode_bitmap_bytes(vm: &mut Vm, bytes: &[u8]) -> R {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8]) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8])
+        || is_webp(bytes)
+    {
         return match decode_image_rgba(bytes) {
             Ok((width, height, rgba)) => {
                 bitmap_alloc(vm, width as i32, height as i32, rgb_to_argb_words(&rgba))
@@ -410,14 +440,6 @@ fn decode_bitmap_bytes(vm: &mut Vm, bytes: &[u8]) -> R {
                 Ok(JValue::Null)
             }
         };
-    }
-    if let Some((width, height)) = decode_dimensions(bytes) {
-        log::warn!(
-            "BitmapFactory: non-PNG/JPEG decode is dimension-only ({}x{})",
-            width,
-            height
-        );
-        return bitmap_alloc(vm, width as i32, height as i32, Vec::new());
     }
     Ok(JValue::Null)
 }
@@ -500,7 +522,9 @@ pub(crate) fn canvas_draw_bitmap_rect(vm: &mut Vm, args: &[JValue]) -> R {
             if dst_y < 0 || dst_x < 0 || dst_y >= canvas_h || dst_x >= canvas_w {
                 continue;
             }
-            target.push(((dst_y * canvas_w + dst_x) as usize, src_px[idx]));
+            if let Some(px) = src_px.get(idx) {
+                target.push(((dst_y * canvas_w + dst_x) as usize, *px));
+            }
         }
     }
     let Native::Bitmap { pixels, .. } = bitmap_mut(vm, JValue::Obj(canvas_id))? else {
@@ -1111,3 +1135,26 @@ pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
         layout_draw
     ),
 ];
+
+#[cfg(test)]
+mod webp_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_webp_pixels() {
+        for (color, pixel) in [
+            (image_webp::ColorType::Rgb8, &[10u8, 20, 30][..]),
+            (image_webp::ColorType::Rgba8, &[10, 20, 30, 128][..]),
+        ] {
+            let mut webp = Vec::new();
+            image_webp::WebPEncoder::new(&mut webp)
+                .encode(&pixel.repeat(6), 3, 2, color)
+                .unwrap();
+            let (width, height, rgba) = decode_image_rgba(&webp).unwrap();
+            let alpha = pixel.get(3).copied().unwrap_or(255);
+            assert_eq!((width, height), (3, 2));
+            assert_eq!(rgba, [10, 20, 30, alpha].repeat(6));
+        }
+        assert!(decode_image_rgba(b"RIFF\0\0\0\0WEBPjunk").is_err());
+    }
+}

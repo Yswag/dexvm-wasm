@@ -100,6 +100,29 @@ pub(crate) fn lazy_update_strategy_once(vm: &mut Vm) -> JValue {
     .unwrap_or(JValue::Null)
 }
 
+fn update_strategy_constant(vm: &mut Vm, name: &str) -> R {
+    let desc = vm.intern("Leu/kanade/tachiyomi/source/model/UpdateStrategy;");
+    let fr = crate::vm::FieldRef {
+        class_desc: desc,
+        name: vm.intern(name),
+        ty: desc,
+    };
+    vm.static_field_get(fr).map_err(nat_fatal)
+}
+
+pub(crate) fn update_strategy_values(vm: &mut Vm, _args: &[JValue]) -> R {
+    let items = vec![
+        update_strategy_constant(vm, "ALWAYS_UPDATE")?,
+        update_strategy_constant(vm, "ONLY_FETCH_ONCE")?,
+    ];
+    alloc_arr(
+        vm,
+        "Leu/kanade/tachiyomi/source/model/UpdateStrategy;",
+        items.len(),
+        move || ArrayData::Obj(items),
+    )
+}
+
 // wasm: ResolvableSource UriType data object singletons (ext-lib 1.5+).
 pub(crate) fn lazy_uri_type_manga(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Leu/kanade/tachiyomi/source/online/UriType$Manga;")
@@ -749,6 +772,7 @@ pub(crate) fn empty_smanga() -> Native {
         thumbnail_url: String::new(),
         url: String::new(),
         update_strategy: JValue::Null,
+        initialized: false,
         memo: JValue::Null,
     }
 }
@@ -852,7 +876,9 @@ pub(crate) fn smanga_get_update_strategy(vm: &mut Vm, args: &[JValue]) -> R {
     match payload(vm, args[0]) {
         Some(Native::SManga {
             update_strategy, ..
-        }) => Ok(*update_strategy),
+        }) if !update_strategy.is_null_ref() => Ok(*update_strategy),
+        // wasm: non-null in the ext-lib, with ALWAYS_UPDATE as its default.
+        Some(Native::SManga { .. }) => update_strategy_constant(vm, "ALWAYS_UPDATE"),
         _ => Err(npe(vm)),
     }
 }
@@ -867,7 +893,19 @@ pub(crate) fn smanga_set_update_strategy(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
-pub(crate) fn smanga_set_initialized(_vm: &mut Vm, _args: &[JValue]) -> R {
+pub(crate) fn smanga_get_initialized(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::SManga { initialized, .. }) => Ok(JValue::Int(i32::from(*initialized))),
+        _ => Err(npe(vm)),
+    }
+}
+
+pub(crate) fn smanga_set_initialized(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = int_of(vm, args[1]) != 0;
+    match payload_mut(vm, args[0]) {
+        Some(Native::SManga { initialized, .. }) => *initialized = value,
+        _ => return Err(npe(vm)),
+    }
     Ok(JValue::Null)
 }
 
@@ -1666,6 +1704,18 @@ pub(crate) fn http_exception_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+/// wasm: the status code only lives in the "HTTP error <code>" message.
+fn http_exception_get_code(vm: &mut Vm, args: &[JValue]) -> R {
+    let code = match payload(vm, args[0]) {
+        Some(Native::Throwable {
+            message: Some(message),
+            ..
+        }) => message.rsplit(' ').next().and_then(|c| c.parse().ok()),
+        _ => None,
+    };
+    Ok(JValue::Int(code.unwrap_or(0)))
+}
+
 fn filter_tristate_state_obj(vm: &mut Vm, args: &[JValue]) -> R {
     let state = filter_get_state(vm, args)?;
     box_int_value(vm, "Ljava/lang/Integer;", state)
@@ -1972,6 +2022,8 @@ pub const KEIYOUSHI_TABLE: &[NativeEntry] = &[
     ne!("Leu/kanade/tachiyomi/source/model/SManga;", "setStatus", "(I)V", true, smanga_set_status),
     ne!("Leu/kanade/tachiyomi/source/model/SManga;", "getUpdate_strategy", "()Leu/kanade/tachiyomi/source/model/UpdateStrategy;", true, smanga_get_update_strategy),
     ne!("Leu/kanade/tachiyomi/source/model/SManga;", "setUpdate_strategy", "(Leu/kanade/tachiyomi/source/model/UpdateStrategy;)V", true, smanga_set_update_strategy),
+    ne!("Leu/kanade/tachiyomi/source/model/UpdateStrategy;", "values", "()[Leu/kanade/tachiyomi/source/model/UpdateStrategy;", false, update_strategy_values),
+    ne!("Leu/kanade/tachiyomi/source/model/SManga;", "getInitialized", "()Z", true, smanga_get_initialized),
     ne!("Leu/kanade/tachiyomi/source/model/SManga;", "setInitialized", "(Z)V", true, smanga_set_initialized),
     ne!("Leu/kanade/tachiyomi/source/model/SManga;", "getMemo", "()Lkotlinx/serialization/json/JsonObject;", true, smanga_get_memo),
     ne!("Leu/kanade/tachiyomi/source/model/SManga;", "setMemo", "(Lkotlinx/serialization/json/JsonObject;)V", true, smanga_set_memo),
@@ -2233,6 +2285,7 @@ pub const KEIYOUSHI_TABLE: &[NativeEntry] = &[
         true,
         http_exception_init
     ),
+    ne!("Leu/kanade/tachiyomi/network/HttpException;", "getCode", "()I", true, http_exception_get_code),
     // wasm: P0 Mihon host API shims (cloudflareClient, PUT/DELETE, getHomeUrl, PkceUtil, rateLimit/rateLimitHost).
     ne!(
         "Leu/kanade/tachiyomi/network/NetworkHelper;",

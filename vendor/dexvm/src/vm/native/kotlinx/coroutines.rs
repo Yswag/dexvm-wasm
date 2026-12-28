@@ -40,6 +40,14 @@ pub(crate) fn coroutines_with_timeout(vm: &mut Vm, args: &[JValue]) -> R {
         &[JValue::Null, args[2]],
     )
 }
+/// wasm: `withTimeoutOrNull(Duration)`. No timer runs, so only a non-positive
+/// timeout yields null; the block's own exceptions propagate.
+pub(crate) fn coroutines_with_timeout_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    if long_of(vm, args[0]) <= 0 {
+        return Ok(JValue::Null);
+    }
+    coroutines_scope(vm, &args[1..])
+}
 pub(crate) fn completable_deferred_default(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(
         vm,
@@ -484,6 +492,76 @@ pub(crate) fn deferred_complete_exceptionally(vm: &mut Vm, args: &[JValue]) -> R
     Ok(JValue::Int(1))
 }
 
+/// wasm: `CompletableDeferred.join`. Like `isCompleted`, treats every deferred
+/// as completed; unlike `await`, it never reports the stored error.
+pub(crate) fn deferred_join(vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(lazy_unit_instance(vm))
+}
+
+// wasm: `suspendCancellableCoroutine` support. `Call.enqueue` runs its callback
+// before returning, so the result is already stored when `getResult` is called
+// and the coroutine never really suspends.
+pub(crate) fn cancellable_continuation_init(vm: &mut Vm, args: &[JValue]) -> R {
+    vm.arena.objects[args[0].as_obj() as usize].native =
+        Some(Native::CancellableContinuation(None));
+    Ok(JValue::Null)
+}
+
+fn cancellable_continuation_complete(
+    vm: &mut Vm,
+    continuation: JValue,
+    result: Result<JValue, JValue>,
+) -> R {
+    match payload_mut(vm, continuation) {
+        Some(Native::CancellableContinuation(state @ None)) => {
+            *state = Some(result);
+            Ok(JValue::Null)
+        }
+        Some(Native::CancellableContinuation(Some(_))) => {
+            Err(NatErr::Throw(vm.err_ise("CancellableContinuation already resumed")))
+        }
+        _ => Err(npe(vm)),
+    }
+}
+
+/// `resume(value, onCancellation)`: never cancelled, so the callback is unused.
+pub(crate) fn cancellable_continuation_resume(vm: &mut Vm, args: &[JValue]) -> R {
+    cancellable_continuation_complete(vm, args[0], Ok(args[1]))
+}
+
+/// `resumeWith(Result)`: the inline class arrives unboxed, as either the value
+/// itself or a `Result.Failure`.
+pub(crate) fn cancellable_continuation_resume_with(vm: &mut Vm, args: &[JValue]) -> R {
+    let result = match payload(vm, args[1]) {
+        Some(Native::ResultFailure(error)) => Err(*error),
+        _ => Ok(args[1]),
+    };
+    cancellable_continuation_complete(vm, args[0], result)
+}
+
+pub(crate) fn cancellable_continuation_get_result(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::CancellableContinuation(Some(Ok(value)))) => Ok(*value),
+        Some(Native::CancellableContinuation(Some(Err(error)))) => {
+            Err(NatErr::Throw(error.as_obj()))
+        }
+        // Returning COROUTINE_SUSPENDED would leak the token to a top-level
+        // caller that never resumes it.
+        Some(Native::CancellableContinuation(None)) => Err(NatErr::Throw(vm.err_ise(
+            "suspendCancellableCoroutine was not resumed synchronously; asynchronous resume is not supported",
+        ))),
+        _ => Err(npe(vm)),
+    }
+}
+
+pub(crate) fn cancellable_continuation_noop(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Null)
+}
+
+pub(crate) fn cancellable_continuation_is_cancelled(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Int(0))
+}
+
 pub(crate) fn deferred_is_completed(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Int(1))
 }
@@ -503,6 +581,14 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/BuildersKt;", "runBlockingK", "(Lkotlin/coroutines/CoroutineContext;Lkotlin/jvm/functions/Function2;)Ljava/lang/Object;", false, coroutines_run_blocking),
     ne!("Lkotlinx/coroutines/BuildersKt;", "runBlockingK$default", "(Lkotlin/coroutines/CoroutineContext;Lkotlin/jvm/functions/Function2;ILjava/lang/Object;)Ljava/lang/Object;", false, coroutines_run_blocking),
     ne!("Lkotlinx/coroutines/TimeoutKt;", "withTimeout-KLykuaI", "(JLkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, coroutines_with_timeout),
+    ne!("Lkotlinx/coroutines/TimeoutKt;", "withTimeoutOrNull-KLykuaI", "(JLkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, coroutines_with_timeout_or_null),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "<init>", "(Lkotlin/coroutines/Continuation;I)V", true, cancellable_continuation_init),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "initCancellability", "()V", true, cancellable_continuation_noop),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "invokeOnCancellation", "(Lkotlin/jvm/functions/Function1;)V", true, cancellable_continuation_noop),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "isCancelled", "()Z", true, cancellable_continuation_is_cancelled),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "resume", "(Ljava/lang/Object;Lkotlin/jvm/functions/Function3;)V", true, cancellable_continuation_resume),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "resumeWith", "(Ljava/lang/Object;)V", true, cancellable_continuation_resume_with),
+    ne!("Lkotlinx/coroutines/CancellableContinuationImpl;", "getResult", "()Ljava/lang/Object;", true, cancellable_continuation_get_result),
     ne!("Lkotlinx/coroutines/CompletableDeferredKt;", "CompletableDeferred$default", "(Lkotlinx/coroutines/Job;ILjava/lang/Object;)Lkotlinx/coroutines/CompletableDeferred;", false, completable_deferred_default),
     ne!("Lkotlinx/coroutines/CompletableDeferredKt;", "CompletableDeferred", "(Ljava/lang/Object;)Lkotlinx/coroutines/CompletableDeferred;", false, completable_deferred_value),
     ne!("Lkotlinx/coroutines/BuildersKt;", "launch", "(Lkotlinx/coroutines/CoroutineScope;Lkotlin/coroutines/CoroutineContext;Lkotlinx/coroutines/CoroutineStart;Lkotlin/jvm/functions/Function2;)Lkotlinx/coroutines/Job;", false, coroutines_launch_default),
@@ -512,6 +598,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/BuildersKt;", "withContext", "(Lkotlin/coroutines/CoroutineContext;Lkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, coroutines_with_context),
     ne!("Lkotlinx/coroutines/Deferred;", "await", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, deferred_await),
     ne!("Lkotlinx/coroutines/CompletableDeferred;", "await", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, deferred_await),
+    ne!("Lkotlinx/coroutines/CompletableDeferred;", "join", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, deferred_join),
     ne!("Lkotlinx/coroutines/CompletableDeferred;", "complete", "(Ljava/lang/Object;)Z", true, deferred_complete),
     ne!("Lkotlinx/coroutines/CompletableDeferred;", "completeExceptionally", "(Ljava/lang/Throwable;)Z", true, deferred_complete_exceptionally),
     ne!("Lkotlinx/coroutines/CompletableDeferred;", "isCompleted", "()Z", true, deferred_is_completed),
@@ -547,3 +634,127 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/DelayKt;", "delay", "(JLkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, coroutines_delay),
     ne!("Lkotlinx/coroutines/DelayKt;", "delay-VtjQ1oo", "(JLkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, coroutines_delay),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::error::JvmError;
+
+    const CONTINUATION: &str = "Lkotlinx/coroutines/CancellableContinuationImpl;";
+
+    fn new_vm() -> Vm {
+        Vm::new(Vec::new(), Box::new(Vec::new())).unwrap()
+    }
+
+    fn new_continuation(vm: &mut Vm) -> JValue {
+        let class = vm.ensure_class_by_desc(CONTINUATION).unwrap();
+        let cont = JValue::Obj(vm.alloc_instance(class).unwrap());
+        cancellable_continuation_init(vm, &[cont, JValue::Null, JValue::Int(1)]).unwrap();
+        cont
+    }
+
+    fn get_result(vm: &mut Vm, cont: JValue) -> Result<JValue, JvmError> {
+        vm.invoke_virtual_args(cont, "getResult", "()Ljava/lang/Object;", vec![])
+    }
+
+    fn resume_with(vm: &mut Vm, cont: JValue, result: JValue) -> Result<JValue, JvmError> {
+        vm.invoke_virtual_args(cont, "resumeWith", "(Ljava/lang/Object;)V", vec![result])
+    }
+
+    fn thrown(vm: &Vm, result: Result<JValue, JvmError>) -> (u32, String, String) {
+        let Err(JvmError::Uncaught(id)) = result else {
+            panic!("expected a Java exception");
+        };
+        let class = vm.class_desc_str(vm.arena.objects[id as usize].class);
+        let message = match vm.payload_of(JValue::Obj(id)) {
+            Some(Native::Throwable { message, .. }) => message.clone().unwrap_or_default(),
+            _ => panic!("not a throwable"),
+        };
+        (id, class, message)
+    }
+
+    #[test]
+    fn continuation_returns_resumed_values_including_null() {
+        let mut vm = new_vm();
+        let value = vm.alloc_string("response");
+
+        let cont = new_continuation(&mut vm);
+        vm.invoke_virtual_args(
+            cont,
+            "resume",
+            "(Ljava/lang/Object;Lkotlin/jvm/functions/Function3;)V",
+            vec![value, JValue::Null],
+        )
+        .unwrap();
+        assert_eq!(get_result(&mut vm, cont).unwrap(), value);
+
+        let cont = new_continuation(&mut vm);
+        resume_with(&mut vm, cont, JValue::Null).unwrap();
+        assert_eq!(get_result(&mut vm, cont).unwrap(), JValue::Null);
+    }
+
+    #[test]
+    fn continuation_rethrows_the_original_exception() {
+        let mut vm = new_vm();
+        let error = vm.throwable_of("Ljava/io/IOException;", "connection reset");
+        let failure = alloc(
+            &mut vm,
+            "Lkotlin/Result$Failure;",
+            Native::ResultFailure(JValue::Obj(error)),
+        )
+        .unwrap_or_else(|_| panic!("alloc failure"));
+
+        let cont = new_continuation(&mut vm);
+        resume_with(&mut vm, cont, failure).unwrap();
+        let result = get_result(&mut vm, cont);
+        assert_eq!(
+            thrown(&vm, result),
+            (
+                error,
+                "java.io.IOException".to_string(),
+                "connection reset".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn continuation_rejects_missing_and_repeated_resume() {
+        let mut vm = new_vm();
+        let cont = new_continuation(&mut vm);
+        let result = get_result(&mut vm, cont);
+        let (_, class, message) = thrown(&vm, result);
+        assert_eq!(class, "java.lang.IllegalStateException");
+        assert!(message.contains("not resumed synchronously"), "{message}");
+
+        resume_with(&mut vm, cont, JValue::Null).unwrap();
+        let result = resume_with(&mut vm, cont, JValue::Null);
+        assert_eq!(thrown(&vm, result).1, "java.lang.IllegalStateException");
+    }
+
+    #[test]
+    fn continuation_result_survives_gc() {
+        let mut vm = new_vm();
+        for failed in [false, true] {
+            let stored = JValue::Obj(vm.throwable_of("Ljava/io/IOException;", "kept"));
+            let cont = new_continuation(&mut vm);
+            let result = if failed { Err(stored) } else { Ok(stored) };
+            cancellable_continuation_complete(&mut vm, cont, result)
+                .unwrap_or_else(|_| panic!("complete"));
+            vm.gc(&[cont.as_obj()]);
+            assert!(matches!(
+                vm.payload_of(stored),
+                Some(Native::Throwable { message: Some(m), .. }) if m == "kept"
+            ));
+        }
+    }
+
+    #[test]
+    fn continuation_is_a_kotlin_continuation() {
+        let mut vm = new_vm();
+        let class = vm.ensure_class_by_desc(CONTINUATION).unwrap();
+        let iface = vm
+            .ensure_class_by_desc("Lkotlin/coroutines/Continuation;")
+            .unwrap();
+        assert!(vm.is_assignable(class, iface).unwrap());
+    }
+}

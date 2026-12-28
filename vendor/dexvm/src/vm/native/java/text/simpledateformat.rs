@@ -150,7 +150,7 @@ pub(crate) fn simple_date_format_parse(vm: &mut Vm, args: &[JValue]) -> R {
     }
     let days = days_from_civil(y, mo, d);
     let mut ms = days * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1000;
-    ms -= zone_offset_ms(&zone);
+    ms -= super::super::civil::zone_offset_ms(&zone);
     alloc(vm, "Ljava/util/Date;", Native::Date(ms))
 }
 
@@ -176,21 +176,6 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
-}
-
-/// Parse "UTC", "GMT", "GMT+HH:MM" style zone ids into an offset in millis.
-fn zone_offset_ms(zone: &str) -> i64 {
-    let z = zone.trim();
-    if z == "UTC" || z == "GMT" || z == "Z" {
-        return 0;
-    }
-    let rest = z.strip_prefix("GMT+").or_else(|| z.strip_prefix("UTC+"));
-    let sign: i64 = if z.contains('-') { -1 } else { 1 };
-    let Some(r) = rest else { return 0 };
-    let parts: Vec<&str> = r.split(':').collect();
-    let h: i64 = parts.first().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let m: i64 = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
-    sign * (h * 3_600_000 + m * 60_000)
 }
 
 /// Native methods for Ljava/text/SimpleDateFormat;

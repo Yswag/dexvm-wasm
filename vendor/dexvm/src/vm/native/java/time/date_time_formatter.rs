@@ -52,12 +52,24 @@ pub(crate) fn dtf_format(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let millis = match payload(vm, args[1]) {
-        Some(Native::EpochMillis(m)) => *m,
+        // An Instant has no fields of its own; it is shown in the formatter's zone.
+        Some(Native::EpochMillis(m)) => *m + formatter_offset(vm, args[0], args[1]),
         Some(Native::LocalDay(d)) => i64::from(*d) * super::super::civil::DAY_MS,
         Some(Native::Date(m)) => *m,
         _ => return Err(npe(vm)),
     };
     Ok(new_str(vm, &format_pattern(&pattern, millis)))
+}
+
+fn formatter_offset(vm: &Vm, formatter: JValue, temporal: JValue) -> i64 {
+    let is_instant =
+        vm.class_desc_str(obj_class(vm, temporal.as_obj())) == "java.time.Instant";
+    match payload(vm, formatter) {
+        Some(Native::DateFormatter { zone, .. }) if is_instant => {
+            super::super::civil::zone_offset_ms(zone)
+        }
+        _ => 0,
+    }
 }
 
 /// Renders `pattern` for a UTC epoch-millis value. Shared by
@@ -151,24 +163,38 @@ pub(crate) fn lazy_rfc_1123_date_time(vm: &mut Vm) -> JValue {
     dtf_pattern(vm, "EEE, dd MMM yyyy HH:mm:ss zzz")
 }
 
-/// `DateTimeFormatter.withZone(zone)` — chaining no-op; the pattern is kept.
-fn dtf_with_zone(_vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(args[0])
+/// `DateTimeFormatter.withZone(zone)`.
+fn dtf_with_zone(vm: &mut Vm, args: &[JValue]) -> R {
+    let pattern = match payload(vm, args[0]) {
+        Some(Native::DateFormatter { pattern, .. }) => pattern.clone(),
+        _ => return Err(npe(vm)),
+    };
+    let zone = match payload(vm, args[1]) {
+        Some(Native::Str(id)) => id.clone(),
+        _ => String::new(),
+    };
+    alloc(
+        vm,
+        "Ljava/time/format/DateTimeFormatter;",
+        Native::DateFormatter { pattern, zone },
+    )
 }
 
-/// `DateTimeFormatter.getZone()`. The fixed-offset model carries no real
-/// zone, so hand back a plain `ZoneId` tagged "Z".
-fn dtf_get_zone(vm: &mut Vm, _args: &[JValue]) -> R {
-    let Ok(class) = vm.ensure_class_by_desc("Ljava/time/ZoneId;") else {
-        return Err(npe(vm));
-    };
-    Ok(JValue::Obj(
-        vm.arena.alloc(class, Vec::new(), Some(Native::Str("Z".into()))),
-    ))
+/// `DateTimeFormatter.getZone()`: null unless set with `withZone`.
+fn dtf_get_zone(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::DateFormatter { zone, .. }) if !zone.is_empty() => {
+            let id = zone.clone();
+            alloc(vm, "Ljava/time/ZoneId;", Native::Str(id))
+        }
+        Some(Native::DateFormatter { .. }) => Ok(JValue::Null),
+        _ => Err(npe(vm)),
+    }
 }
 
 /// Native methods for Ljava/time/format/DateTimeFormatter;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/time/format/DateTimeFormatter;", "ofPattern", "(Ljava/lang/String;)Ljava/time/format/DateTimeFormatter;", false, dtf_of_pattern),
     ne!(
         "Ljava/time/format/DateTimeFormatter;",
         "ofPattern",

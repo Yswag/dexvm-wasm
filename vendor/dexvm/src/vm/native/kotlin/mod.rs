@@ -42,6 +42,7 @@ pub(crate) use statics::{
     result_companion as lazy_result_companion, unit_instance as lazy_unit_instance,
 };
 pub(crate) use support::opaque_inst;
+pub(crate) use support::{lazy_base64_default, lazy_uuid_companion};
 pub(crate) use support::lazy_random_default;
 pub(crate) use support::lazy_string_companion_object;
 pub(crate) use support::TABLE as SUPPORT_TABLE;

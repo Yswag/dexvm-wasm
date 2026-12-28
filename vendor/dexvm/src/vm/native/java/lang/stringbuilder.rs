@@ -254,6 +254,12 @@ pub(crate) fn sb_append_code_point(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 // wasm: Java StringBuilder.insert(int, (String) null) inserts "null".
+pub(crate) fn sb_insert_char(vm: &mut Vm, args: &[JValue]) -> R {
+    let ch = String::from_utf16_lossy(&[int_of(vm, args[2]) as u16]);
+    let text = new_str(vm, &ch);
+    sb_insert_string(vm, &[args[0], args[1], text])
+}
+
 pub(crate) fn sb_insert_string(vm: &mut Vm, args: &[JValue]) -> R {
     let idx = int_of(vm, args[1]).max(0) as usize;
     let s = if args[2].is_null_ref() {
@@ -317,6 +323,7 @@ pub(crate) fn sb_index_of(vm: &mut Vm, args: &[JValue]) -> R {
 
 /// Native methods for Ljava/lang/StringBuilder;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/lang/StringBuilder;", "insert", "(IC)Ljava/lang/StringBuilder;", true, sb_insert_char),
     ne!("Ljava/lang/StringBuilder;", "<init>", "()V", true, sb_init),
     ne!("Ljava/lang/StringBuilder;", "<init>", "(I)V", true, sb_init),
     ne!(

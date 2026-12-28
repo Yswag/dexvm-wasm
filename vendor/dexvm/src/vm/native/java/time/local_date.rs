@@ -1,29 +1,108 @@
-//! java.time.LocalDate host shims. Dates are dd/MM/yyyy, carrying days
-//! since epoch.
+//! java.time.LocalDate, LocalTime and DayOfWeek host shims. A date carries its
+//! days since epoch.
 
 use super::super::civil::{civil_from_days, days_from_civil, DAY_MS};
 use crate::vm::native::*;
 
-/// LocalDate.parse(str, dtf) -> LocalDate carrying days-since-epoch.
+/// `LocalDate.parse(text, formatter)`.
 pub(crate) fn localdate_parse(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = jstr(vm, args[0])?;
-    let days = parse_ddmmyyyy(&text)
-        .map_err(|_| NatErr::Throw(vm.err_iae(format!("unparseable date: {text}"))))?;
+    let text = charseq_of(vm, args[0])?;
+    let days = match payload(vm, args[1]) {
+        Some(Native::DateFormatter { pattern, .. }) => {
+            super::zoned_date_time::parse_pattern_millis(&text, pattern)
+                .and_then(|millis| u32::try_from(millis.div_euclid(DAY_MS)).ok())
+        }
+        _ => return Err(npe(vm)),
+    };
+    let Some(days) = days else {
+        return Err(NatErr::Throw(
+            vm.err_iae(format!("unparseable date: {text}")),
+        ));
+    };
     alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
 }
 
 pub(crate) fn localdate_at_start_of_day(vm: &mut Vm, args: &[JValue]) -> R {
-    let days = match payload(vm, args[0]) {
-        Some(Native::LocalDay(d)) => *d,
-        _ => return Err(npe(vm)),
-    };
-    // fixed +07:00 offset for the HCM zone the extensions use
-    let millis = i64::from(days) * 86_400_000 - 7 * 3_600_000;
+    let days = local_day(vm, args[0])?;
+    let millis = i64::from(days) * DAY_MS - super::zone_id::offset_of(vm, args[1]);
     alloc(vm, "Ljava/time/ZonedDateTime;", Native::EpochMillis(millis))
 }
 
-pub(crate) fn localdate_now(vm: &mut Vm, _args: &[JValue]) -> R {
-    let days = now_millis().div_euclid(DAY_MS) as u32;
+fn local_day(vm: &mut Vm, date: JValue) -> Result<u32, NatErr> {
+    match payload(vm, date) {
+        Some(Native::LocalDay(days)) => Ok(*days),
+        _ => Err(npe(vm)),
+    }
+}
+
+/// `LocalTime.parse(text, formatter)`: millis since midnight.
+fn localtime_parse(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = charseq_of(vm, args[0])?;
+    let millis = match payload(vm, args[1]) {
+        Some(Native::DateFormatter { pattern, .. }) => {
+            super::zoned_date_time::parse_pattern_millis(&text, pattern)
+        }
+        _ => return Err(npe(vm)),
+    };
+    let Some(millis) = millis else {
+        return Err(NatErr::Throw(
+            vm.err_iae(format!("unparseable time: {text}")),
+        ));
+    };
+    let time = Native::EpochMillis(millis.rem_euclid(DAY_MS));
+    alloc(vm, "Ljava/time/LocalTime;", time)
+}
+
+fn localdate_at_time(vm: &mut Vm, args: &[JValue]) -> R {
+    let days = local_day(vm, args[0])?;
+    let time = match payload(vm, args[1]) {
+        Some(Native::EpochMillis(millis)) => *millis,
+        _ => return Err(npe(vm)),
+    };
+    let millis = i64::from(days) * DAY_MS + time;
+    alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
+}
+
+fn localdate_get_day_of_week(vm: &mut Vm, args: &[JValue]) -> R {
+    const NAMES: [&str; 7] = [
+        "MONDAY",
+        "TUESDAY",
+        "WEDNESDAY",
+        "THURSDAY",
+        "FRIDAY",
+        "SATURDAY",
+        "SUNDAY",
+    ];
+    // 1970-01-01 was a Thursday.
+    let ordinal = (local_day(vm, args[0])? + 3) % 7;
+    alloc(
+        vm,
+        "Ljava/time/DayOfWeek;",
+        Native::Enum {
+            name: NAMES[ordinal as usize].into(),
+            ordinal: ordinal as i32,
+        },
+    )
+}
+
+fn day_of_week_get_value(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::Enum { ordinal, .. }) => Ok(JValue::Int(ordinal + 1)),
+        _ => Err(npe(vm)),
+    }
+}
+
+fn localdate_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let (year, month, day) = civil_from_days(i64::from(local_day(vm, args[0])?));
+    Ok(new_str(vm, &format!("{year:04}-{month:02}-{day:02}")))
+}
+
+/// `LocalDate.now()` / `now(ZoneId)`.
+pub(crate) fn localdate_now(vm: &mut Vm, args: &[JValue]) -> R {
+    let offset = args
+        .first()
+        .map_or(0, |zone| super::zone_id::offset_of(vm, *zone));
+    let days = (now_millis() + offset).div_euclid(DAY_MS) as u32;
     alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
 }
 
@@ -78,30 +157,13 @@ pub(crate) fn localdate_at_start_of_day_noarg(vm: &mut Vm, args: &[JValue]) -> R
     alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
 }
 
-/// days since 1970-01-01 for a dd/MM/yyyy string.
-fn parse_ddmmyyyy(s: &str) -> Result<u32, ()> {
-    let parts: Vec<&str> = s.trim().split('/').collect();
-    if parts.len() != 3 {
-        return Err(());
-    }
-    let (d, m, y): (u32, u32, i64) = (
-        parts[0].parse().map_err(|_| ())?,
-        parts[1].parse().map_err(|_| ())?,
-        parts[2].parse().map_err(|_| ())?,
-    );
-    if !(1..=31).contains(&d) || !(1..=12).contains(&m) {
-        return Err(());
-    }
-    let (y0, m0) = if m < 3 { (y - 1, m + 9) } else { (y, m - 3) };
-    let era = if y0 >= 0 { y0 / 400 } else { (y0 - 399) / 400 };
-    let yoe = y0 - era * 400;
-    let doy = i64::from(153 * m0 + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Ok((era * 146_097 + doe) as u32)
-}
-
 /// Native methods for Ljava/time/LocalDate;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/time/LocalDate;", "atTime", "(Ljava/time/LocalTime;)Ljava/time/LocalDateTime;", true, localdate_at_time),
+    ne!("Ljava/time/LocalDate;", "getDayOfWeek", "()Ljava/time/DayOfWeek;", true, localdate_get_day_of_week),
+    ne!("Ljava/time/LocalDate;", "toString", "()Ljava/lang/String;", true, localdate_to_string),
+    ne!("Ljava/time/DayOfWeek;", "getValue", "()I", true, day_of_week_get_value),
+    ne!("Ljava/time/LocalTime;", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalTime;", false, localtime_parse),
     ne!(
         "Ljava/time/LocalDate;",
         "parse",
@@ -166,3 +228,55 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         localdate_get_year
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL_DATE: &str = "Ljava/time/LocalDate;";
+    const FORMATTER: &str = "Ljava/time/format/DateTimeFormatter;";
+
+    fn parse_in_zone(vm: &mut Vm, text: &str, pattern: &str, zone: &str) -> i64 {
+        let (text, pattern) = (vm.alloc_string(text), vm.alloc_string(pattern));
+        let zone = vm.alloc_string(zone);
+        let sig = format!("(Ljava/lang/String;){FORMATTER}");
+        let formatter = vm
+            .invoke_static(FORMATTER, "ofPattern", &sig, vec![pattern])
+            .unwrap();
+        let sig = format!("(Ljava/lang/CharSequence;{FORMATTER}){LOCAL_DATE}");
+        let date = vm
+            .invoke_static(LOCAL_DATE, "parse", &sig, vec![text, formatter])
+            .unwrap();
+        let sig = "(Ljava/lang/String;)Ljava/time/ZoneId;";
+        let zone = vm
+            .invoke_static("Ljava/time/ZoneId;", "of", sig, vec![zone])
+            .unwrap();
+        let sig = "(Ljava/time/ZoneId;)Ljava/time/ZonedDateTime;";
+        let start = vm
+            .invoke_virtual_args(date, "atStartOfDay", sig, vec![zone])
+            .unwrap();
+        match vm.payload_of(start) {
+            Some(Native::EpochMillis(millis)) => millis,
+            _ => panic!("expected a date-time"),
+        }
+    }
+
+    #[test]
+    fn parse_honours_pattern_and_zone() {
+        let mut vm = Vm::new(Vec::new(), Box::new(Vec::new())).unwrap();
+        // 2024-03-05T00:00Z
+        let utc = 1_709_596_800_000;
+        assert_eq!(parse_in_zone(&mut vm, "2024-03-05", "yyyy-MM-dd", "UTC"), utc);
+        for (text, pattern) in [
+            ("05/03/2024", "dd/MM/yyyy"),
+            ("20240305", "yyyyMMdd"),
+            ("2024年3月5日", "yyyy年M月d日"),
+        ] {
+            assert_eq!(
+                parse_in_zone(&mut vm, text, pattern, "Asia/Shanghai"),
+                utc - 8 * 3_600_000,
+                "{pattern}"
+            );
+        }
+    }
+}

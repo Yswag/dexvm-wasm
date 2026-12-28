@@ -1512,6 +1512,31 @@ fn stringskt_last(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(ch as u32 as i32))
 }
 
+fn stringskt_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    let last = charseq_of(vm, args[0])?.encode_utf16().last();
+    match last {
+        Some(ch) => boxed(vm, "Ljava/lang/Character;", Native::CharBox(ch)),
+        None => Ok(JValue::Null),
+    }
+}
+
+fn stringskt_get_last_index(vm: &mut Vm, args: &[JValue]) -> R {
+    let len = charseq_of(vm, args[0])?.encode_utf16().count();
+    Ok(JValue::Int(len as i32 - 1))
+}
+
+fn stringskt_to_long_or_null_radix(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = jstr(vm, args[0])?;
+    let radix = int_of(vm, args[1]);
+    if !(2..=36).contains(&radix) {
+        return Err(iae(vm, format!("radix {radix} was not in valid range 2..36")));
+    }
+    match i64::from_str_radix(&value, radix as u32) {
+        Ok(value) => boxed(vm, "Ljava/lang/Long;", Native::LongBox(value)),
+        Err(_) => Ok(JValue::Null),
+    }
+}
+
 fn stringskt_first_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let s = charseq_of(vm, args[0])?;
     match s.chars().next() {
@@ -2198,6 +2223,9 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/text/StringsKt;", "chunked", "(Ljava/lang/CharSequence;I)Ljava/util/List;", false, stringskt_chunked),
     ne!("Lkotlin/text/StringsKt;", "first", "(Ljava/lang/CharSequence;)C", false, stringskt_first),
     ne!("Lkotlin/text/StringsKt;", "last", "(Ljava/lang/CharSequence;)C", false, stringskt_last),
+    ne!("Lkotlin/text/StringsKt;", "lastOrNull", "(Ljava/lang/CharSequence;)Ljava/lang/Character;", false, stringskt_last_or_null),
+    ne!("Lkotlin/text/StringsKt;", "getLastIndex", "(Ljava/lang/CharSequence;)I", false, stringskt_get_last_index),
+    ne!("Lkotlin/text/StringsKt;", "toLongOrNull", "(Ljava/lang/String;I)Ljava/lang/Long;", false, stringskt_to_long_or_null_radix),
     ne!("Lkotlin/text/StringsKt;", "firstOrNull", "(Ljava/lang/CharSequence;)Ljava/lang/Character;", false, stringskt_first_or_null),
     ne!("Lkotlin/text/StringsKt;", "getOrNull", "(Ljava/lang/CharSequence;I)Ljava/lang/Character;", false, stringskt_get_or_null),
     ne!("Lkotlin/text/StringsKt;", "trimEnd", "(Ljava/lang/CharSequence;)Ljava/lang/CharSequence;", false, stringskt_trim_end),

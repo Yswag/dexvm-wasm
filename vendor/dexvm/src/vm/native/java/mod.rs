@@ -16,6 +16,8 @@ pub(crate) mod javax_crypto;
 pub(crate) use self::io::*;
 pub(crate) use self::nio::*;
 pub(crate) use civil::components as civil_components;
+#[cfg(feature = "kotlin")]
+pub(crate) use util::random_uuid_string;
 pub(crate) use math::lazy_rounding_mode;
 pub(crate) use math::{
     lazy_bigint_one, lazy_bigint_ten, lazy_bigint_two, lazy_bigint_zero,

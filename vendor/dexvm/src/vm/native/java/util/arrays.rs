@@ -14,6 +14,15 @@ pub(crate) fn arrays_as_list(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(vm, "Ljava/util/ArrayList;", Native::List(items))
 }
 
+/// Copies keep the source's runtime class, so a String[] stays castable.
+fn alloc_like(vm: &mut Vm, source: JValue, data: ArrayData) -> JValue {
+    let class = obj_class(vm, source.as_obj());
+    JValue::Obj(
+        vm.arena
+            .alloc(class, Vec::new(), Some(Native::Array(data))),
+    )
+}
+
 pub(crate) fn arrays_copy_of(vm: &mut Vm, args: &[JValue]) -> R {
     let (elem, src) = match payload(vm, args[0]) {
         Some(Native::Array(data)) => (data.elem_desc().to_string(), data.len()),
@@ -32,8 +41,7 @@ pub(crate) fn arrays_copy_of(vm: &mut Vm, args: &[JValue]) -> R {
         };
         dst.set(i, v);
     }
-    let e = elem.clone();
-    alloc_arr(vm, &e, n as usize, move || dst)
+    Ok(alloc_like(vm, args[0], dst))
 }
 
 pub(crate) fn arrays_copy_of_range(vm: &mut Vm, args: &[JValue]) -> R {
@@ -55,8 +63,7 @@ pub(crate) fn arrays_copy_of_range(vm: &mut Vm, args: &[JValue]) -> R {
         };
         dst.set(i, v);
     }
-    let e = elem.clone();
-    alloc_arr(vm, &e, n, move || dst)
+    Ok(alloc_like(vm, args[0], dst))
 }
 
 pub(crate) fn arrays_fill_byte(vm: &mut Vm, args: &[JValue]) -> R {

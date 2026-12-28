@@ -25,7 +25,7 @@ fn next_u64(state: &mut u64) -> u64 {
     x.wrapping_mul(0x2545_f491_4f6c_dd1d)
 }
 
-fn random_uuid_string() -> String {
+pub(crate) fn random_uuid_string() -> String {
     let mut state = os_seed();
     let hi = next_u64(&mut state);
     let lo = next_u64(&mut state);

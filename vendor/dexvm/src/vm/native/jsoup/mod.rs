@@ -255,30 +255,112 @@ fn select_relative_children(root: NodeRef, selector: &str) -> Option<Vec<NodeId>
     Some(out)
 }
 
-/// wasm: jsoup's `:contains(text)` / `:containsData(text)` pseudo-selectors are
-/// not supported by the CSS engine. Split them off and filter afterwards.
-fn split_contains(selector: &str) -> (String, Option<String>) {
-    for marker in [":containsData(", ":containsOwn(", ":contains("] {
-        if let Some(pos) = selector.find(marker) {
-            let start = pos + marker.len();
-            if let Some(end_rel) = selector[start..].find(')') {
-                let raw = &selector[start..start + end_rel];
-                let needle = raw.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
-                let rest = &selector[start + end_rel + 1..];
-                let base = format!("{}{}", selector[..pos].trim(), rest.trim());
-                let base = if base.trim().is_empty() { "*".to_string() } else { base };
-                return (base, Some(needle));
-            }
-        }
-    }
-    (selector.to_string(), None)
+/// wasm: which text a jsoup `:contains*` pseudo-class looks at.
+#[derive(Clone, Copy)]
+enum ContainsKind {
+    /// `:contains` / `:containsData`: the element and its descendants.
+    All,
+    /// `:containsOwn`: only the element's direct text nodes.
+    Own,
 }
 
-fn node_text_contains(doc: &Document, id: NodeId, needle: &str) -> bool {
-    NodeRef::new(id, &doc.tree)
-        .text()
-        .to_string()
-        .contains(needle)
+/// A `:contains*(needle)` found in a selector, with the text around it.
+struct ContainsPseudo {
+    before: String,
+    kind: ContainsKind,
+    needle: String,
+    after: String,
+}
+
+/// Splits off the first `:contains*` pseudo-class. The CSS engine only knows a
+/// case-sensitive `:contains`, so all of them are evaluated here.
+fn split_contains(selector: &str) -> Option<ContainsPseudo> {
+    let markers = [
+        (":containsData(", ContainsKind::All),
+        (":containsOwn(", ContainsKind::Own),
+        (":contains(", ContainsKind::All),
+    ];
+    let (pos, marker, kind) = markers
+        .iter()
+        .filter_map(|(marker, kind)| selector.find(marker).map(|pos| (pos, *marker, *kind)))
+        .min_by_key(|(pos, _, _)| *pos)?;
+    let arg = &selector[pos + marker.len()..];
+    let mut depth = 1;
+    let end = arg.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(i)
+    })?;
+    let needle = arg[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+    Some(ContainsPseudo {
+        before: selector[..pos].to_string(),
+        kind,
+        needle: normalize_text(needle),
+        after: arg[end + 1..].to_string(),
+    })
+}
+
+/// jsoup compares `:contains*` text lowercased and with whitespace collapsed.
+fn normalize_text(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
+fn node_text_contains(node: &NodeRef, kind: ContainsKind, needle: &str) -> bool {
+    let text = match kind {
+        ContainsKind::All => node.text().to_string(),
+        ContainsKind::Own => node
+            .children()
+            .iter()
+            .filter(|child| child.is_text())
+            .map(|child| child.text().to_string())
+            .collect(),
+    };
+    normalize_text(&text).contains(needle)
+}
+
+/// Selects with a `:contains*` pseudo-class anywhere in the selector: elements
+/// satisfying it are tagged with a temporary attribute, which takes its place.
+fn select_containing(doc: &Document, root: NodeRef, pseudo: ContainsPseudo) -> Vec<NodeId> {
+    let ContainsPseudo {
+        before,
+        kind,
+        needle,
+        after,
+    } = pseudo;
+    // On the last compound it can simply filter the matches.
+    let nested = before.matches('(').count() != before.matches(')').count();
+    if after.trim().is_empty() && !nested && !before.contains(',') {
+        let ends_compound = before.ends_with(|c: char| c.is_whitespace() || ">+~".contains(c));
+        let base = if before.is_empty() || ends_compound {
+            format!("{before}*")
+        } else {
+            before
+        };
+        let mut ids = select_matches(doc, root, &base);
+        ids.retain(|id| node_text_contains(&NodeRef::new(*id, &doc.tree), kind, &needle));
+        return ids;
+    }
+    let mut tag = 0;
+    while before.contains(&format!("[data-dexvm-contains-{tag}]")) {
+        tag += 1;
+    }
+    let attr = format!("data-dexvm-contains-{tag}");
+    let tagged: Vec<NodeRef> = std::iter::once(root)
+        .chain(root.descendants())
+        .filter(|node| node.is_element() && node_text_contains(node, kind, &needle))
+        .collect();
+    for node in &tagged {
+        node.set_attr(&attr, "");
+    }
+    let ids = select_matches(doc, root, &format!("{before}[{attr}]{after}"));
+    for node in &tagged {
+        node.remove_attr(&attr);
+    }
+    ids
 }
 
 fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> {
@@ -308,12 +390,10 @@ fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> 
         }
         return matched;
     }
-    let (selector, needle) = split_contains(&rewritten);
-    let mut ids = select_matches_inner(root, &selector);
-    if let Some(needle) = needle {
-        ids.retain(|id| node_text_contains(doc, *id, &needle));
+    match split_contains(&rewritten) {
+        Some(pseudo) => select_containing(doc, root, pseudo),
+        None => select_matches_inner(root, &rewritten),
     }
-    ids
 }
 
 fn select_matches_inner(root: NodeRef, selector: &str) -> Vec<NodeId> {
@@ -337,31 +417,102 @@ fn select_matches_inner(root: NodeRef, selector: &str) -> Vec<NodeId> {
     out
 }
 
-/// jsoup Element.text(): descendant text with script/style content dropped,
-/// each text node trimmed and joined by a single space.
-fn soup_text(node: NodeRef) -> String {
-    fn collect(node: NodeRef, out: &mut Vec<String>) {
-        if node.is_text() {
-            out.push(node.text().to_string());
+/// jsoup's block-level tags, which separate the text around them with a space.
+const BLOCK_TAGS: &[&str] = &[
+    "html", "head", "body", "frameset", "script", "noscript", "style", "meta", "link", "title",
+    "frame", "noframes", "section", "nav", "aside", "hgroup", "header", "footer", "p", "h1", "h2",
+    "h3", "h4", "h5", "h6", "ul", "ol", "pre", "div", "blockquote", "hr", "address", "figure",
+    "figcaption", "form", "fieldset", "ins", "del", "dl", "dt", "dd", "li", "table", "caption",
+    "thead", "tfoot", "tbody", "colgroup", "col", "tr", "th", "td", "video", "audio", "canvas",
+    "details", "menu", "plaintext", "template", "article", "main", "svg", "math", "center", "dir",
+    "applet", "marquee", "listing",
+];
+
+/// Block tags jsoup nevertheless formats inline (`Tag.formatAsBlock` is false).
+const FORMAT_AS_INLINE_TAGS: &[&str] = &[
+    "title", "p", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "address", "li", "th", "td", "script",
+    "style", "ins", "del",
+];
+
+fn append_space(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
+}
+
+/// Appends a text node, collapsing whitespace unless it is inside a `<pre>`.
+fn append_text(node: &NodeRef, out: &mut String) {
+    let text = node.text();
+    let mut ancestor = node.parent();
+    while let Some(element) = ancestor {
+        if element.has_name("pre") || element.has_name("textarea") {
+            out.push_str(&text);
             return;
         }
-        if let Some(tag) = node.node_name() {
-            if tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style") {
-                return;
+        ancestor = element.parent();
+    }
+    for c in text.chars() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' | '\u{c}' | '\u{a0}' => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
             }
-        }
-        for child in node.children() {
-            collect(child, out);
+            '\u{200b}' | '\u{ad}' => {}
+            _ => out.push(c),
         }
     }
-    let mut parts = Vec::new();
-    collect(node, &mut parts);
-    parts
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+}
+
+/// jsoup Element.text(): normalized descendant text, without script and style
+/// content. Only block elements and `<br>` separate words.
+fn soup_text(node: NodeRef) -> String {
+    fn collect(node: NodeRef, out: &mut String) {
+        if node.is_text() {
+            append_text(&node, out);
+            return;
+        }
+        let name = node
+            .node_name()
+            .map(|name| name.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_block = BLOCK_TAGS.contains(&name.as_str());
+        if is_block || name == "br" {
+            append_space(out);
+        }
+        if name != "script" && name != "style" {
+            for child in node.children() {
+                collect(child, out);
+            }
+        }
+        let before_inline = node.next_sibling().is_some_and(|next| {
+            next.is_text()
+                || next.node_name().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    !BLOCK_TAGS.contains(&name.as_str())
+                        || FORMAT_AS_INLINE_TAGS.contains(&name.as_str())
+                })
+        });
+        if is_block && before_inline {
+            append_space(out);
+        }
+    }
+    let mut out = String::new();
+    collect(node, &mut out);
+    out.trim().to_string()
+}
+
+/// jsoup Element.ownText(): normalized text of the direct text nodes.
+fn soup_own_text(node: NodeRef) -> String {
+    let mut out = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            append_text(&child, &mut out);
+        } else if child.has_name("br") {
+            append_space(&mut out);
+        }
+    }
+    out.trim().to_string()
 }
 
 fn jsoup_elements(vm: &mut Vm, doc: JsoupDocRef, ids: Vec<NodeId>) -> R {
@@ -510,8 +661,10 @@ fn select_first_at(vm: &mut Vm, doc: JsoupDocRef, node: NodeId, selector: &str) 
     let out_id = {
         let d = &*doc.doc;
         let node_ref = NodeRef::new(node, &d.tree);
-        let (base, needle) = split_contains(selector);
-        if needle.is_some() || base.trim_start().starts_with('>') || selector.contains("~=") {
+        if split_contains(selector).is_some()
+            || selector.trim_start().starts_with('>')
+            || selector.contains("~=")
+        {
             let ids = select_matches(d, node_ref, selector);
             return match ids.first() {
                 Some(id) => alloc(
@@ -797,7 +950,7 @@ pub(crate) fn element_own_text(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload0.and_then(element_id_of).ok_or_else(|| npe(vm))?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    Ok(vm.alloc_string(node.immediate_text().as_ref()))
+    Ok(vm.alloc_string(&soup_own_text(node)))
 }
 
 pub(crate) fn element_html(vm: &mut Vm, args: &[JValue]) -> R {

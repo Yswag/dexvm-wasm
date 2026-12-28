@@ -3,6 +3,38 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.15
+
+### `suspendCancellableCoroutine` network requests
+Extensions rebuilt against the current keiyoushi core wrap `Call.enqueue` in `suspendCancellableCoroutine`, and failed on their first request with `no method intercepted`.
+- Added `IntrinsicsKt.intercepted`, `DebugProbesKt.probeCoroutineSuspended` and `CancellableContinuationImpl` (`<init>`, `initCancellability`, `invokeOnCancellation`, `isCancelled`, `resume`, `resumeWith`, `getResult`). Failures rethrow the original exception object; a `null` result is distinct from "not resumed"; `getResult` before any resume throws `IllegalStateException` instead of leaking `COROUTINE_SUSPENDED`.
+- Added `Throwable.setStackTrace`, which the new `onFailure` callback calls.
+- Added `TimeoutKt.withTimeoutOrNull(Duration)` (no timer: only a non-positive timeout yields `null`) and `CompletableDeferred.join`.
+
+### Fixes to existing behaviour
+These also change results for extensions that already worked.
+- **JSON defaults**: properties missing from the JSON now get their Kotlin default values. The decoder claimed every property was present, so e.g. an absent `List` with an `emptyList()` default became `null`. `@JsonNames` alternatives are honoured.
+- **Float/double literals**: comparisons and native calls now decode literals held as raw register bits. Comparing against a literal always gave "equal", which shifted or lost chapter numbers.
+- **jsoup selectors**: `:contains`, `:containsOwn` and `:containsData` now apply where they are written, not to the final match, and ignore case. Selectors such as `span:has(> strong:contains(Author)) a` matched nothing.
+- **jsoup text**: `text()` and `ownText()` collapse whitespace like jsoup, and only block elements and `<br>` separate words.
+- **Dates**: `LocalDate.parse` uses the formatter's pattern (it assumed `dd/MM/yyyy`), patterns without separators such as `yyyyMMdd` parse, and `ZoneId`s are applied. Zones are fixed offsets for UTC, `+HH:MM` ids and DST-free Asian regions; any other region counts as UTC.
+- **WebP**: `BitmapFactory` decodes WebP pixels (new dependency `image-webp`). Only the dimensions were read, so sources that descramble WebP images crashed the VM.
+- Emoji in dex strings are no longer garbled; `toSortedMap` and `toSortedSet` sort; `URI.getPath` no longer includes the host and decodes percent-escapes; `Arrays.copyOf` keeps the array's runtime class; `Base64InputStream` decodes its source.
+
+### New APIs
+- `Class.getField` / `getMethod`, which the core uses to detect ext-lib 1.7 members. Missing members throw, so sources keep using the 1.6 model.
+- `Uuid`, `kotlin.io.encoding.Base64.encode`, iterators for `IntProgression`, `CharRange` and `LongRange`, `ReferenceArraySerializer`, `PairSerializer`, `TripleSerializer`.
+- okio `peek`, `indexOf(byte)`, `rangeEquals`, `inputStream`, `read(Buffer, long)`, `Buffer.write(ByteString)`, `ByteString.decodeHex`.
+- `LocalTime`, `DayOfWeek`, `LocalDate.atTime`, `ZonedDateTime.minus`, `Instant.fromEpochMilliseconds` / `fromEpochSeconds`, `DateTimeFormatter.ofPattern(String)`.
+- `URI.getQuery` / `getFragment`, `Uri.encode(String, String)`, `NumberFormat.getIntegerInstance`, `Locale.getISOLanguages`, `HttpException.getCode`, `UpdateStrategy.values`, `SManga.getInitialized`, `Build.MODEL`, `CookieJar.NO_COOKIES`, `Dns.SYSTEM`, and further `StringsKt`, `CollectionsKt`, `ArraysKt`, `RangesKt` and `MathKt` helpers.
+
+### Known gaps
+- Sources that run pages in a `WebView` (`zh.bilimanga`, `zh.bookwalkertw`, `zh.creativecomic`) are still unsupported.
+
+### Tests
+- Added `test/v0215.test.mjs`, unit tests for the changes above, and fixtures `zh.komiic` v1.6.11 and `zh.manhuagui` v1.6.2 (rebuilds, named with a SHA-256 prefix), `zh.jisumanhua` v1.6.3, `zh.picacomic` v1.6.15 and `zh.rehanman` v1.6.1.
+- `test/run.mjs` passes `defaultUserAgent`, as sources calling `setDesktopUserAgent()` require one.
+
 ## v0.2.14
 
 ### Mihon Source Compatibility (P0)

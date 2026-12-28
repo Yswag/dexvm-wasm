@@ -1431,6 +1431,7 @@ impl Keiyoushi {
                 url,
                 update_strategy,
                 memo,
+                ..
             }) => {
                 let update_strategy = match self.ctx.vm().payload_of(update_strategy) {
                     Some(Native::Enum { name, .. }) => Some(name),
@@ -1769,6 +1770,7 @@ impl Keiyoushi {
             thumbnail_url: m.thumbnail_url.clone(),
             url: m.url.clone(),
             update_strategy,
+            initialized: false,
             memo,
         };
         Ok(JValue::Obj(self.ctx.vm().arena.alloc(

@@ -13,6 +13,14 @@ pub(crate) fn lazy_build_release(vm: &mut Vm) -> JValue {
     vm.alloc_string("14")
 }
 
+pub(crate) fn lazy_build_model(vm: &mut Vm) -> JValue {
+    vm.alloc_string("Pixel 8")
+}
+
+pub(crate) fn lazy_build_manufacturer(vm: &mut Vm) -> JValue {
+    vm.alloc_string("Google")
+}
+
 pub(crate) fn lazy_build_codename(vm: &mut Vm) -> JValue {
     vm.alloc_string("REL")
 }
@@ -1587,6 +1595,27 @@ fn uri_encode_impl(s: &str) -> String {
     out
 }
 
+/// wasm: `Uri.encode(s, allow)`: `allow` lists extra characters to keep.
+fn uri_encode_allow(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = jstr(vm, args[0])?;
+    let allow = if args[1].is_null_ref() {
+        String::new()
+    } else {
+        jstr(vm, args[1])?
+    };
+    let encoded: String = s
+        .chars()
+        .map(|c| {
+            if allow.contains(c) {
+                c.to_string()
+            } else {
+                uri_encode_impl(c.encode_utf8(&mut [0; 4]))
+            }
+        })
+        .collect();
+    Ok(new_str(vm, &encoded))
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1827,9 +1856,31 @@ fn intent_set_component(vm: &mut Vm, args: &[JValue]) -> R {
 // android.util extras
 // ---------------------------------------------------------------------------
 
-/// `Base64InputStream.<init>`: the decode stream is not implemented.
-fn base64_input_stream_init(_vm: &mut Vm, _args: &[JValue]) -> R {
-    log::warn!("Base64InputStream is not implemented on the host; it reads nothing");
+/// wasm: `Base64InputStream(in, flags)`: decodes the wrapped stream up front.
+fn base64_input_stream_init(vm: &mut Vm, args: &[JValue]) -> R {
+    use base64::engine::{general_purpose, DecodePaddingMode, GeneralPurpose};
+    use base64::Engine as _;
+    const URL_SAFE: i32 = 8;
+    let encoded: Vec<u8> = match payload(vm, args[1]) {
+        Some(Native::ByteArrayInputStream { bytes, pos }) => bytes[(*pos).min(bytes.len())..]
+            .iter()
+            .copied()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect(),
+        _ => return Err(uoe(vm, "Base64InputStream: unsupported source stream")),
+    };
+    let alphabet = if int_of(vm, args[2]) & URL_SAFE != 0 {
+        base64::alphabet::URL_SAFE
+    } else {
+        base64::alphabet::STANDARD
+    };
+    let config = general_purpose::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    let bytes = GeneralPurpose::new(&alphabet, config)
+        .decode(encoded)
+        .map_err(|e| ioe(vm, format!("bad base-64: {e}")))?;
+    vm.arena.objects[args[0].as_obj() as usize].native =
+        Some(Native::ByteArrayInputStream { bytes, pos: 0 });
     Ok(JValue::Null)
 }
 
@@ -2854,6 +2905,8 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         true,
         web_settings_instance
     ),
+    // wasm: null is what Android reports when no WebView is installed.
+    ne!("Landroid/webkit/WebView;", "getCurrentWebViewPackage", "()Landroid/content/pm/PackageInfo;", false, ui_null),
     ne!("Landroid/webkit/WebView;", "destroy", "()V", true, ui_noop),
     ne!(
         "Landroid/webkit/WebView;",
@@ -3300,6 +3353,7 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         ui_false
     ),
     // ---- android.net.Uri ----
+    ne!("Landroid/net/Uri;", "encode", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", false, uri_encode_allow),
     ne!(
         "Landroid/net/Uri;",
         "encode",

@@ -740,6 +740,89 @@ pub(super) fn collections_retain_all(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(i32::from(changed)))
 }
 
+fn collections_remove_all_matching(vm: &mut Vm, args: &[JValue]) -> R {
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for value in coll_elems(vm, args[0])? {
+        let result = inv_virt(
+            vm,
+            args[1],
+            "invoke",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[value],
+        )?;
+        if int_of(vm, result) != 0 {
+            changed = true;
+        } else {
+            kept.push(value);
+        }
+    }
+    match payload_mut(vm, args[0]) {
+        Some(Native::List(dst) | Native::Set(dst)) => *dst = kept,
+        _ => return Err(iae(vm, "not a mutable collection")),
+    }
+    Ok(JValue::Int(i32::from(changed)))
+}
+
+fn collections_minus_iterable(vm: &mut Vm, args: &[JValue]) -> R {
+    let removed = coll_elems(vm, args[1])?;
+    let mut out = Vec::new();
+    for value in coll_elems(vm, args[0])? {
+        let mut keep = true;
+        for other in &removed {
+            if java_equals(vm, value, *other)? {
+                keep = false;
+                break;
+            }
+        }
+        if keep {
+            out.push(value);
+        }
+    }
+    list_alloc(vm, out)
+}
+
+fn collections_sum_of_int(vm: &mut Vm, args: &[JValue]) -> R {
+    let values = coll_elems(vm, args[0])?;
+    let sum = values
+        .into_iter()
+        .fold(0i32, |sum, value| sum.wrapping_add(int_of(vm, value)));
+    Ok(JValue::Int(sum))
+}
+
+fn int_array_of(vm: &mut Vm, array: JValue) -> Result<Vec<i32>, NatErr> {
+    match payload(vm, array) {
+        Some(Native::Array(ArrayData::Int(values))) => Ok(values.clone()),
+        _ => Err(npe(vm)),
+    }
+}
+
+fn arrayskt_plus_ints(vm: &mut Vm, args: &[JValue]) -> R {
+    let mut values = int_array_of(vm, args[0])?;
+    values.extend(int_array_of(vm, args[1])?);
+    alloc_arr(vm, "I", values.len(), move || ArrayData::Int(values))
+}
+
+/// `IntArray.copyInto(destination, destinationOffset, startIndex, endIndex)`.
+fn arrayskt_copy_into_ints(vm: &mut Vm, args: &[JValue]) -> R {
+    let src = int_array_of(vm, args[0])?;
+    let offset = int_of(vm, args[2]);
+    let (start, end) = (int_of(vm, args[3]), int_of(vm, args[4]));
+    let Some(Native::Array(ArrayData::Int(dst))) = payload_mut(vm, args[1]) else {
+        return Err(npe(vm));
+    };
+    let slice = src.get(start.max(0) as usize..end.max(0) as usize);
+    let target = slice.and_then(|s| {
+        let offset = usize::try_from(offset).ok()?;
+        dst.get_mut(offset..offset + s.len())
+    });
+    match (slice, target) {
+        (Some(slice), Some(target)) => target.copy_from_slice(slice),
+        _ => return Err(ioobe(vm, offset)),
+    }
+    Ok(args[1])
+}
+
 pub(super) fn collections_get_indices(vm: &mut Vm, args: &[JValue]) -> R {
     let items = coll_elems(vm, args[0])?;
     let last = if items.is_empty() {
@@ -1425,6 +1508,27 @@ pub(super) fn mapskt_map_of_single(vm: &mut Vm, args: &[JValue]) -> R {
     )
 }
 
+/// `Iterable.toSortedSet()`.
+fn collections_to_sorted_set(vm: &mut Vm, args: &[JValue]) -> R {
+    let set = setskt_to_set(vm, args)?;
+    let mut items = coll_elems(vm, set)?;
+    items.sort_by(|a, b| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    if let Some(Native::Set(dst)) = payload_mut(vm, set) {
+        *dst = items;
+    }
+    Ok(set)
+}
+
+/// `Map.toSortedMap()`.
+fn mapskt_to_sorted_map(vm: &mut Vm, args: &[JValue]) -> R {
+    let mut entries = match payload(vm, args[0]) {
+        Some(Native::Map(entries)) => entries.clone(),
+        _ => return Err(npe(vm)),
+    };
+    entries.sort_by(|(a, _), (b, _)| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    alloc(vm, "Ljava/util/TreeMap;", Native::Map(entries))
+}
+
 pub(super) fn mapskt_sorted_map_of(vm: &mut Vm, args: &[JValue]) -> R {
     let pairs = coll_elems(vm, args[0])?;
     let mut entries = Vec::with_capacity(pairs.len());
@@ -1559,6 +1663,13 @@ pub(super) fn arraydeque_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/collections/CollectionsKt;", "removeAll", "(Ljava/lang/Iterable;Lkotlin/jvm/functions/Function1;)Z", false, collections_remove_all_matching),
+    ne!("Lkotlin/collections/CollectionsKt;", "minus", "(Ljava/lang/Iterable;Ljava/lang/Iterable;)Ljava/util/List;", false, collections_minus_iterable),
+    ne!("Lkotlin/collections/CollectionsKt;", "sumOfInt", "(Ljava/lang/Iterable;)I", false, collections_sum_of_int),
+    ne!("Lkotlin/collections/ArraysKt;", "plus", "([I[I)[I", false, arrayskt_plus_ints),
+    ne!("Lkotlin/collections/ArraysKt;", "copyInto", "([I[IIII)[I", false, arrayskt_copy_into_ints),
+    ne!("Lkotlin/collections/IndexedValue;", "component1", "()I", true, super::tuples::pair_get_first),
+    ne!("Lkotlin/collections/IndexedValue;", "component2", "()Ljava/lang/Object;", true, super::tuples::pair_get_second),
     ne!("Lkotlin/collections/CollectionsKt;", "listOf", "([Ljava/lang/Object;)Ljava/util/List;", false, collections_list_of_array),
     ne!("Lkotlin/collections/CollectionsKt;", "listOf", "(Ljava/lang/Object;)Ljava/util/List;", false, collections_list_of_single),
     ne!("Lkotlin/collections/CollectionsKt;", "mutableListOf", "([Ljava/lang/Object;)Ljava/util/List;", false, collections_list_of_array),
@@ -1716,7 +1827,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/CollectionsKt;", "any", "(Ljava/lang/Iterable;)Z", false, collections_any),
     ne!("Lkotlin/collections/CollectionsKt;", "windowed$default", "(Ljava/lang/Iterable;IIZILjava/lang/Object;)Ljava/util/List;", false, collections_windowed_default),
     ne!("Lkotlin/collections/CollectionsKt;", "toHashSet", "(Ljava/lang/Iterable;)Ljava/util/HashSet;", false, setskt_to_set),
-    ne!("Lkotlin/collections/CollectionsKt;", "toSortedSet", "(Ljava/lang/Iterable;)Ljava/util/SortedSet;", false, setskt_to_set),
+    ne!("Lkotlin/collections/CollectionsKt;", "toSortedSet", "(Ljava/lang/Iterable;)Ljava/util/SortedSet;", false, collections_to_sorted_set),
     ne!("Lkotlin/collections/CollectionsKt;", "toMutableSet", "(Ljava/lang/Iterable;)Ljava/util/Set;", false, setskt_to_set),
     ne!("Lkotlin/collections/CollectionsKt;", "firstOrNull", "(Ljava/lang/Iterable;)Ljava/lang/Object;", false, collections_first_or_null),
     ne!("Lkotlin/collections/CollectionsKt;", "toMutableList", "(Ljava/lang/Iterable;)Ljava/util/List;", false, collections_to_mutable_list),
@@ -1765,7 +1876,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/MapsKt;", "plus", "(Ljava/util/Map;Lkotlin/Pair;)Ljava/util/Map;", false, mapskt_plus_pair),
     ne!("Lkotlin/collections/MapsKt;", "plus", "(Ljava/util/Map;Ljava/util/Map;)Ljava/util/Map;", false, mapskt_plus_maps),
     ne!("Lkotlin/collections/MapsKt;", "sortedMapOf", "([Lkotlin/Pair;)Ljava/util/SortedMap;", false, mapskt_sorted_map_of),
-    ne!("Lkotlin/collections/MapsKt;", "toSortedMap", "(Ljava/util/Map;)Ljava/util/SortedMap;", false, mapskt_to_mutable_map),
+    ne!("Lkotlin/collections/MapsKt;", "toSortedMap", "(Ljava/util/Map;)Ljava/util/SortedMap;", false, mapskt_to_sorted_map),
     ne!("Lkotlin/collections/MapsKt;", "linkedMapOf", "([Lkotlin/Pair;)Ljava/util/LinkedHashMap;", false, mapskt_map_of),
     ne!("Lkotlin/collections/MapsKt;", "hashMapOf", "([Lkotlin/Pair;)Ljava/util/HashMap;", false, mapskt_map_of),
     ne!("Lkotlin/collections/ArrayDeque;", "<init>", "()V", true, arraydeque_init),

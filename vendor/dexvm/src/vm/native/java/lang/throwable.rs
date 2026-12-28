@@ -157,6 +157,11 @@ pub(crate) fn throwable_get_stack_trace(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc_empty_arr(vm, "Ljava/lang/StackTraceElement;")
 }
 
+/// wasm: stack traces are not modelled (see `getStackTrace`).
+pub(crate) fn throwable_set_stack_trace(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Null)
+}
+
 // ---------------------------------------------------------------------------
 
 /// Native methods for Ljava/lang/Throwable;
@@ -237,5 +242,12 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "()[Ljava/lang/StackTraceElement;",
         true,
         throwable_get_stack_trace
+    ),
+    ne!(
+        "Ljava/lang/Throwable;",
+        "setStackTrace",
+        "([Ljava/lang/StackTraceElement;)V",
+        true,
+        throwable_set_stack_trace
     ),
 ];

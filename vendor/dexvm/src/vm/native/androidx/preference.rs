@@ -2,7 +2,15 @@
 
 use crate::vm::native::*;
 
+fn preference_get_title(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::Preference { title, .. }) => Ok(title.unwrap_or(JValue::Null)),
+        _ => Err(npe(vm)),
+    }
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Landroidx/preference/EditTextPreference;", "getTitle", "()Ljava/lang/CharSequence;", true, preference_get_title),
     ne!(
         "Landroidx/preference/PreferenceManager;",
         "getDefaultSharedPreferences",

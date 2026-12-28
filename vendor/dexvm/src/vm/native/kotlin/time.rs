@@ -101,6 +101,23 @@ pub(super) fn kotlin_instant_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &out))
 }
 
+// wasm: args[0] is the Companion receiver of both.
+fn kotlin_instant_from_epoch_millis(vm: &mut Vm, args: &[JValue]) -> R {
+    let millis = long_of(vm, args[1]);
+    alloc(vm, "Lkotlin/time/Instant;", Native::EpochMillis(millis))
+}
+fn kotlin_instant_from_epoch_seconds_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let nanos = if int_of(vm, args[3]) & 2 != 0 {
+        0
+    } else {
+        long_of(vm, args[2])
+    };
+    let millis = long_of(vm, args[1])
+        .saturating_mul(1000)
+        .saturating_add(nanos.div_euclid(1_000_000));
+    alloc(vm, "Lkotlin/time/Instant;", Native::EpochMillis(millis))
+}
+
 pub(super) fn kotlin_instant_now(vm: &mut Vm, _args: &[JValue]) -> R {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -266,6 +283,8 @@ fn duration_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/time/Instant$Companion;", "fromEpochMilliseconds", "(J)Lkotlin/time/Instant;", true, kotlin_instant_from_epoch_millis),
+    ne!("Lkotlin/time/Instant$Companion;", "fromEpochSeconds$default", "(Lkotlin/time/Instant$Companion;JJILjava/lang/Object;)Lkotlin/time/Instant;", false, kotlin_instant_from_epoch_seconds_default),
     ne!(
         "Lkotlin/time/Duration$Companion;",
         "getZERO-UwyO8pc",

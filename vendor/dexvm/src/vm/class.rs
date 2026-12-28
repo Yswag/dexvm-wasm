@@ -760,7 +760,19 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Landroid/os/Build;",
         Some("Ljava/lang/Object;"),
         &[],
-        0
+        0,
+        [
+            sdef!(
+                "MODEL",
+                "Ljava/lang/String;",
+                ShimValue::Lazy(native::android::lazy_build_model)
+            ),
+            sdef!(
+                "MANUFACTURER",
+                "Ljava/lang/String;",
+                ShimValue::Lazy(native::android::lazy_build_manufacturer)
+            ),
+        ]
     ),
     #[cfg(feature = "android")]
     shim!(
@@ -3386,7 +3398,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Landroid/graphics/BitmapFactory$Options;",
         Some("Ljava/lang/Object;"),
         &[],
-        0
+        0,
+        [],
+        fields = [("inMutable", "Z")]
     ),
     #[cfg(feature = "android")]
     shim!(
@@ -3784,14 +3798,25 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Lokhttp3/CookieJar;",
         None,
         &[],
-        ACC_INTERFACE | ACC_ABSTRACT
+        ACC_INTERFACE | ACC_ABSTRACT,
+        [sdef!(
+            "NO_COOKIES",
+            "Lokhttp3/CookieJar;",
+            ShimValue::Lazy(native::lazy_cookie_jar)
+        )]
     ),
     #[cfg(feature = "okhttp")]
     shim!("Lokhttp3/Credentials;", Some("Ljava/lang/Object;"), &[], 0),
     #[cfg(feature = "okhttp")]
     shim!("Lokhttp3/Dispatcher;", Some("Ljava/lang/Object;"), &[], 0),
     #[cfg(feature = "okhttp")]
-    shim!("Lokhttp3/Dns;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
+    shim!(
+        "Lokhttp3/Dns;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT,
+        [sdef!("SYSTEM", "Lokhttp3/Dns;", ShimValue::Lazy(native::lazy_dns))]
+    ),
     #[cfg(feature = "okhttp")]
     shim!(
         "Ljavax/net/ssl/HostnameVerifier;",
@@ -3862,7 +3887,12 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     #[cfg(feature = "okhttp")]
     shim!("Lokio/InflaterSource;", Some("Ljava/lang/Object;"), &[], 0),
     #[cfg(feature = "okhttp")]
-    shim!("Lokio/CipherSource;", Some("Ljava/lang/Object;"), &[], 0),
+    shim!(
+        "Lokio/CipherSource;",
+        Some("Ljava/lang/Object;"),
+        &["Lokio/BufferedSource;"],
+        0
+    ),
     // audit gap shim classes (jsoup)
     #[cfg(feature = "jsoup")]
     shim!(
@@ -4154,6 +4184,64 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "tachiyomi")]
     shim!(
+        "Lkotlinx/serialization/internal/TripleSerializer;",
+        Some("Ljava/lang/Object;"),
+        &["Lkotlinx/serialization/KSerializer;"],
+        0
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/collections/LongIterator;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/uuid/Uuid;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!("Companion", "Lkotlin/uuid/Uuid$Companion;", ShimValue::Lazy(native::lazy_uuid_companion))]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/uuid/Uuid$Companion;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/io/encoding/Base64;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!("Default", "Lkotlin/io/encoding/Base64$Default;", ShimValue::Lazy(native::lazy_base64_default))]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/io/encoding/Base64$Default;",
+        Some("Lkotlin/io/encoding/Base64;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "java")]
+    shim!(
+        "Ljava/time/LocalTime;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "java")]
+    shim!(
+        "Ljava/time/DayOfWeek;",
+        Some("Ljava/lang/Enum;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
         "Lkotlinx/serialization/internal/PairSerializer;",
         Some("Ljava/lang/Object;"),
         &["Lkotlinx/serialization/KSerializer;"],
@@ -4163,7 +4251,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlinx/serialization/internal/ReferenceArraySerializer;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Lkotlinx/serialization/KSerializer;"],
         0
     ),
     #[cfg(feature = "tachiyomi")]
@@ -4337,7 +4425,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlinx/coroutines/CancellableContinuationImpl;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Lkotlin/coroutines/Continuation;"],
         0
     ),
     #[cfg(feature = "tachiyomi")]
@@ -4711,7 +4799,12 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0
     ),
-    shim!("Ljava/util/TreeMap;", Some("Ljava/lang/Object;"), &[], 0),
+    shim!(
+        "Ljava/util/TreeMap;",
+        Some("Ljava/util/HashMap;"),
+        &["Ljava/util/SortedMap;"],
+        0
+    ),
     shim!("Ljava/util/UUID;", Some("Ljava/lang/Object;"), &[], 0),
     shim!("Ljava/math/BigDecimal;", Some("Ljava/lang/Object;"), &[], 0),
     shim!(
@@ -4874,8 +4967,14 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         0
     ),
     shim!(
+        "Ljava/text/NumberFormat;",
+        Some("Ljava/text/Format;"),
+        &[],
+        0
+    ),
+    shim!(
         "Ljava/text/DecimalFormat;",
-        Some("Ljava/lang/Object;"),
+        Some("Ljava/text/NumberFormat;"),
         &[],
         0
     ),

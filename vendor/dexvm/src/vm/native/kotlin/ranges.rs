@@ -16,18 +16,97 @@ pub(super) fn rangeskt_until(vm: &mut Vm, args: &[JValue]) -> R {
     )
 }
 
-/// wasm: `IntRange.iterator()` — a fresh IntIterator over the same bounds.
-/// `nextInt`/`hasNext` already treat the IntRange payload as the cursor.
-pub(super) fn int_range_iterator(vm: &mut Vm, args: &[JValue]) -> R {
-    let (first, last) = match payload(vm, args[0]) {
-        Some(Native::IntRange(f, l)) => (*f, *l),
+/// wasm: `iterator()` of the integer ranges: the iterator holds its own copy of
+/// the bounds and uses it as the cursor.
+pub(super) fn range_iterator(vm: &mut Vm, args: &[JValue]) -> R {
+    let (class, cursor) = match payload(vm, args[0]) {
+        Some(Native::IntRange(f, l)) => {
+            ("Lkotlin/collections/IntIterator;", Native::IntRange(*f, *l))
+        }
+        Some(Native::IntProgression(f, l, step)) => (
+            "Lkotlin/collections/IntIterator;",
+            Native::IntProgression(*f, *l, *step),
+        ),
+        Some(Native::CharRange(f, l)) => {
+            ("Lkotlin/collections/CharIterator;", Native::CharRange(*f, *l))
+        }
+        Some(Native::LongRange(f, l)) => {
+            ("Lkotlin/collections/LongIterator;", Native::LongRange(*f, *l))
+        }
         _ => return Err(npe(vm)),
     };
-    alloc(
-        vm,
-        "Lkotlin/collections/IntIterator;",
-        Native::IntRange(first, last),
-    )
+    alloc(vm, class, cursor)
+}
+
+/// Advances a range cursor; the last step empties it instead of moving past
+/// the end, which could overflow.
+pub(super) fn range_iterator_next(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = match payload_mut(vm, args[0]) {
+        Some(Native::IntRange(f, l) | Native::CharRange(f, l)) if *f <= *l => {
+            let value = *f;
+            if value == *l {
+                (*f, *l) = (1, 0);
+            } else {
+                *f += 1;
+            }
+            JValue::Int(value)
+        }
+        Some(Native::IntProgression(f, l, step))
+            if (*step > 0 && *f <= *l) || (*step < 0 && *f >= *l) =>
+        {
+            let value = *f;
+            match value.checked_add(*step) {
+                Some(next) => *f = next,
+                None => (*f, *l, *step) = (1, 0, 1),
+            }
+            JValue::Int(value)
+        }
+        Some(Native::LongRange(f, l)) if *f <= *l => {
+            let value = *f;
+            if value == *l {
+                (*f, *l) = (1, 0);
+            } else {
+                *f += 1;
+            }
+            JValue::Long(value)
+        }
+        Some(
+            Native::IntRange(..)
+            | Native::IntProgression(..)
+            | Native::CharRange(..)
+            | Native::LongRange(..),
+        ) => return Err(no_such_elem(vm)),
+        _ => return Err(npe(vm)),
+    };
+    Ok(value)
+}
+
+fn range_iterator_next_boxed(vm: &mut Vm, args: &[JValue]) -> R {
+    let is_char = matches!(payload(vm, args[0]), Some(Native::CharRange(..)));
+    match range_iterator_next(vm, args)? {
+        JValue::Int(v) if is_char => {
+            boxed(vm, "Ljava/lang/Character;", Native::CharBox(v as u16))
+        }
+        JValue::Int(v) => boxed(vm, "Ljava/lang/Integer;", Native::IntBox(v)),
+        JValue::Long(v) => boxed(vm, "Ljava/lang/Long;", Native::LongBox(v)),
+        value => Ok(value),
+    }
+}
+
+pub(super) fn range_iterator_has_next(vm: &mut Vm, args: &[JValue]) -> R {
+    let has_next = match payload(vm, args[0]) {
+        Some(Native::IntRange(f, l) | Native::CharRange(f, l)) => f <= l,
+        Some(Native::IntProgression(f, l, step)) => {
+            if *step > 0 {
+                f <= l
+            } else {
+                f >= l
+            }
+        }
+        Some(Native::LongRange(f, l)) => f <= l,
+        _ => return Err(npe(vm)),
+    };
+    Ok(JValue::Int(i32::from(has_next)))
 }
 
 pub(super) fn int_range_init(vm: &mut Vm, args: &[JValue]) -> R {
@@ -72,27 +151,6 @@ pub(super) fn int_iterator_init(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     }
     Ok(JValue::Null)
-}
-
-pub(super) fn int_iterator_next_int(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::IntRange(f, l)) = payload(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    if f > l {
-        return Err(no_such_elem(vm));
-    }
-    let v = *f;
-    if let Some(Native::IntRange(f2, _)) = payload_mut(vm, args[0]) {
-        *f2 += 1;
-    }
-    Ok(JValue::Int(v))
-}
-
-pub(super) fn int_iterator_has_next(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::IntRange(f, l)) = payload(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    Ok(JValue::Int(i32::from(f <= l)))
 }
 
 fn coerce_at_least(_vm: &mut Vm, args: &[JValue]) -> R {
@@ -488,23 +546,34 @@ fn coerce_in_closed_range(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(value.max(start).min(end)))
 }
 
-/// `CharIterator.nextChar()` — cursor is a CharRange payload (mirrors the
-/// IntIterator handling).
-fn char_iterator_next_char(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::CharRange(f, l)) = payload(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    if f > l {
-        return Err(no_such_elem(vm));
-    }
-    let v = *f;
-    if let Some(Native::CharRange(f2, _)) = payload_mut(vm, args[0]) {
-        *f2 += 1;
-    }
-    Ok(JValue::Int(v))
+fn coerce_at_least_float(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Float(
+        float_of(vm, args[0]).max(float_of(vm, args[1])),
+    ))
+}
+fn coerce_in_double(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Double(
+        double_of(vm, args[0])
+            .max(double_of(vm, args[1]))
+            .min(double_of(vm, args[2])),
+    ))
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/ranges/IntProgression;", "iterator", "()Ljava/util/Iterator;", true, range_iterator),
+    ne!("Lkotlin/ranges/IntProgression;", "iterator", "()Lkotlin/collections/IntIterator;", true, range_iterator),
+    ne!("Lkotlin/ranges/CharRange;", "iterator", "()Ljava/util/Iterator;", true, range_iterator),
+    ne!("Lkotlin/ranges/CharRange;", "iterator", "()Lkotlin/collections/CharIterator;", true, range_iterator),
+    ne!("Lkotlin/ranges/LongRange;", "iterator", "()Ljava/util/Iterator;", true, range_iterator),
+    ne!("Lkotlin/ranges/LongRange;", "iterator", "()Lkotlin/collections/LongIterator;", true, range_iterator),
+    ne!("Lkotlin/collections/IntIterator;", "next", "()Ljava/lang/Object;", true, range_iterator_next_boxed),
+    ne!("Lkotlin/collections/CharIterator;", "next", "()Ljava/lang/Object;", true, range_iterator_next_boxed),
+    ne!("Lkotlin/collections/CharIterator;", "hasNext", "()Z", true, range_iterator_has_next),
+    ne!("Lkotlin/collections/LongIterator;", "next", "()Ljava/lang/Object;", true, range_iterator_next_boxed),
+    ne!("Lkotlin/collections/LongIterator;", "nextLong", "()J", true, range_iterator_next),
+    ne!("Lkotlin/collections/LongIterator;", "hasNext", "()Z", true, range_iterator_has_next),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtLeast", "(FF)F", false, coerce_at_least_float),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceIn", "(DDD)D", false, coerce_in_double),
     ne!(
         "Lkotlin/ranges/RangesKt;",
         "coerceIn",
@@ -692,14 +761,14 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "iterator",
         "()Ljava/util/Iterator;",
         true,
-        int_range_iterator
+        range_iterator
     ),
     ne!(
         "Lkotlin/ranges/IntRange;",
         "iterator",
         "()Lkotlin/collections/IntIterator;",
         true,
-        int_range_iterator
+        range_iterator
     ),
     ne!(
         "Lkotlin/collections/IntIterator;",
@@ -713,21 +782,21 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "nextInt",
         "()I",
         true,
-        int_iterator_next_int
+        range_iterator_next
     ),
     ne!(
         "Lkotlin/collections/IntIterator;",
         "hasNext",
         "()Z",
         true,
-        int_iterator_has_next
+        range_iterator_has_next
     ),
     ne!(
         "Lkotlin/collections/CharIterator;",
         "nextChar",
         "()C",
         true,
-        char_iterator_next_char
+        range_iterator_next
     ),
     // wasm: Kotlin 1.9+ `..<` (`rangeUntil`) and `OpenEndRange` / `ComparableOpenEndRange`
     ne!(
@@ -1018,3 +1087,38 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         open_end_range_get_end_exclusive
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain(range: &str, native: Native) -> Vec<String> {
+        let mut vm = Vm::new(Vec::new(), Box::new(Vec::new())).unwrap();
+        let range = vm.alloc_native(range, native).unwrap();
+        let iterator = vm
+            .invoke_virtual(range, "iterator", "()Ljava/util/Iterator;")
+            .unwrap();
+        let mut out = Vec::new();
+        while vm.invoke_virtual(iterator, "hasNext", "()Z").unwrap() == JValue::Int(1) {
+            let value = vm
+                .invoke_virtual(iterator, "next", "()Ljava/lang/Object;")
+                .unwrap();
+            out.push(to_string_of(&mut vm, value).unwrap_or_else(|_| panic!("toString")));
+        }
+        out
+    }
+
+    #[test]
+    fn ranges_iterate_boxed_values() {
+        const INTS: &str = "Lkotlin/ranges/IntRange;";
+        const STEPS: &str = "Lkotlin/ranges/IntProgression;";
+        const CHARS: &str = "Lkotlin/ranges/CharRange;";
+        const LONGS: &str = "Lkotlin/ranges/LongRange;";
+        assert_eq!(drain(INTS, Native::IntRange(1, 3)), ["1", "2", "3"]);
+        assert_eq!(drain(INTS, Native::IntRange(1, 0)), Vec::<String>::new());
+        assert_eq!(drain(INTS, Native::IntRange(i32::MAX, i32::MAX)).len(), 1);
+        assert_eq!(drain(STEPS, Native::IntProgression(5, 1, -2)), ["5", "3", "1"]);
+        assert_eq!(drain(CHARS, Native::CharRange(97, 99)), ["a", "b", "c"]);
+        assert_eq!(drain(LONGS, Native::LongRange(0, 1)), ["0", "1"]);
+    }
+}

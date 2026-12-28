@@ -26,6 +26,7 @@ mod regex;
 mod resourcebundle;
 mod timezone;
 mod uuid;
+pub(crate) use uuid::random_uuid_string;
 mod zip_stream;
 
 pub(crate) use arraylist::*;

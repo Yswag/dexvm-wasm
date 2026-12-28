@@ -173,6 +173,9 @@ pub(super) fn mathkt_round_to_int_float(vm: &mut Vm, args: &[JValue]) -> R {
 pub(super) fn mathkt_round_to_long_double(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Long(double_of(vm, args[0]).round() as i64))
 }
+pub(super) fn mathkt_truncate(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Double(double_of(vm, args[0]).trunc()))
+}
 pub(super) fn coroutines_suspended(vm: &mut Vm, _args: &[JValue]) -> R {
     // wasm: return a consistent singleton token so `=== COROUTINE_SUSPENDED` works.
     Ok(vm.coroutine_suspended_token())
@@ -201,6 +204,44 @@ pub(super) fn comparisons_max_of3(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(best)
 }
 
+// wasm: kotlin.uuid.Uuid, held as its canonical string.
+pub(crate) fn lazy_uuid_companion(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/uuid/Uuid$Companion;")
+}
+fn kotlin_uuid_random(vm: &mut Vm, _args: &[JValue]) -> R {
+    let uuid = crate::vm::native::java::random_uuid_string();
+    alloc(vm, "Lkotlin/uuid/Uuid;", Native::Str(uuid))
+}
+fn kotlin_uuid_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let uuid = jstr(vm, args[0])?;
+    Ok(new_str(vm, &uuid))
+}
+fn kotlin_uuid_to_hex_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let uuid = jstr(vm, args[0])?.replace('-', "");
+    Ok(new_str(vm, &uuid))
+}
+
+pub(crate) fn lazy_base64_default(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/io/encoding/Base64$Default;")
+}
+/// wasm: `Base64.encode$default(self, source, startIndex, endIndex, mask, marker)`.
+fn kotlin_base64_encode_default(vm: &mut Vm, args: &[JValue]) -> R {
+    use base64::Engine as _;
+    let bytes = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
+    let mask = int_of(vm, args[4]);
+    let start = if mask & 2 != 0 { 0 } else { int_of(vm, args[2]) };
+    let end = if mask & 4 != 0 {
+        bytes.len() as i32
+    } else {
+        int_of(vm, args[3])
+    };
+    let Some(slice) = bytes.get(start.max(0) as usize..end.max(0) as usize) else {
+        return Err(ioobe(vm, end));
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+    Ok(new_str(vm, &encoded))
+}
+
 pub(crate) fn opaque_inst(vm: &mut Vm, desc: &str) -> JValue {
     let Ok(class) = vm.ensure_class_by_desc(desc) else {
         return JValue::Null;
@@ -221,6 +262,10 @@ pub(crate) fn lazy_string_companion_object(vm: &mut Vm) -> JValue {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/uuid/Uuid$Companion;", "random", "()Lkotlin/uuid/Uuid;", true, kotlin_uuid_random),
+    ne!("Lkotlin/uuid/Uuid;", "toString", "()Ljava/lang/String;", true, kotlin_uuid_to_string),
+    ne!("Lkotlin/uuid/Uuid;", "toHexString", "()Ljava/lang/String;", true, kotlin_uuid_to_hex_string),
+    ne!("Lkotlin/io/encoding/Base64;", "encode$default", "(Lkotlin/io/encoding/Base64;[BIIILjava/lang/Object;)Ljava/lang/String;", false, kotlin_base64_encode_default),
     ne!("Lkotlin/NoWhenBranchMatchedException;", "<init>", "()V", true, object_noop),
     ne!("Lkotlin/enums/EnumEntriesKt;", "enumEntries", "([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;", false, enum_entries),
     ne!("Lkotlin/coroutines/jvm/internal/Boxing;", "boxBoolean", "(Z)Ljava/lang/Boolean;", false, boxing_box_boolean),
@@ -254,6 +299,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/math/MathKt;", "roundToInt", "(D)I", false, mathkt_round_to_int_double),
     ne!("Lkotlin/math/MathKt;", "roundToInt", "(F)I", false, mathkt_round_to_int_float),
     ne!("Lkotlin/math/MathKt;", "roundToLong", "(D)J", false, mathkt_round_to_long_double),
+    ne!("Lkotlin/math/MathKt;", "truncate", "(D)D", false, mathkt_truncate),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "maxOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_max_of),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "maxOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_max_of3),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "compareValues", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)I", false, comparisons_compare_values),
@@ -265,4 +311,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/jvm/internal/Lambda;", "<init>", "(I)V", true, object_noop),
     ne!("Lkotlin/jvm/internal/FunctionReferenceImpl;", "<init>", "(ILjava/lang/Object;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V", true, function_reference_init),
     ne!("Lkotlin/coroutines/intrinsics/IntrinsicsKt;", "getCOROUTINE_SUSPENDED", "()Ljava/lang/Object;", false, coroutines_suspended),
+    // wasm: no dispatchers, so a continuation is its own intercepted form.
+    ne!("Lkotlin/coroutines/intrinsics/IntrinsicsKt;", "intercepted", "(Lkotlin/coroutines/Continuation;)Lkotlin/coroutines/Continuation;", false, boxing_identity),
+    ne!("Lkotlin/coroutines/jvm/internal/DebugProbesKt;", "probeCoroutineSuspended", "(Lkotlin/coroutines/Continuation;)V", false, object_noop),
 ];

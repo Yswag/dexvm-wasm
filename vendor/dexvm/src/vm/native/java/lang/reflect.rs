@@ -30,6 +30,76 @@ pub(crate) fn class_get_declared_field(vm: &mut Vm, args: &[JValue]) -> R {
     )
 }
 
+/// `class_id` followed by every superclass and superinterface.
+fn class_ancestry(vm: &Vm, class_id: u32) -> Vec<u32> {
+    let mut out = vec![class_id];
+    let mut next = 0;
+    while next < out.len() {
+        let class = &vm.classes[out[next] as usize];
+        for parent in class.superclass.iter().chain(&class.interfaces) {
+            if !out.contains(parent) {
+                out.push(*parent);
+            }
+        }
+        next += 1;
+    }
+    out
+}
+
+// wasm: `Class.getField` / `Class.getMethod`. keiyoushi core only probes which
+// ext-lib members the app has, so a missing one must throw rather than resolve.
+pub(crate) fn class_get_field(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::ClassObj(ClassOrPrim::Class(cid))) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let cid = *cid;
+    let name = jstr(vm, args[1])?;
+    let name_id = vm.intern(&name);
+    let owner = class_ancestry(vm, cid).into_iter().find(|c| {
+        let class = &vm.classes[*c as usize];
+        class.static_fields.keys().any(|(n, _)| *n == name_id)
+            || class.instance_fields.iter().any(|(n, _, _)| *n == name_id)
+    });
+    let Some(class) = owner else {
+        return Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/lang/NoSuchFieldException;",
+            name,
+        )));
+    };
+    alloc(
+        vm,
+        "Ljava/lang/reflect/Field;",
+        Native::Field {
+            class,
+            name: name_id,
+        },
+    )
+}
+
+/// The returned `Method` is opaque: `invoke` is not supported.
+pub(crate) fn class_get_method(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::ClassObj(ClassOrPrim::Class(cid))) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let cid = *cid;
+    let name = jstr(vm, args[1])?;
+    let params = class_params_sig(vm, args.get(2).copied())?;
+    let name_id = vm.intern(&name);
+    let found = class_ancestry(vm, cid).into_iter().any(|c| {
+        vm.classes[c as usize]
+            .methods
+            .iter()
+            .any(|m| m.name == name_id && vm.str_of(m.sig).starts_with(&params))
+    });
+    if !found {
+        return Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/lang/NoSuchMethodException;",
+            format!("{}.{name}{params}", vm.class_desc_str(cid)),
+        )));
+    }
+    alloc(vm, "Ljava/lang/reflect/Method;", Native::Opaque)
+}
+
 pub(crate) fn accessible_set_accessible(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
@@ -86,24 +156,26 @@ fn class_param_desc(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
     }
 }
 
+/// `(params)` part of a signature from a `Class[]` argument.
+fn class_params_sig(vm: &mut Vm, params: Option<JValue>) -> Result<String, NatErr> {
+    let mut sig = String::from("(");
+    if let Some(Native::Array(ArrayData::Obj(items))) = params.and_then(|arr| payload(vm, arr)) {
+        let items = items.clone();
+        for item in items {
+            sig.push_str(&class_param_desc(vm, item)?);
+        }
+    }
+    sig.push(')');
+    Ok(sig)
+}
+
 // wasm: `Class.getConstructor(Class...)` / `Class.getDeclaredConstructor(Class...)`.
 pub(crate) fn class_get_constructor(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::ClassObj(ClassOrPrim::Class(cid))) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
     let cid = *cid;
-    let mut sig = String::from("(");
-    if let Some(arr) = args.get(1).copied() {
-        if !arr.is_null_ref() {
-            if let Some(Native::Array(ArrayData::Obj(items))) = payload(vm, arr) {
-                let items = items.clone();
-                for item in items {
-                    sig.push_str(&class_param_desc(vm, item)?);
-                }
-            }
-        }
-    }
-    sig.push_str(")V");
+    let sig = class_params_sig(vm, args.get(1).copied())? + "V";
 
     let class_desc = vm.classes[cid as usize].descriptor;
     let mref = MethodRef {
@@ -163,6 +235,20 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
         true,
         class_get_declared_field
+    ),
+    ne!(
+        "Ljava/lang/Class;",
+        "getField",
+        "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+        true,
+        class_get_field
+    ),
+    ne!(
+        "Ljava/lang/Class;",
+        "getMethod",
+        "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+        true,
+        class_get_method
     ),
     ne!(
         "Ljava/lang/Class;",

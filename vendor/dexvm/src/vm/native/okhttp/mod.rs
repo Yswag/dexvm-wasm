@@ -2682,6 +2682,12 @@ pub(crate) fn request_body_companion_create_bytes_default(vm: &mut Vm, args: &[J
 // okhttp3 native table
 // ---------------------------------------------------------------------------
 /// Lokhttp3/brotli/Brotli.INSTANCE & co (compression algorithms).
+pub fn lazy_cookie_jar(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lokhttp3/CookieJar;")
+}
+pub fn lazy_dns(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lokhttp3/Dns;")
+}
 pub fn lazy_brotli_inst(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lokhttp3/brotli/Brotli;")
 }
@@ -3176,6 +3182,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/Headers$Builder;", "<init>", "()V", true, headers_builder_init),
     ne!("Lokhttp3/Headers$Builder;", "add", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Headers$Builder;", true, headers_builder_add),
     ne!("Lokhttp3/Headers$Builder;", "set", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Headers$Builder;", true, headers_builder_set),
+    ne!("Lokhttp3/Headers$Builder;", "get", "(Ljava/lang/String;)Ljava/lang/String;", true, headers_get),
     ne!("Lokhttp3/Headers$Builder;", "removeAll", "(Ljava/lang/String;)Lokhttp3/Headers$Builder;", true, headers_builder_remove_all),
     ne!("Lokhttp3/Headers$Builder;", "build", "()Lokhttp3/Headers;", true, headers_builder_build),
     ne!("Lokhttp3/Headers;", "newBuilder", "()Lokhttp3/Headers$Builder;", true, headers_new_builder),

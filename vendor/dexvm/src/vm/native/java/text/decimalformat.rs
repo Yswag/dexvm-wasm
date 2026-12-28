@@ -25,6 +25,15 @@ fn decimal_format_symbols_get_instance(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Ljava/text/DecimalFormatSymbols;", Native::Opaque)
 }
 
+// wasm: grouping separators are the same for every locale here.
+fn number_format_integer_instance(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Ljava/text/NumberFormat;",
+        Native::Str("#,##0".to_string()),
+    )
+}
+
 /// (min_fraction_digits, max_fraction_digits, grouping)
 fn pattern_digits(pattern: &str) -> (usize, usize, bool) {
     let grouping = pattern.contains(',');
@@ -121,6 +130,27 @@ fn decimal_format_format_object(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!(
+        "Ljava/text/NumberFormat;",
+        "getIntegerInstance",
+        "(Ljava/util/Locale;)Ljava/text/NumberFormat;",
+        false,
+        number_format_integer_instance
+    ),
+    ne!(
+        "Ljava/text/NumberFormat;",
+        "format",
+        "(D)Ljava/lang/String;",
+        true,
+        decimal_format_format_double
+    ),
+    ne!(
+        "Ljava/text/NumberFormat;",
+        "format",
+        "(J)Ljava/lang/String;",
+        true,
+        decimal_format_format_long
+    ),
     ne!(
         "Ljava/text/DecimalFormat;",
         "<init>",

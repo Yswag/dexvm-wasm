@@ -748,6 +748,10 @@ mod tests {
     fn decode_mutf8_with_nul() {
         assert_eq!(decode_mutf8(b"a\xc0\x80b\0").unwrap(), "a\u{0}b");
         assert_eq!(decode_mutf8(b"h\xc3\xa9llo\0").unwrap(), "héllo");
+        assert_eq!(
+            decode_mutf8(b"\xed\xa0\xbd\xed\xb4\x92\xe6\xbc\xab\0").unwrap(),
+            "🔒漫"
+        );
     }
 
     #[test]

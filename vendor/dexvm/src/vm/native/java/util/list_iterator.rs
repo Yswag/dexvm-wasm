@@ -39,10 +39,18 @@ pub(crate) fn iter_previous(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(item)
 }
 
+pub(crate) fn iter_next_index(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::Iter(IterKind::List { idx, .. })) => Ok(JValue::Int(*idx as i32)),
+        _ => Err(npe(vm)),
+    }
+}
+
 // ListIterator shares the iter_* impls with Iterator (see iterator.rs).
 
 /// Native methods for Ljava/util/ListIterator;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/util/ListIterator;", "nextIndex", "()I", true, iter_next_index),
     ne!(
         "Ljava/util/ListIterator;",
         "hasNext",

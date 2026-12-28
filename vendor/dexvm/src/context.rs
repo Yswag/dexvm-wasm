@@ -1164,6 +1164,7 @@ mod tests {
                 visible: true,
                 entries: genres_entries,
                 entry_values: genres_values,
+                on_click: None,
             }),
         );
         let switch = vm.arena.alloc(

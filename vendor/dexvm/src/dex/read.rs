@@ -194,6 +194,23 @@ pub fn decode_mutf8(bytes: &[u8]) -> Result<String, DexError> {
             if i + 2 >= bytes.len() {
                 return Err(DexError::new(i, "truncated utf8"));
             }
+            let unit = |at: usize| match bytes.get(at..at + 3) {
+                Some(&[a, b, c]) if a & 0xf0 == 0xe0 => {
+                    u32::from(a & 0x0f) << 12 | u32::from(b & 0x3f) << 6 | u32::from(c & 0x3f)
+                }
+                _ => 0,
+            };
+            // wasm: characters outside the BMP (emoji) are stored as a
+            // surrogate pair of two three-byte sequences.
+            let (high, low) = (unit(i), unit(i + 3));
+            if (0xd800..0xdc00).contains(&high) && (0xdc00..0xe000).contains(&low) {
+                let code = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+                if let Some(c) = char::from_u32(code) {
+                    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+                i += 6;
+                continue;
+            }
             out.push(b);
             out.push(bytes[i + 1]);
             out.push(bytes[i + 2]);
