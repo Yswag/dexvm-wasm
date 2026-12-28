@@ -58,3 +58,20 @@ test('mangabz: Evaluator.Class and Evaluator.Id select by class and id', async (
   assert.deepEqual(mangas.map((m) => [m.title, m.url]), [['One', '/73bz/']]);
   assert.equal(hasNextPage, true);
 });
+
+test('spoilerplus: filters load from an XML sitemap', async () => {
+  const sitemap = (kind) => ({
+    type: 'text/xml',
+    body: `<?xml version="1.0" encoding="UTF-8"?><!-- generated --><urlset>
+      <url><loc><![CDATA[https://spoilerplus.sc/${kind}/one/]]></loc><link>x</link></url>
+      <url><loc>https://spoilerplus.sc/${kind}/two/</loc></url></urlset>`,
+  });
+  const call = await openSource('tachiyomi-ja.spoilerplus-v1.6.3.apk', (req) => {
+    if (req.url.endsWith('/sitemap-genre.xml')) return sitemap('genre');
+    if (req.url.endsWith('/sitemap-tag.xml')) return sitemap('tag');
+    return html('');
+  });
+  const selects = call('filters').filter((filter) => filter.kind === 'select');
+  assert.equal(selects.length, 2);
+  for (const { options } of selects) assert.deepEqual(options.slice(1), ['one', 'two']);
+});

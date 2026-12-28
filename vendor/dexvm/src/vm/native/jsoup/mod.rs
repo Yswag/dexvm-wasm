@@ -3,6 +3,8 @@
 use super::*;
 use dom_query::{Document, Matcher, NodeId, NodeRef, Selection};
 
+mod xml;
+
 use crate::vm::object::JsoupDocRef;
 
 // ---------------------------------------------------------------------------
@@ -364,7 +366,7 @@ fn select_containing(doc: &Document, root: NodeRef, pseudo: ContainsPseudo) -> V
 }
 
 fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> {
-    let rewritten = rewrite_literal_attr_regex(selector);
+    let rewritten = rewrite_literal_attr_regex(&xml::rewrite_namespaces(doc, selector));
     if let Some((left, attr, pat, tail)) = split_attr_regex(&rewritten) {
         let Ok(re) = fancy_regex::Regex::new(&pat) else {
             return Vec::new();
@@ -664,6 +666,7 @@ fn select_first_at(vm: &mut Vm, doc: JsoupDocRef, node: NodeId, selector: &str) 
         if split_contains(selector).is_some()
             || selector.trim_start().starts_with('>')
             || selector.contains("~=")
+            || selector.contains('|')
         {
             let ids = select_matches(d, node_ref, selector);
             return match ids.first() {
@@ -1502,6 +1505,10 @@ pub(crate) fn parser_factory(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Lorg/jsoup/parser/Parser;", Native::Opaque)
 }
 
+fn xml_parser_factory(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(vm, "Lorg/jsoup/parser/Parser;", Native::Str("xml".into()))
+}
+
 pub(crate) fn safelist_none(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Lorg/jsoup/safety/Safelist;", Native::Opaque)
 }
@@ -1933,7 +1940,14 @@ pub(crate) fn elements_prepend(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn jsoup_parse_parser(vm: &mut Vm, args: &[JValue]) -> R {
-    jsoup_parse_string(vm, &[args[0], args[1]])
+    if !matches!(payload(vm, args[2]), Some(Native::Str(_))) {
+        return jsoup_parse_string(vm, &[args[0], args[1]]);
+    }
+    let text = jstr(vm, args[0])?;
+    let base = jstr(vm, args[1])?;
+    let mut doc = JsoupDocRef::new(xml::parse_xml(&text));
+    doc.base = Some(base);
+    alloc(vm, "Lorg/jsoup/nodes/Document;", Native::JsoupDoc(doc))
 }
 
 pub(crate) fn jsoup_clean(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2557,7 +2571,7 @@ pub(crate) const JSOUP_TABLE: &[NativeEntry] = &[
         "xmlParser",
         "()Lorg/jsoup/parser/Parser;",
         false,
-        parser_factory
+        xml_parser_factory
     ),
     ne!(
         "Lorg/jsoup/parser/Parser;",

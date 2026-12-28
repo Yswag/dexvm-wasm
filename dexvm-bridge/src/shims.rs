@@ -52,6 +52,16 @@ fn jsoup_parse_stream(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
         vm.alloc_string("")
     };
     let html_obj = vm.alloc_string(&html);
+    if let Some(&parser) = args.get(3) {
+        return vm
+            .invoke_static(
+                "Lorg/jsoup/Jsoup;",
+                "parse",
+                "(Ljava/lang/String;Ljava/lang/String;Lorg/jsoup/parser/Parser;)Lorg/jsoup/nodes/Document;",
+                vec![html_obj, base, parser],
+            )
+            .map_err(NatErr::Fatal);
+    }
     vm.invoke_static(
         "Lorg/jsoup/Jsoup;",
         "parse",
@@ -323,6 +333,13 @@ pub const EXTRA_NATIVES: &[NativeEntry] = &[
         "Lorg/jsoup/Jsoup;",
         "parse",
         "(Ljava/io/InputStream;Ljava/lang/String;Ljava/lang/String;)Lorg/jsoup/nodes/Document;",
+        false,
+        jsoup_parse_stream,
+    ),
+    entry!(
+        "Lorg/jsoup/Jsoup;",
+        "parse",
+        "(Ljava/io/InputStream;Ljava/lang/String;Ljava/lang/String;Lorg/jsoup/parser/Parser;)Lorg/jsoup/nodes/Document;",
         false,
         jsoup_parse_stream,
     ),
