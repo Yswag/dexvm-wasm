@@ -623,16 +623,130 @@ pub fn export() -> serde_json::Value {
     })
 }
 
+/// Detailed export preserving every RFC 6265 attribute so a serialized jar
+/// can be restored exactly after a worker recycle.
+pub fn export_detailed() -> serde_json::Value {
+    let now = now_secs();
+    JAR.with(|jar| {
+        let mut jar = jar.borrow_mut();
+        purge_expired(&mut jar, now);
+        let items: Vec<serde_json::Value> = jar
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "value": c.value,
+                    "domain": c.domain,
+                    "hostOnly": c.host_only,
+                    "path": c.path,
+                    "secure": c.secure,
+                    "expires": c.expires,
+                })
+            })
+            .collect();
+        serde_json::Value::Array(items)
+    })
+}
+
+fn import_detailed_entry(entry: &serde_json::Value) {
+    let Some(obj) = entry.as_object() else {
+        return;
+    };
+    let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(raw_domain) = obj.get("domain").and_then(|v| v.as_str()) else {
+        return;
+    };
+    if name.is_empty() {
+        return;
+    }
+    let domain = raw_domain
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() {
+        return;
+    }
+    let host_only = obj
+        .get("hostOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| !raw_domain.trim().starts_with('.'));
+    let path = obj
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or("/")
+        .to_string();
+    let secure = obj
+        .get("secure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let expires = match obj.get("expires") {
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        _ => None,
+    };
+    let value = obj
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let now = now_secs();
+    if expires.is_some_and(|e| e <= now) {
+        return;
+    }
+    JAR.with(|jar| {
+        let mut jar = jar.borrow_mut();
+        purge_expired(&mut jar, now);
+        upsert_cookie(
+            &mut jar,
+            Cookie {
+                name: name.to_string(),
+                value,
+                domain,
+                host_only,
+                path,
+                secure,
+                expires,
+            },
+        );
+    });
+}
+
+fn import_detailed_array(values: &[serde_json::Value]) {
+    for entry in values {
+        import_detailed_entry(entry);
+    }
+}
+
 pub fn import(value: &serde_json::Value) {
-    let Some(hosts) = value.as_object() else { return };
-    for (host, values) in hosts {
-        let Some(values) = values.as_object() else {
-            continue;
-        };
-        for (name, value) in values {
-            if let Some(value) = value.as_str() {
-                set_cookie_pair(host, name, value);
+    match value {
+        serde_json::Value::Array(items) => {
+            import_detailed_array(items);
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["cookies", "detailed", "items"] {
+                if let Some(items) = map.get(key).and_then(|v| v.as_array()) {
+                    import_detailed_array(items);
+                    return;
+                }
+            }
+            if map.contains_key("name") && map.contains_key("domain") {
+                import_detailed_entry(value);
+                return;
+            }
+            for (host, values) in map {
+                let Some(values) = values.as_object() else {
+                    continue;
+                };
+                for (name, value) in values {
+                    if let Some(value) = value.as_str() {
+                        set_cookie_pair(host, name, value);
+                    }
+                }
             }
         }
+        _ => {}
     }
 }

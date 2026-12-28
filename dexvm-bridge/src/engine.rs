@@ -886,7 +886,15 @@ fn op_cookies(req: &Value) -> R<Value> {
     if let Some(url) = req.get("get").and_then(|v| v.as_str()) {
         return Ok(json!({ "cookie": crate::cookies::cookie_header(url) }));
     }
-    Ok(json!({ "cookies": crate::cookies::export() }))
+    let detailed = req
+        .get("detailed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if detailed {
+        Ok(json!({ "cookies": crate::cookies::export_detailed() }))
+    } else {
+        Ok(json!({ "cookies": crate::cookies::export() }))
+    }
 }
 
 fn op_open(req: &Value) -> R<Value> {    use base64::Engine as _;
