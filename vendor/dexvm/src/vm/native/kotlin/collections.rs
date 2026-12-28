@@ -1091,28 +1091,42 @@ pub(super) fn arrayskt_join_bytes_default(vm: &mut Vm, args: &[JValue]) -> R {
     join_to_string_with_items(vm, &items, args)
 }
 
+/// Allocate an Object array preserving the receiver's runtime array class
+/// (Kotlin/Java `plus`/`copyOf` keep the component type, e.g. `Pair[]`).
+fn alloc_obj_array_like(vm: &mut Vm, source: JValue, items: Vec<JValue>) -> R {
+    let class = match source {
+        JValue::Obj(id) => vm.arena.objects.get(id as usize).map(|o| o.class),
+        _ => None,
+    };
+    if let Some(cls) = class {
+        return Ok(JValue::Obj(vm.arena.alloc(
+            cls,
+            Vec::new(),
+            Some(Native::Array(ArrayData::Obj(items))),
+        )));
+    }
+    let len = items.len();
+    alloc_arr(vm, "Ljava/lang/Object;", len, move || {
+        ArrayData::Obj(items)
+    })
+}
+
 pub(super) fn arrayskt_plus_arrays(vm: &mut Vm, args: &[JValue]) -> R {
     let mut items = coll_elems(vm, args[0])?;
     items.extend(coll_elems(vm, args[1])?);
-    alloc_arr(vm, "Ljava/lang/Object;", items.len(), move || {
-        ArrayData::Obj(items)
-    })
+    alloc_obj_array_like(vm, args[0], items)
 }
 
 pub(super) fn arrayskt_plus_elem(vm: &mut Vm, args: &[JValue]) -> R {
     let mut items = coll_elems(vm, args[0])?;
     items.push(args[1]);
-    alloc_arr(vm, "Ljava/lang/Object;", items.len(), move || {
-        ArrayData::Obj(items)
-    })
+    alloc_obj_array_like(vm, args[0], items)
 }
 
 pub(super) fn arrayskt_plus_collection(vm: &mut Vm, args: &[JValue]) -> R {
     let mut items = coll_elems(vm, args[0])?;
     items.extend(coll_elems(vm, args[1])?);
-    alloc_arr(vm, "Ljava/lang/Object;", items.len(), move || {
-        ArrayData::Obj(items)
-    })
+    alloc_obj_array_like(vm, args[0], items)
 }
 
 pub(super) fn arrayskt_plus_byte_elem(vm: &mut Vm, args: &[JValue]) -> R {
