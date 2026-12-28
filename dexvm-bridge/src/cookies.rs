@@ -513,7 +513,8 @@ pub fn store_set_cookie(request_url: &str, set_cookie: &str) {
                 } else {
                     return;
                 }
-            } else if dom == req_host {
+            } else if is_ip_address(&req_host) && dom == req_host {
+                // IP addresses have no subdomains; keep them host-only.
                 (req_host.clone(), true)
             } else {
                 (dom, false)
