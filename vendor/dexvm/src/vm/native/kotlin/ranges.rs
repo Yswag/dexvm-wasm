@@ -555,6 +555,63 @@ fn coerce_at_least_float(vm: &mut Vm, args: &[JValue]) -> R {
     let (value, min) = (float_of(vm, args[0]), float_of(vm, args[1]));
     Ok(JValue::Float(if value < min { min } else { value }))
 }
+fn coerce_at_most_float(vm: &mut Vm, args: &[JValue]) -> R {
+    let (value, max) = (float_of(vm, args[0]), float_of(vm, args[1]));
+    Ok(JValue::Float(if value > max { max } else { value }))
+}
+fn coerce_in_float(vm: &mut Vm, args: &[JValue]) -> R {
+    let (value, min, max) = (
+        float_of(vm, args[0]),
+        float_of(vm, args[1]),
+        float_of(vm, args[2]),
+    );
+    if min > max {
+        return Err(iae(vm, "Cannot coerce value to an empty range: maximum is less than minimum."));
+    }
+    Ok(JValue::Float(if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }))
+}
+fn coerce_at_most_long(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Long(long_of(vm, args[0]).min(long_of(vm, args[1]))))
+}
+fn coerce_in_long(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = long_of(vm, args[0]);
+    let (min, max) = (long_of(vm, args[1]), long_of(vm, args[2]));
+    if min > max {
+        return Err(iae(
+            vm,
+            format!("Cannot coerce value to an empty range: maximum {max} is less than minimum {min}."),
+        ));
+    }
+    Ok(JValue::Long(value.max(min).min(max)))
+}
+fn coerce_at_least_double(vm: &mut Vm, args: &[JValue]) -> R {
+    let (value, min) = (double_of(vm, args[0]), double_of(vm, args[1]));
+    Ok(JValue::Double(if value < min { min } else { value }))
+}
+fn coerce_at_most_double(vm: &mut Vm, args: &[JValue]) -> R {
+    let (value, max) = (double_of(vm, args[0]), double_of(vm, args[1]));
+    Ok(JValue::Double(if value > max { max } else { value }))
+}
+fn coerce_at_least_comparable(vm: &mut Vm, args: &[JValue]) -> R {
+    if java_cmp(vm, args[0], args[1])? == Ordering::Less {
+        Ok(args[1])
+    } else {
+        Ok(args[0])
+    }
+}
+fn coerce_at_most_comparable(vm: &mut Vm, args: &[JValue]) -> R {
+    if java_cmp(vm, args[0], args[1])? == Ordering::Greater {
+        Ok(args[1])
+    } else {
+        Ok(args[0])
+    }
+}
 fn coerce_in_double(vm: &mut Vm, args: &[JValue]) -> R {
     let (value, min, max) = (
         double_of(vm, args[0]),
@@ -587,7 +644,15 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/LongIterator;", "nextLong", "()J", true, range_iterator_next),
     ne!("Lkotlin/collections/LongIterator;", "hasNext", "()Z", true, range_iterator_has_next),
     ne!("Lkotlin/ranges/RangesKt;", "coerceAtLeast", "(FF)F", false, coerce_at_least_float),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtMost", "(FF)F", false, coerce_at_most_float),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceIn", "(FFF)F", false, coerce_in_float),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtLeast", "(DD)D", false, coerce_at_least_double),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtMost", "(DD)D", false, coerce_at_most_double),
     ne!("Lkotlin/ranges/RangesKt;", "coerceIn", "(DDD)D", false, coerce_in_double),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtMost", "(JJ)J", false, coerce_at_most_long),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceIn", "(JJJ)J", false, coerce_in_long),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtLeast", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, coerce_at_least_comparable),
+    ne!("Lkotlin/ranges/RangesKt;", "coerceAtMost", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, coerce_at_most_comparable),
     ne!(
         "Lkotlin/ranges/RangesKt;",
         "coerceIn",
