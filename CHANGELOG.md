@@ -3,6 +3,18 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.18
+
+### Fixes (second audit pass)
+- **Cookie jar**: honours `Path` and `Secure`, keeps same-name cookies on different paths, parses `Max-Age` and HTTP-date `Expires`, stores empty values, and rejects public-suffix `Domain` values.
+- **Coroutines / Sequence**: `CompletableDeferred` tracks completion and errors (`await` rethrows, repeated `complete` returns false); `async` captures exceptions into the `Deferred`; child failures in `launch` propagate out of `coroutineScope`/`withContext` (swallowed by `supervisorScope`); `Mutex(locked = true)` and unlocked `unlock()` exceptions; `withTimeout`/`withTimeoutOrNull` check elapsed time; lazy sequences (`generateSequence`, `map`, `filter`, `take`, …) with no 100k cap and sorted `toSortedSet`.
+- **jsoup**: case-insensitive attribute lookups (`attr`/`hasAttr`/`absUrl`), `:matches`/`:matchesOwn`, `:eq`/`:lt`/`:gt`, `[attr!=v]`, `[^attr]`, relative combinators `+ ~ >`, case-insensitive class selectors, `:containsData` reading script contents, full `Elements.clone()`, `<br>` newlines in `wholeOwnText`, unified selector path for `is`/`closest`/`not`.
+- **JSON / ProtoBuf**: `Json { ignoreUnknownKeys, encodeDefaults, lenient, allowTrailingComma, explicitNulls, ... }` is honoured; nullable wrapper serializer (`getNullable`) with `isNullable` descriptors; `getElementDescriptor` for primitive/enum/list/map; `MapSerializer` decodes keys through the key serializer; wrong scalar types throw catchable `SerializationException`; Java-style double rendering. Missing optional fields still take Kotlin defaults and unknown keys stay lenient by default for compatibility with existing extensions.
+- **Java / Android**: signed epoch days for `LocalDate` (pre-1970 dates), month/year arithmetic clamps to month end, `DateTimeFormatter` parses/formats fractional seconds, offsets, English month/day names and AM/PM, concrete default `Locale` with English display names, `BigDecimal.setScale` honours `RoundingMode`, `Bitmap.compress` emits real JPEG (`jpeg-encoder`) and WebP, `Canvas` transforms/clipping/alpha blending, `Math.rint` ties-to-even, signed-zero `Float`/`Double.compare`, `Character` Unicode edge cases, `Uri.getHost` strips userinfo/port, `JSONObject.remove` removes keys.
+
+### Not yet fixed
+- `ArrayList.subList` still returns a copy rather than a live view; parsed zoned date-times lose their offset when formatted again; XML serialization lowercases tag names; comment nodes are skipped in `childNodes()`.
+
 ## v0.2.17
 
 ### Fixes (found by running real extensions and a code audit of the host shims)
