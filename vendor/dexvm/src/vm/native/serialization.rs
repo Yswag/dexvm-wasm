@@ -1322,6 +1322,26 @@ pub(crate) fn lazy_json_object_companion(vm: &mut Vm) -> JValue {
     .unwrap_or(JValue::Null)
 }
 
+/// Lazy materializer for the `JsonArray.Companion` static field.
+pub(crate) fn lazy_json_array_companion(vm: &mut Vm) -> JValue {
+    alloc(
+        vm,
+        "Lkotlinx/serialization/json/JsonArray$Companion;",
+        Native::Opaque,
+    )
+    .unwrap_or(JValue::Null)
+}
+
+/// Lazy materializer for the `JsonPrimitive.Companion` static field.
+pub(crate) fn lazy_json_primitive_companion(vm: &mut Vm) -> JValue {
+    alloc(
+        vm,
+        "Lkotlinx/serialization/json/JsonPrimitive$Companion;",
+        Native::Opaque,
+    )
+    .unwrap_or(JValue::Null)
+}
+
 /// `OkioZstd.zstdDecompress(source)` / `zstdCompress(sink)` — identity: the
 /// cache stores plain JSON (this VM never writes zstd frames).
 pub(crate) fn zstd_identity(vm: &mut Vm, args: &[JValue]) -> R {
@@ -3832,6 +3852,7 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/serialization/internal/DoubleSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, primitive_serializer_deserialize),
     ne!("Lkotlinx/serialization/internal/LinkedHashMapSerializer;", "getDescriptor", "()Lkotlinx/serialization/descriptors/SerialDescriptor;", true, linked_hash_map_descriptor),
     ne!("Lkotlinx/serialization/json/JsonObject$Companion;", "serializer", "()Lkotlinx/serialization/KSerializer;", true, json_element_serializer_marker),
+    ne!("Lkotlinx/serialization/json/JsonPrimitive$Companion;", "serializer", "()Lkotlinx/serialization/KSerializer;", true, json_element_serializer_marker),
     ne!("Lkotlinx/serialization/json/JsonArray$Companion;", "serializer", "()Lkotlinx/serialization/KSerializer;", true, json_element_serializer_marker),
     ne!("Lkotlinx/serialization/json/JsonNames;", "names", "()[Ljava/lang/String;", true, json_names_names),
     ne!("Lkotlinx/serialization/BinaryFormat;", "getSerializersModule", "()Lkotlinx/serialization/modules/SerializersModule;", true, serializers_module_alloc),
@@ -4112,5 +4133,25 @@ mod tests {
                 ("id".into(), JsonVal::Str("1".into())),
             ])
         );
+    }
+}
+
+#[cfg(test)]
+mod static_field_tests {
+    use crate::vm::Vm;
+
+    #[test]
+    fn json_companions_resolve() {
+        let mut vm = Vm::new(Vec::new(), Box::new(Vec::new())).unwrap();
+        for name in ["JsonElement", "JsonObject", "JsonArray", "JsonPrimitive"] {
+            let class = format!("Lkotlinx/serialization/json/{name};");
+            let companion = format!("Lkotlinx/serialization/json/{name}$Companion;");
+            let id = vm.ensure_class_by_desc(&class).unwrap();
+            let key = (vm.intern("Companion"), vm.intern(&companion));
+            assert!(
+                vm.classes[id as usize].static_fields.contains_key(&key),
+                "{name}"
+            );
+        }
     }
 }

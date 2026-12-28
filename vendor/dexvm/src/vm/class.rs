@@ -2266,6 +2266,25 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
             "Ljava/util/Collection;",
             "Ljava/lang/Iterable;",
         ],
+        0,
+        [sdef!(
+            "Companion",
+            "Lkotlinx/serialization/json/JsonArray$Companion;",
+            ShimValue::Lazy(native::lazy_json_array_companion)
+        )]
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Lkotlinx/serialization/json/JsonArray$Companion;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Lkotlinx/serialization/json/JsonPrimitive$Companion;",
+        Some("Ljava/lang/Object;"),
+        &[],
         0
     ),
     #[cfg(feature = "tachiyomi")]
@@ -2273,7 +2292,12 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Lkotlinx/serialization/json/JsonPrimitive;",
         Some("Lkotlinx/serialization/json/JsonElement;"),
         &[],
-        ACC_ABSTRACT
+        ACC_ABSTRACT,
+        [sdef!(
+            "Companion",
+            "Lkotlinx/serialization/json/JsonPrimitive$Companion;",
+            ShimValue::Lazy(native::lazy_json_primitive_companion)
+        )]
     ),
     // wasm: JsonNull is a Kotlin object; expose INSTANCE.
     #[cfg(feature = "tachiyomi")]
