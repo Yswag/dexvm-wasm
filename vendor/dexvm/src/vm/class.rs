@@ -4299,6 +4299,19 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0
     ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/io/encoding/Base64$PaddingOption;",
+        Some("Ljava/lang/Enum;"),
+        &[],
+        ACC_PUBLIC | ACC_FINAL | ACC_ENUM,
+        [
+            sdef!("PRESENT", "Lkotlin/io/encoding/Base64$PaddingOption;", ShimValue::Lazy(native::lazy_base64_padding_present)),
+            sdef!("ABSENT", "Lkotlin/io/encoding/Base64$PaddingOption;", ShimValue::Lazy(native::lazy_base64_padding_absent)),
+            sdef!("PRESENT_OPTIONAL", "Lkotlin/io/encoding/Base64$PaddingOption;", ShimValue::Lazy(native::lazy_base64_padding_present_optional)),
+            sdef!("ABSENT_OPTIONAL", "Lkotlin/io/encoding/Base64$PaddingOption;", ShimValue::Lazy(native::lazy_base64_padding_absent_optional)),
+        ]
+    ),
     #[cfg(feature = "java")]
     shim!(
         "Ljava/time/LocalTime;",

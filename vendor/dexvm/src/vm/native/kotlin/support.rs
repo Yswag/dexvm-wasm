@@ -242,27 +242,6 @@ fn kotlin_uuid_to_hex_string(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &uuid))
 }
 
-pub(crate) fn lazy_base64_default(vm: &mut Vm) -> JValue {
-    opaque_inst(vm, "Lkotlin/io/encoding/Base64$Default;")
-}
-/// wasm: `Base64.encode$default(self, source, startIndex, endIndex, mask, marker)`.
-fn kotlin_base64_encode_default(vm: &mut Vm, args: &[JValue]) -> R {
-    use base64::Engine as _;
-    let bytes = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
-    let mask = int_of(vm, args[4]);
-    let start = if mask & 2 != 0 { 0 } else { int_of(vm, args[2]) };
-    let end = if mask & 4 != 0 {
-        bytes.len() as i32
-    } else {
-        int_of(vm, args[3])
-    };
-    let Some(slice) = bytes.get(start.max(0) as usize..end.max(0) as usize) else {
-        return Err(ioobe(vm, end));
-    };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
-    Ok(new_str(vm, &encoded))
-}
-
 pub(crate) fn opaque_inst(vm: &mut Vm, desc: &str) -> JValue {
     let Ok(class) = vm.ensure_class_by_desc(desc) else {
         return JValue::Null;
@@ -295,7 +274,6 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/uuid/Uuid$Companion;", "random", "()Lkotlin/uuid/Uuid;", true, kotlin_uuid_random),
     ne!("Lkotlin/uuid/Uuid;", "toString", "()Ljava/lang/String;", true, kotlin_uuid_to_string),
     ne!("Lkotlin/uuid/Uuid;", "toHexString", "()Ljava/lang/String;", true, kotlin_uuid_to_hex_string),
-    ne!("Lkotlin/io/encoding/Base64;", "encode$default", "(Lkotlin/io/encoding/Base64;[BIIILjava/lang/Object;)Ljava/lang/String;", false, kotlin_base64_encode_default),
     ne!("Lkotlin/NoWhenBranchMatchedException;", "<init>", "()V", true, object_noop),
     ne!("Lkotlin/enums/EnumEntriesKt;", "enumEntries", "([Ljava/lang/Enum;)Lkotlin/enums/EnumEntries;", false, enum_entries),
     ne!("Lkotlin/coroutines/jvm/internal/Boxing;", "boxBoolean", "(Z)Ljava/lang/Boolean;", false, boxing_box_boolean),

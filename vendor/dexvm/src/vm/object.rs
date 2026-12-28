@@ -287,6 +287,8 @@ pub enum Native {
         class: u32,
         name: u32,
     },
+    /// kotlin.io.encoding.Base64 configured instance.
+    Base64(crate::vm::native::kotlin::kbase64::Base64Cfg),
     /// java.util.concurrent.atomic.AtomicBoolean.
     AtomicBool(bool),
     /// java.util.concurrent.atomic.AtomicInteger.
@@ -1127,6 +1129,7 @@ impl Native {
         };
         match self {
             Native::Array(ArrayData::Obj(v)) => push_all(v, out),
+            Native::Base64(_) => {}
             // ProtoDecoder holds no JValue references (only wire data).
             Native::ProtoDecoder { .. } => {}
             Native::Throwable { cause, .. } => push(Some(cause), out),

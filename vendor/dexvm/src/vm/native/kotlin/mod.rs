@@ -2,6 +2,7 @@
 //!
 //! This file intentionally contains module declarations and table exports only.
 
+pub(crate) mod kbase64;
 mod collections;
 mod intrinsics;
 mod io;
@@ -17,6 +18,11 @@ mod time;
 mod tuples;
 mod unsigned;
 
+pub(crate) use kbase64::TABLE as BASE64_TABLE;
+pub(crate) use kbase64::{
+    lazy_base64_default, lazy_base64_padding_absent, lazy_base64_padding_absent_optional,
+    lazy_base64_padding_present, lazy_base64_padding_present_optional,
+};
 pub(crate) use collections::TABLE as COLLECTIONS_TABLE;
 pub(crate) use intrinsics::TABLE as INTRINSICS_TABLE;
 pub(crate) use io::TABLE as IO_TABLE;
@@ -44,7 +50,7 @@ pub(crate) use statics::{
     time_source_monotonic as lazy_time_source_monotonic, unit_instance as lazy_unit_instance,
 };
 pub(crate) use support::opaque_inst;
-pub(crate) use support::{lazy_base64_default, lazy_uuid_companion};
+pub(crate) use support::lazy_uuid_companion;
 pub(crate) use support::lazy_random_default;
 pub(crate) use support::{
     lazy_double_companion_object, lazy_float_companion_object, lazy_int_companion_object,
