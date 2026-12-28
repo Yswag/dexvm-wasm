@@ -1118,6 +1118,13 @@ pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
     ),
     ne!(
         "Landroid/graphics/BitmapFactory;",
+        "decodeStream",
+        "(Ljava/io/InputStream;Landroid/graphics/Rect;Landroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
+        false,
+        bitmap_factory_decode_stream
+    ),
+    ne!(
+        "Landroid/graphics/BitmapFactory;",
         "decodeByteArray",
         "([BII)Landroid/graphics/Bitmap;",
         false,
