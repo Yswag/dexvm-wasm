@@ -3,6 +3,35 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.20
+
+### P0 runtime gaps
+- **Kotlin `ArrayDeque.first()` / `last()`**: added (empty deque throws `NoSuchElementException`); fixes core `RateLimit` queues failing on the second request.
+- **`kotlin.io.encoding.Base64`**: full shim with `Default` / `Mime` / `UrlSafe` / `Pem`, `PaddingOption` (`PRESENT`, `ABSENT`, `PRESENT_OPTIONAL`, `ABSENT_OPTIONAL`), `withPadding`, `getMime` / `getUrlSafe` / `getPem`, `decode` / `encode` / `encodeToByteArray` and their `$default` overloads. Mime ignores characters outside the alphabet, `PRESENT_OPTIONAL` accepts padded and unpadded input, UrlSafe uses `-_`, and Mime/Pem emit line breaks on encode.
+- **`HexExtensionsKt.toHexString`**: added `Int`, `Long`, `ByteArray` (and range) direct/`$default` overloads, zero-padded to the type width by default (`HexFormat.Default`).
+- **Typed arrays**: `ArraysKt.plus` (array/element/collection) preserves the receiver array's runtime component type, fixing `Object[] cannot be cast to Pair[]` in `zh.wnacg` filters.
+- **`NullableSerializer`**: now implements the `KSerializer` / `SerializationStrategy` / `DeserializationStrategy` hierarchy, fixing the `zh.zaimanhua` cast error.
+
+### P1 API gaps
+- **Atomics**: `AtomicsKt.incrementAndFetch`, `fetchAndIncrement`, `decrementAndFetch`, `fetchAndDecrement`, `addAndFetch`, `fetchAndAdd` for `AtomicInteger`.
+- **okio**: `GzipSource(Source)` eagerly gunzips its wrapped source.
+- **Kotlin reflection**: `KType.getClassifier()`, and `java.lang.Class` is usable as `KClass` / `KClassifier` / `KType`.
+- **Kotlin stdlib**: `StringsKt.decodeToString(start, end, throwOnInvalid)` + `$default`; `ComparisonsKt.compareBy(vararg)` / `compareByDescending` and `Comparator.compare`; `RangesKt.coerceAtLeast/coerceAtMost/coerceIn` for `Int`/`Long`/`Float`/`Double`/`Comparable`; `sequence {}` builder with `SequenceScope.yield` / `yieldAll`.
+- **Serialization**: `JsonElementKt.getDoubleOrNull`; `ProtoType.type()`.
+- **OkHttp / Java**: `MediaType.charset()` / `charset$default()`; `ConcurrentMap.putIfAbsent`; `DayOfWeek.values()` / `getDisplayName(TextStyle, Locale)` with `TextStyle` constants; `Strings.offsetByCodePoints`; `kotlinx.coroutines.sync.Semaphore` (`Semaphore$default`, `acquire`, `release`).
+- **Android text page**: `TextPaint(Paint)`, `Paint.hasGlyph(String)`, `SpannableString.setSpan(Object, int, int, int)`, `Typeface.DEFAULT` / `DEFAULT_BOLD` / `create`.
+
+### Cookie persistence
+- New detailed cookie format: `{ op: "cookies", detailed: true }` returns `{ cookies: [{ name, value, domain, hostOnly, path, secure, expires }, ...] }`. `cookies` import accepts that array (or `{ cookies: [...] }`) as well as the existing legacy `{ ".host": { name: value } }` format, preserving paths, `Secure`, domain scoping and expiry across worker restarts.
+
+### Tooling / CI
+- Added `dev/scan-dexvm-gaps.py <dexvm-src.tar.gz> <apk-cache> <out.json> [lang|*]` to compare DEX method references against native tables parsed from the Rust sources.
+- Added a weekly `gap-scan` GitHub Actions workflow that downloads the current keiyoushi `zh,all` APKs, scans them, uploads the JSON report and opens/updates a `gap-scan` issue when the missing-method set changes.
+- Added v0.2.20 offline tests for the detailed cookie format and `zh.wnacg` filters.
+
+### Still deferred
+- ext-lib 1.7 model members (`SManga.getAltTitles`, `SChapter.getNumber`, `SMangaUpdate` constructors, etc.) are intentionally not added; WebView-based sources, `all.networkshare` SMB and `all.jellyfin` libarchive remain out of scope.
+
 ## v0.2.19
 
 ### Fixes (v0.2.18 regressions)
