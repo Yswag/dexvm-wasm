@@ -498,6 +498,13 @@ pub(crate) const ABSTRACT_MAP_TABLE: &[NativeEntry] = &[
 /// Same API surface for java.util.concurrent.ConcurrentHashMap.
 pub(crate) const CHM_TABLE: &[NativeEntry] = &[
     ne!(
+        "Ljava/util/concurrent/ConcurrentMap;",
+        "putIfAbsent",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        true,
+        map_put_if_absent
+    ),
+    ne!(
         "Ljava/util/concurrent/ConcurrentHashMap;",
         "<init>",
         "()V",
