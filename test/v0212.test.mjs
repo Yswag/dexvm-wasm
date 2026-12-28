@@ -54,7 +54,7 @@ test('MangaDex zh-Hant latest uses PreferenceManager.getDefaultSharedPreferences
 
   const res = vm.call('latest', { handle, sourceId: zhHant.id, page: 1 });
   assert.equal(Array.isArray(res.mangas), true);
-  assert.ok(urls.some((u) => u.includes('api.mangadex.org/chapter') && u.includes('translatedLanguage[]=zh-hk')));
+  assert.ok(urls.some((u) => u.includes('api.mangadex.org/chapter') && (u.includes('translatedLanguage%5B%5D=zh-hk') || u.includes('translatedLanguage[]=zh-hk'))));
 });
 
 test('zh.jinmantiantang popular / latest / search with fallback servers', async () => {

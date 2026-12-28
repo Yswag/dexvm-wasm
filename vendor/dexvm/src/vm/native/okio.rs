@@ -3,8 +3,6 @@
 use super::*;
 use crate::permission::{FilesystemPermission, Permission};
 use crate::vm::native::okhttp::resp_body_bytes;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use base64::Engine as _;
 use sha2::{Digest, Sha256, Sha512};
 
 // ---- okio.ByteString: an immutable byte sequence, backed by a plain byte array ----
@@ -38,10 +36,52 @@ fn byte_string_sha1(vm: &mut Vm, args: &[JValue]) -> R {
 fn byte_string_decode_base64(vm: &mut Vm, args: &[JValue]) -> R {
     // Companion method: args[0] is the receiver, args[1] the string.
     let s = jstr(vm, args[1])?;
-    match BASE64_STD.decode(s.trim()) {
-        Ok(bytes) => byte_string_alloc(vm, bytes),
-        Err(_) => Ok(JValue::Null),
+    match decode_base64_lenient(&s) {
+        Some(bytes) => byte_string_alloc(vm, bytes),
+        None => Ok(JValue::Null),
     }
+}
+
+/// okio's `ByteString.decodeBase64`: ignores whitespace anywhere, accepts
+/// unpadded input and the URL-safe alphabet, and returns null on bad input.
+fn decode_base64_lenient(s: &str) -> Option<Vec<u8>> {
+    let mut values = Vec::new();
+    let mut padding = false;
+    for c in s.chars() {
+        match c {
+            ' ' | '\t' | '\r' | '\n' => continue,
+            '=' => padding = true,
+            _ => {
+                if padding {
+                    return None;
+                }
+                values.push(match c {
+                    'A'..='Z' => c as u8 - b'A',
+                    'a'..='z' => c as u8 - b'a' + 26,
+                    '0'..='9' => c as u8 - b'0' + 52,
+                    '+' | '-' => 62,
+                    '/' | '_' => 63,
+                    _ => return None,
+                });
+            }
+        }
+    }
+    if values.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4);
+    let mut bits = 0u32;
+    let mut count = 0u32;
+    for value in values {
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    Some(out)
 }
 
 fn byte_string_encode_utf8(vm: &mut Vm, args: &[JValue]) -> R {
@@ -481,15 +521,22 @@ pub(crate) fn okio_read_byte_array(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn okio_read_byte_array_count(vm: &mut Vm, args: &[JValue]) -> R {
-    let n = long_of(vm, args[1]).max(0) as usize;
+    let count = long_of(vm, args[1]);
+    if count < 0 {
+        return Err(iae(vm, format!("byteCount < 0: {count}")));
+    }
+    let n = count as usize;
     let Some(Native::OkioBuf { bytes, pos }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    let end = (*pos + n).min(bytes.len());
-    let data = bytes[*pos..end].iter().map(|&b| b as i8).collect::<Vec<_>>();
-    *pos = end;
-    let len = data.len();
-    alloc_arr(vm, "B", len, move || ArrayData::Byte(data))
+    if bytes.len() - *pos < n {
+        return Err(NatErr::Throw(
+            vm.throwable_of("Ljava/io/EOFException;", "size smaller than specified byteCount"),
+        ));
+    }
+    let data = bytes[*pos..*pos + n].iter().map(|&b| b as i8).collect::<Vec<_>>();
+    *pos += n;
+    alloc_arr(vm, "B", n, move || ArrayData::Byte(data))
 }
 
 pub(crate) fn okio_read_utf8(vm: &mut Vm, args: &[JValue]) -> R {

@@ -40,6 +40,31 @@ pub(crate) fn legacy_encoding(name: &str) -> Option<&'static encoding_rs::Encodi
         .filter(|e| *e != encoding_rs::WINDOWS_1252 || label.contains("1252"))
 }
 
+/// Decodes bytes for a charset name without raising: UTF-8, Latin-1 / ASCII,
+/// UTF-16, and every legacy encoding `legacy_encoding` knows.
+pub(crate) fn decode_labeled(bytes: &[u8], name: &str) -> Option<String> {
+    let up = name.trim().to_uppercase();
+    if up == "UTF-8" || up == "UTF8" {
+        return Some(String::from_utf8_lossy(bytes).into_owned());
+    }
+    if up.starts_with("ISO-8859") || up.starts_with("8859") || up.contains("LATIN") || matches!(up.as_str(), "US-ASCII" | "ASCII" | "CP819" | "L1") {
+        return Some(bytes.iter().map(|&b| char::from(b)).collect());
+    }
+    if matches!(up.as_str(), "WINDOWS-1252" | "CP1252") {
+        return Some(encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned());
+    }
+    match up.as_str() {
+        "UTF-16LE" | "UTF16LE" | "UTF_16LE" => {
+            return Some(encoding_rs::UTF_16LE.decode_without_bom_handling(bytes).0.into_owned());
+        }
+        "UTF-16BE" | "UTF16BE" | "UTF_16BE" => {
+            return Some(encoding_rs::UTF_16BE.decode_without_bom_handling(bytes).0.into_owned());
+        }
+        _ => {}
+    }
+    legacy_encoding(name).map(|e| e.decode_without_bom_handling(bytes).0.into_owned())
+}
+
 pub(crate) fn normalize_charset(name: &str) -> Option<String> {
     let up = name.trim().to_uppercase();
     let n = match up.as_str() {

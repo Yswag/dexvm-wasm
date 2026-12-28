@@ -148,7 +148,13 @@ pub(crate) fn form_body_to_string(vm: &mut Vm, body: &Option<JValue>) -> Option<
         Native::FormBody(fields) => Some(
             fields
                 .iter()
-                .map(|(k, v)| format!("{k}={v}"))
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        okhttp::form_encode_component(k),
+                        okhttp::form_encode_component(v)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("&"),
         ),
@@ -276,7 +282,7 @@ pub(crate) fn resolve_url(base: &str, link: &str) -> String {
 
 /// Drops `.` and `..` path segments; everything else, including empty segments
 /// and a trailing slash, stays as written.
-fn remove_dot_segments(url: &str) -> String {
+pub(crate) fn remove_dot_segments(url: &str) -> String {
     let path_start = url
         .find("://")
         .and_then(|i| url[i + 3..].find(['/', '?', '#']).map(|j| i + 3 + j));
@@ -350,33 +356,31 @@ pub fn decode_html(bytes: &[u8], charset: Option<&str>) -> String {
             .0
             .into_owned();
     }
-    let encoding = match charset {
-        Some(name) => legacy_encoding(name),
-        None => {
-            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(5120)]).to_lowercase();
-            let declaration = head
-                .strip_prefix("<?xml")
-                .and_then(|h| h.split("?>").next()?.split_once("encoding="))
-                .and_then(|(_, v)| v.split(['"', '\'']).nth(1));
-            if let Some(name) = declaration {
-                return match legacy_encoding(name) {
-                    Some(e) => e.decode_without_bom_handling(bytes).0.into_owned(),
-                    None => String::from_utf8_lossy(bytes).into_owned(),
-                };
-            }
-            head.split("<meta")
-                .skip(1)
-                .filter_map(|tag| tag.split('>').next()?.split_once("charset="))
-                .map(|(_, v)| v.trim_start_matches(['"', '\'', ' ']))
-                .filter_map(|v| v.split(['"', '\'', ' ', ';', '/']).next())
-                .next()
-                .and_then(legacy_encoding)
+    if let Some(name) = charset {
+        if let Some(text) = decode_labeled(bytes, name) {
+            return text;
         }
-    };
-    match encoding {
-        Some(e) => e.decode_without_bom_handling(bytes).0.into_owned(),
-        None => String::from_utf8_lossy(bytes).into_owned(),
+    } else {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(5120)]).to_lowercase();
+        let declared = head
+            .strip_prefix("<?xml")
+            .and_then(|h| h.split("?>").next()?.split_once("encoding="))
+            .and_then(|(_, v)| v.split(['"', '\'']).nth(1))
+            .map(str::to_string)
+            .or_else(|| {
+                head.split("<meta")
+                    .skip(1)
+                    .filter_map(|tag| tag.split('>').next()?.split_once("charset="))
+                    .map(|(_, v)| v.trim_start_matches(['"', '\'', ' ']))
+                    .filter_map(|v| v.split(['"', '\'', ' ', ';', '/']).next())
+                    .next()
+                    .map(str::to_string)
+            });
+        if let Some(text) = declared.and_then(|name| decode_labeled(bytes, &name)) {
+            return text;
+        }
     }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 pub fn global_count() -> usize {

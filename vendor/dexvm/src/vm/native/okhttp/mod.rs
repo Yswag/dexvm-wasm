@@ -39,10 +39,13 @@ pub(crate) fn request_builder_url(vm: &mut Vm, args: &[JValue]) -> R {
         Ok(s) => s,
         Err(_) => return Err(npe(vm)),
     };
+    let Some(canonical) = canonical_http_url(s.trim(), true) else {
+        return Err(iae(vm, format!("unexpected url: {s}")));
+    };
     let Some(Native::RequestBuilder { url, .. }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    *url = s;
+    *url = canonical;
     Ok(args[0])
 }
 
@@ -74,7 +77,7 @@ fn builder_set_header(vm: &mut Vm, args: &[JValue], replace: bool) -> R {
     if replace {
         headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&n));
     }
-    headers.push((n, v));
+    headers.push((n, v.trim().to_string()));
     Ok(args[0])
 }
 
@@ -279,9 +282,60 @@ pub(crate) fn request_tag(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-// wasm: HttpUrl.Builder.username/password/encodedUsername/encodedPassword (strip userinfo).
-pub(crate) fn okhttp_http_url_builder_userinfo(_vm: &mut Vm, args: &[JValue]) -> R {
+/// `HttpUrl.Builder.username` / `password` and their `encoded` forms: sets the
+/// userinfo part of the authority; empty values drop it.
+fn set_userinfo(vm: &mut Vm, args: &[JValue], is_username: bool, already_encoded: bool) -> R {
+    let value = jstr(vm, args[1])?;
+    let value = if already_encoded {
+        value
+    } else {
+        encode_query_component(&value, false, false)
+    };
+    let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let Some((scheme, authority, path, suffix)) = http_url_parts(url) else {
+        return Err(iae(vm, "unexpected url"));
+    };
+    let (userinfo, host) = match authority.rsplit_once('@') {
+        Some((ui, host)) => (Some(ui.to_string()), host.to_string()),
+        None => (None, authority),
+    };
+    let (mut user, mut secret) = match userinfo {
+        Some(ui) => match ui.split_once(':') {
+            Some((u, p)) => (u.to_string(), Some(p.to_string())),
+            None => (ui, None),
+        },
+        None => (String::new(), None),
+    };
+    if is_username {
+        user = value;
+    } else if value.is_empty() && user.is_empty() {
+        secret = None;
+    } else {
+        secret = Some(value);
+    }
+    let userinfo = match (user.is_empty(), secret.filter(|p| !p.is_empty())) {
+        (true, None) => String::new(),
+        (false, None) => format!("{user}@"),
+        (true, Some(p)) => format!(":{p}@"),
+        (false, Some(p)) => format!("{user}:{p}@"),
+    };
+    *url = format!("{scheme}://{userinfo}{host}{path}{suffix}");
     Ok(args[0])
+}
+
+pub(crate) fn url_builder_username(vm: &mut Vm, args: &[JValue]) -> R {
+    set_userinfo(vm, args, true, false)
+}
+pub(crate) fn url_builder_password(vm: &mut Vm, args: &[JValue]) -> R {
+    set_userinfo(vm, args, false, false)
+}
+pub(crate) fn url_builder_encoded_username(vm: &mut Vm, args: &[JValue]) -> R {
+    set_userinfo(vm, args, true, true)
+}
+pub(crate) fn url_builder_encoded_password(vm: &mut Vm, args: &[JValue]) -> R {
+    set_userinfo(vm, args, false, true)
 }
 
 // wasm: HttpUrl.Companion.defaultPort(scheme: String): Int (80 for http, 443 for https, -1 otherwise).
@@ -323,7 +377,7 @@ pub(crate) fn headers_builder_add(vm: &mut Vm, args: &[JValue]) -> R {
         );
     }
     let (n, s) = match (jstr(vm, args[1]), jstr(vm, args[2])) {
-        (Ok(n), Ok(v)) => (n, v),
+        (Ok(n), Ok(v)) => (n, v.trim().to_string()),
         _ => return Err(npe(vm)),
     };
     let Some(Native::Headers(headers)) = payload_mut(vm, args[0]) else {
@@ -342,7 +396,7 @@ pub(crate) fn headers_builder_set(vm: &mut Vm, args: &[JValue]) -> R {
         return Err(npe(vm));
     };
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
-    headers.push((name, value));
+    headers.push((name, value.trim().to_string()));
     Ok(args[0])
 }
 
@@ -589,11 +643,8 @@ pub(crate) fn decode_body(bytes: &[u8], content_type: Option<&str>) -> String {
                 .find(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
                 .map(|(_, v)| v.trim().trim_matches(['"', '\'']))
         })
-        .and_then(legacy_encoding);
-    match encoding {
-        Some(e) => e.decode_without_bom_handling(bytes).0.into_owned(),
-        None => String::from_utf8_lossy(bytes).into_owned(),
-    }
+        .and_then(|label| decode_labeled(bytes, label));
+    encoding.unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 pub(crate) fn response_body_string(vm: &mut Vm, args: &[JValue]) -> R {
@@ -615,13 +666,27 @@ pub(crate) fn http_url_host(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::HttpUrl(url)) => url.clone(),
         _ => return Err(npe(vm)),
     };
-    let host = url
-        .split("://")
+    Ok(vm.alloc_string(&http_url_host_of(&url)))
+}
+
+fn authority_of(url: &str) -> &str {
+    url.split("://")
         .nth(1)
-        .and_then(|r| r.split(['/', '?']).next())
-        .unwrap_or("");
-    let h = host.to_string();
-    Ok(vm.alloc_string(&h))
+        .and_then(|r| r.split(['/', '?', '#']).next())
+        .unwrap_or("")
+}
+
+/// `HttpUrl.host()`: no userinfo, no port, no IPv6 brackets, lowercased.
+fn http_url_host_of(url: &str) -> String {
+    let authority = authority_of(url);
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match hostport.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => hostport.split(':').next().unwrap_or(""),
+    };
+    host.to_ascii_lowercase()
 }
 
 pub(crate) fn http_url_scheme(vm: &mut Vm, args: &[JValue]) -> R {
@@ -634,14 +699,14 @@ pub(crate) fn http_url_scheme(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(vm.alloc_string(&s))
 }
 
-// wasm: OkHttp HttpUrl percent-decode for query parameters (+ -> space, %XX -> byte).
-fn percent_decode_query(s: &str) -> String {
+/// Percent-decoding with OkHttp's `plusIsSpace` switch.
+fn percent_decode(s: &str, plus_is_space: bool) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_is_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -666,6 +731,64 @@ fn percent_decode_query(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+type QueryPair = (String, Option<String>);
+
+fn parse_query(query: &str) -> Vec<QueryPair> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (pair.to_string(), None),
+        })
+        .collect()
+}
+
+fn render_query(pairs: &[QueryPair]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| match v {
+            Some(v) => format!("{k}={v}"),
+            None => k.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn query_pairs(url: &str) -> Vec<QueryPair> {
+    url.split_once('?')
+        .map(|(_, after)| parse_query(after.split('#').next().unwrap_or("")))
+        .unwrap_or_default()
+}
+
+/// Encodes one query name or value. `already_encoded` keeps valid `%XX`
+/// escapes as written; spaces become `%20`, or `+` for `query(String)`.
+fn encode_query_component(s: &str, plus_is_space: bool, already_encoded: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if already_encoded && b == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
+            out.push_str(&s[i..i + 3]);
+            i += 3;
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'*') {
+            out.push(b as char);
+            i += 1;
+        } else if b == b' ' && plus_is_space {
+            out.push('+');
+            i += 1;
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+            i += 1;
+        }
+    }
+    out
+}
+
 pub(crate) fn http_url_query_parameter(vm: &mut Vm, args: &[JValue]) -> R {
     let url = match payload(vm, args[0]) {
         Some(Native::HttpUrl(url)) => url.clone(),
@@ -674,24 +797,14 @@ pub(crate) fn http_url_query_parameter(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(name) = jstr(vm, args[1]).ok() else {
         return Ok(JValue::Null);
     };
-    // wasm: strip #fragment and percent-decode query key & value per OkHttp HttpUrl.queryParameter.
-    let query = url
-        .split_once('?')
-        .map(|(_, q)| q.split('#').next().unwrap_or(""))
-        .unwrap_or("");
-    let mut out = None;
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        if let Some((k, v)) = pair.split_once('=') {
-            if percent_decode_query(k) == name {
-                out = Some(percent_decode_query(v));
-                break;
-            }
-        }
-    }
-    Ok(out.map(|s| vm.alloc_string(&s)).unwrap_or(JValue::Null))
+    // OkHttp returns the last value, and null when the parameter is absent or valueless.
+    let out = query_pairs(&url).into_iter().rev().find_map(|(k, v)| {
+        (percent_decode(&k, true) == name).then(|| v.map(|v| percent_decode(&v, true)))
+    });
+    Ok(match out {
+        Some(Some(v)) => vm.alloc_string(&v),
+        _ => JValue::Null,
+    })
 }
 
 pub(crate) fn http_url_path_segments(vm: &mut Vm, args: &[JValue]) -> R {
@@ -699,7 +812,7 @@ pub(crate) fn http_url_path_segments(vm: &mut Vm, args: &[JValue]) -> R {
         return Err(npe(vm));
     };
     let segments: Vec<String> = encoded_path_segments(url)
-        .map(|s| percent_decode_query(&s.replace('+', "%2B")))
+        .map(|s| percent_decode(&s, false))
         .collect();
     let segments = segments.iter().map(|s| vm.alloc_string(s)).collect();
     list_alloc(vm, segments)
@@ -757,7 +870,7 @@ pub(crate) fn http_url_fragment(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let fragment = url
         .split_once('#')
-        .map(|(_, fragment)| fragment.to_string());
+        .map(|(_, fragment)| percent_decode(fragment, false));
     Ok(fragment
         .map(|fragment| new_str(vm, &fragment))
         .unwrap_or(JValue::Null))
@@ -1233,7 +1346,10 @@ pub(crate) fn okhttp_form_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn media_type_get(vm: &mut Vm, args: &[JValue]) -> R {
     let mt = jstr(vm, args[1])?;
-    alloc(vm, "Lokhttp3/MediaType;", Native::Str(mt))
+    if !valid_media_type(&mt) {
+        return Err(iae(vm, format!("String to be parsed as a media type does not contain a valid media type: {mt}")));
+    }
+    alloc(vm, "Lokhttp3/MediaType;", Native::Str(mt.trim().to_string()))
 }
 
 /// Reads the media type payload (a `Native::Str`) out of a `Lokhttp3/MediaType;`
@@ -1249,15 +1365,84 @@ pub(crate) fn okhttp_http_url_parse(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(url) = jstr(vm, args[1]).ok() else {
         return Err(npe(vm));
     };
-    let url = url.trim();
-    if !valid_http_url(url) {
-        return Ok(JValue::Null);
+    match canonical_http_url(url.trim(), false) {
+        Some(url) => alloc(vm, "Lokhttp3/HttpUrl;", Native::HttpUrl(url)),
+        None => Ok(JValue::Null),
     }
-    alloc(
-        vm,
-        "Lokhttp3/HttpUrl;",
-        Native::HttpUrl(okhttp_url_encode(url)),
-    )
+}
+
+/// OkHttp's canonical `HttpUrl` form: lowercase scheme and host, no default
+/// port, a `/` path when empty, dot segments resolved. `request_url` maps
+/// `ws`/`wss` to `http`/`https` like `Request.Builder.url(String)`.
+fn canonical_http_url(raw: &str, request_url: bool) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let mut scheme = scheme.to_ascii_lowercase();
+    if request_url {
+        match scheme.as_str() {
+            "ws" => scheme = "http".into(),
+            "wss" => scheme = "https".into(),
+            _ => {}
+        }
+    }
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, authority),
+    };
+    if hostport.is_empty() || hostport.contains(|c: char| c.is_whitespace() || c == '\\') {
+        return None;
+    }
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, tail) = bracketed.split_once(']')?;
+            let port = match tail.strip_prefix(':') {
+                Some(p) => Some(p),
+                None if tail.is_empty() => None,
+                None => return None,
+            };
+            (format!("[{}]", host.to_ascii_lowercase()), port)
+        }
+        None => match hostport.split_once(':') {
+            Some((host, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (host.to_ascii_lowercase(), Some(port))
+            }
+            None => (hostport.to_ascii_lowercase(), None),
+        },
+    };
+    if host.is_empty() || host.contains(|c: char| c.is_whitespace() || matches!(c, ':' | '@' | '[' | ']')) && !host.starts_with('[') {
+        return None;
+    }
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    let port = port.filter(|p| *p != default_port);
+    let mut canonical_auth = String::new();
+    if let Some(user) = userinfo {
+        canonical_auth.push_str(user);
+        canonical_auth.push('@');
+    }
+    canonical_auth.push_str(&host);
+    if let Some(port) = port {
+        canonical_auth.push(':');
+        canonical_auth.push_str(port);
+    }
+    let rest = &rest[auth_end..];
+    let (before_frag, fragment) = match rest.split_once('#') {
+        Some((before, fragment)) => (before, format!("#{fragment}")),
+        None => (rest, String::new()),
+    };
+    let (path, query) = match before_frag.split_once('?') {
+        Some((path, query)) => (path, format!("?{query}")),
+        None => (before_frag, String::new()),
+    };
+    let path = if path.is_empty() { "/" } else { path };
+    let url = format!("{scheme}://{canonical_auth}{path}{query}{fragment}");
+    Some(okhttp_url_encode(&remove_dot_segments(&url)))
 }
 
 /// okhttp percent-encodes characters that are illegal in a raw URL when
@@ -1345,29 +1530,43 @@ pub(crate) fn okhttp_http_url_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 // wasm: OkHttp3 addQueryParameter allows null values (renders `?name` without `=`).
-pub(crate) fn okhttp_http_url_builder_add_query(vm: &mut Vm, args: &[JValue]) -> R {
-    let Ok(name) = jstr(vm, args[1]) else {
-        return Err(npe(vm));
-    };
+fn add_query_parameter_impl(vm: &mut Vm, args: &[JValue], already_encoded: bool) -> R {
+    let name = jstr(vm, args[1])?;
     let value = if args[2].is_null_ref() {
         None
     } else {
         Some(jstr(vm, args[2])?)
     };
+    let name = encode_query_component(&name, false, already_encoded);
+    let value = value.map(|v| encode_query_component(&v, false, already_encoded));
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    if url.contains('?') {
-        url.push('&');
-    } else {
-        url.push('?');
+    let (mut base, fragment) = match url.split_once('#') {
+        Some((base, fragment)) => (base.to_string(), format!("#{fragment}")),
+        None => (url.clone(), String::new()),
+    };
+    if !base.contains('?') {
+        base.push('?');
+    } else if !base.ends_with('?') && !base.ends_with('&') {
+        base.push('&');
     }
-    url.push_str(&name);
+    base.push_str(&name);
     if let Some(value) = value {
-        url.push('=');
-        url.push_str(&value);
+        base.push('=');
+        base.push_str(&value);
     }
+    base.push_str(&fragment);
+    *url = base;
     Ok(args[0])
+}
+
+pub(crate) fn okhttp_http_url_builder_add_query(vm: &mut Vm, args: &[JValue]) -> R {
+    add_query_parameter_impl(vm, args, false)
+}
+
+pub(crate) fn okhttp_http_url_builder_add_encoded_query(vm: &mut Vm, args: &[JValue]) -> R {
+    add_query_parameter_impl(vm, args, true)
 }
 
 fn encode_path_segment(segment: &str) -> String {
@@ -1384,6 +1583,37 @@ fn encode_path_segment(segment: &str) -> String {
 }
 
 fn append_path_segment(url: &mut String, segment: &str) {
+    match segment {
+        "." => {
+            let suffix_at = url.find(['?', '#']).unwrap_or(url.len());
+            let suffix = url.split_off(suffix_at);
+            if !url.ends_with('/') {
+                url.push('/');
+            }
+            url.push_str(&suffix);
+            return;
+        }
+        ".." => {
+            let suffix_at = url.find(['?', '#']).unwrap_or(url.len());
+            let mut suffix = url.split_off(suffix_at);
+            let path = http_url_encoded_path_value(url);
+            let mut segments: Vec<&str> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+            if segments.last() == Some(&"") && segments.len() > 1 {
+                segments.pop();
+            }
+            segments.pop();
+            let new_path = format!("/{}", segments.join("/"));
+            if let Some(start) = url.find("://").and_then(|i| url[i + 3..].find('/').map(|j| i + 3 + j)) {
+                url.truncate(start);
+            }
+            url.push_str(&new_path);
+            suffix.insert(0, '/');
+            let trimmed = new_path.len() > 1 && suffix.starts_with('/');
+            url.push_str(&suffix[usize::from(!trimmed)..]);
+            return;
+        }
+        _ => {}
+    }
     let suffix_at = url.find(['?', '#']).unwrap_or(url.len());
     let suffix = url.split_off(suffix_at);
     if !url.ends_with('/') {
@@ -1485,42 +1715,41 @@ pub(crate) fn okhttp_http_url_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 // wasm: OkHttp3 setQueryParameter replaces existing values for `name` and allows null value.
-pub(crate) fn okhttp_http_url_builder_set_query(vm: &mut Vm, args: &[JValue]) -> R {
-    let Ok(name) = jstr(vm, args[1]) else {
-        return Err(npe(vm));
-    };
+fn set_query_parameter_impl(vm: &mut Vm, args: &[JValue], already_encoded: bool) -> R {
+    let name = jstr(vm, args[1])?;
     let value = if args[2].is_null_ref() {
         None
     } else {
         Some(jstr(vm, args[2])?)
     };
+    let encoded_name = encode_query_component(&name, false, already_encoded);
+    let encoded_value = value.map(|v| encode_query_component(&v, false, already_encoded));
+    let wanted = percent_decode(&name, true);
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    if let Some((scheme, authority, path, suffix)) = http_url_parts(url) {
-        let (query, fragment) = split_query_fragment(&suffix);
-        let mut kept: Vec<(String, String)> = query_pairs(&query)
-            .into_iter()
-            .filter(|(k, _)| k != &name)
-            .collect();
-        kept.push((name, value.unwrap_or_default()));
-        *url = format!(
-            "{scheme}://{authority}{path}?{}{fragment}",
-            pairs_to_query(&kept)
-        );
-    } else {
-        if url.contains('?') {
-            url.push('&');
-        } else {
-            url.push('?');
-        }
-        url.push_str(&name);
-        if let Some(value) = value {
-            url.push('=');
-            url.push_str(&value);
-        }
-    }
+    let Some((scheme, authority, path, suffix)) = http_url_parts(url) else {
+        return Err(iae(vm, "unexpected url"));
+    };
+    let (query, fragment) = split_query_fragment(&suffix);
+    let mut kept: Vec<QueryPair> = parse_query(&query)
+        .into_iter()
+        .filter(|(k, _)| percent_decode(k, true) != wanted)
+        .collect();
+    kept.push((encoded_name, encoded_value));
+    *url = format!(
+        "{scheme}://{authority}{path}?{}{fragment}",
+        render_query(&kept)
+    );
     Ok(args[0])
+}
+
+pub(crate) fn okhttp_http_url_builder_set_query(vm: &mut Vm, args: &[JValue]) -> R {
+    set_query_parameter_impl(vm, args, false)
+}
+
+pub(crate) fn okhttp_http_url_builder_set_encoded_query_parameter(vm: &mut Vm, args: &[JValue]) -> R {
+    set_query_parameter_impl(vm, args, true)
 }
 
 pub(crate) fn okhttp_http_url_builder_to_string(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1553,31 +1782,14 @@ fn http_resolve(base: &str, link: &str) -> String {
     okhttp_url_encode(&resolve_url(base, link.trim()))
 }
 
-fn query_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (k.to_string(), v.to_string()),
-            None => (pair.to_string(), String::new()),
-        })
-        .collect()
-}
-
-fn pairs_to_query(pairs: &[(String, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
+/// Splits `?query#fragment`, `#fragment` or an empty suffix into the raw query
+/// (without `?`) and the fragment (with `#`).
 fn split_query_fragment(suffix: &str) -> (String, String) {
-    let query = suffix.strip_prefix('?').unwrap_or("");
-    match query.split_once('#') {
-        Some((query, fragment)) => (query.to_string(), format!("#{fragment}")),
-        None => (query.to_string(), String::new()),
-    }
+    let (before_hash, fragment) = match suffix.split_once('#') {
+        Some((before, fragment)) => (before, format!("#{fragment}")),
+        None => (suffix, String::new()),
+    };
+    (before_hash.strip_prefix('?').unwrap_or(before_hash).to_string(), fragment)
 }
 
 fn append_raw_path_segment(url: &mut String, segment: &str) {
@@ -1595,14 +1807,7 @@ fn http_url_host_opt(vm: &Vm, v: JValue) -> Option<String> {
         Some(Native::HttpUrl(url)) => url.clone(),
         _ => return None,
     };
-    Some(
-        url.split("://")
-            .nth(1)?
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .to_string(),
-    )
+    Some(http_url_host_of(&url))
 }
 
 pub(crate) fn response_body_companion_create_source(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1780,7 +1985,7 @@ pub(crate) fn headers_companion_of_array(vm: &mut Vm, args: &[JValue]) -> R {
     let mut headers = Vec::new();
     let mut iter = items.iter();
     while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-        headers.push((jstr(vm, *k)?, jstr(vm, *v)?));
+        headers.push((jstr(vm, *k)?, jstr(vm, *v)?.trim().to_string()));
     }
     alloc(vm, HEADERS, Native::Headers(headers))
 }
@@ -1792,7 +1997,7 @@ pub(crate) fn headers_companion_of_map(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let mut headers = Vec::new();
     for (k, v) in pairs {
-        headers.push((jstr(vm, k)?, jstr(vm, v)?));
+        headers.push((jstr(vm, k)?, jstr(vm, v)?.trim().to_string()));
     }
     alloc(vm, HEADERS, Native::Headers(headers))
 }
@@ -1891,10 +2096,11 @@ pub(crate) fn http_url_query_parameter_names(vm: &mut Vm, args: &[JValue]) -> R 
         .unwrap_or("");
     let mut names = Vec::new();
     let mut seen = Vec::new();
-    for (k, _) in query_pairs(query) {
+    for (k, _) in parse_query(query) {
+        let k = percent_decode(&k, true);
         if !seen.contains(&k) {
-            seen.push(k.clone());
             names.push(vm.alloc_string(&k));
+            seen.push(k);
         }
     }
     set_alloc(vm, names)
@@ -1913,11 +2119,15 @@ pub(crate) fn http_url_query_parameter_values(vm: &mut Vm, args: &[JValue]) -> R
         .split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(""))
         .unwrap_or("");
-    let values: Vec<JValue> = query_pairs(query)
-        .into_iter()
-        .filter(|(k, _)| k == &name)
-        .map(|(_, v)| vm.alloc_string(&v))
-        .collect();
+    let mut values = Vec::new();
+    for (k, v) in parse_query(query) {
+        if percent_decode(&k, true) == name {
+            values.push(match v {
+                Some(v) => vm.alloc_string(&percent_decode(&v, true)),
+                None => JValue::Null,
+            });
+        }
+    }
     list_alloc(vm, values)
 }
 
@@ -1934,12 +2144,10 @@ pub(crate) fn http_url_encoded_query(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::HttpUrl(url)) => url.clone(),
         _ => return Err(npe(vm)),
     };
-    let query = url
-        .split_once('?')
-        .map(|(_, q)| q.split('#').next().unwrap_or(""))
-        .unwrap_or("")
-        .to_string();
-    Ok(vm.alloc_string(&query))
+    match url.split_once('?') {
+        Some((_, q)) => Ok(vm.alloc_string(q.split('#').next().unwrap_or(""))),
+        None => Ok(JValue::Null),
+    }
 }
 
 pub(crate) fn http_url_resolve(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2060,12 +2268,11 @@ pub(crate) fn http_url_encoded_fragment(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::HttpUrl(url)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    let fragment = url
-        .split_once('#')
-        .map(|(_, fragment)| fragment.to_string());
-    Ok(fragment
-        .map(|fragment| new_str(vm, &fragment))
-        .unwrap_or(JValue::Null))
+    let fragment = url.split_once('#').map(|(_, fragment)| fragment.to_string());
+    match fragment {
+        Some(fragment) => Ok(new_str(vm, &fragment)),
+        None => Ok(JValue::Null),
+    }
 }
 
 pub(crate) fn http_url_is_https(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2134,11 +2341,16 @@ pub(crate) fn http_url_builder_port(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 // wasm: DEX `const/4 0` encodes null as Int(0); use is_null_ref() so query(null) clears query.
-fn http_url_builder_set_query_impl(vm: &mut Vm, args: &[JValue]) -> R {
+fn http_url_builder_set_query_impl(vm: &mut Vm, args: &[JValue], already_encoded: bool) -> R {
     let new_query = if args[1].is_null_ref() {
         None
     } else {
-        Some(jstr(vm, args[1])?)
+        let q = jstr(vm, args[1])?;
+        Some(if already_encoded {
+            encode_query_component(&q, false, true)
+        } else {
+            encode_query_component(&q, true, false)
+        })
     };
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -2147,17 +2359,18 @@ fn http_url_builder_set_query_impl(vm: &mut Vm, args: &[JValue]) -> R {
         return Err(iae(vm, "unexpected url"));
     };
     let (_, fragment) = split_query_fragment(&suffix);
+    let path = if path.is_empty() { "/".to_string() } else { path };
     let query = new_query.map(|q| format!("?{q}")).unwrap_or_default();
     *url = format!("{scheme}://{authority}{path}{query}{fragment}");
     Ok(args[0])
 }
 
 pub(crate) fn http_url_builder_query(vm: &mut Vm, args: &[JValue]) -> R {
-    http_url_builder_set_query_impl(vm, args)
+    http_url_builder_set_query_impl(vm, args, false)
 }
 
 pub(crate) fn http_url_builder_encoded_query(vm: &mut Vm, args: &[JValue]) -> R {
-    http_url_builder_set_query_impl(vm, args)
+    http_url_builder_set_query_impl(vm, args, true)
 }
 
 pub(crate) fn http_url_builder_remove_all_query_parameters(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2168,38 +2381,20 @@ pub(crate) fn http_url_builder_remove_all_query_parameters(vm: &mut Vm, args: &[
     let Some((scheme, authority, path, suffix)) = http_url_parts(url) else {
         return Err(iae(vm, "unexpected url"));
     };
+    if !suffix.contains('?') {
+        return Ok(args[0]);
+    }
     let (query, fragment) = split_query_fragment(&suffix);
-    let kept: Vec<(String, String)> = query_pairs(&query)
+    let kept: Vec<QueryPair> = parse_query(&query)
         .into_iter()
-        .filter(|(k, _)| k != &name)
+        .filter(|(k, _)| percent_decode(k, true) != name)
         .collect();
     let query = if kept.is_empty() {
         String::new()
     } else {
-        format!("?{}", pairs_to_query(&kept))
+        format!("?{}", render_query(&kept))
     };
     *url = format!("{scheme}://{authority}{path}{query}{fragment}");
-    Ok(args[0])
-}
-
-pub(crate) fn http_url_builder_set_encoded_query_parameter(vm: &mut Vm, args: &[JValue]) -> R {
-    let (name, value) = (jstr(vm, args[1])?, jstr(vm, args[2])?);
-    let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    let Some((scheme, authority, path, suffix)) = http_url_parts(url) else {
-        return Err(iae(vm, "unexpected url"));
-    };
-    let (query, fragment) = split_query_fragment(&suffix);
-    let mut kept: Vec<(String, String)> = query_pairs(&query)
-        .into_iter()
-        .filter(|(k, _)| k != &name)
-        .collect();
-    kept.push((name, value));
-    *url = format!(
-        "{scheme}://{authority}{path}?{}{fragment}",
-        pairs_to_query(&kept)
-    );
     Ok(args[0])
 }
 
@@ -2317,6 +2512,7 @@ pub(crate) fn request_builder_delete_default(vm: &mut Vm, args: &[JValue]) -> R 
 }
 
 pub(crate) fn response_peek_body(vm: &mut Vm, args: &[JValue]) -> R {
+    let count = long_of(vm, args[1]).max(0) as usize;
     let (bytes, content_type) = match payload(vm, args[0]) {
         Some(Native::Response { body, headers, .. }) => {
             let ct = headers
@@ -2332,7 +2528,7 @@ pub(crate) fn response_peek_body(vm: &mut Vm, args: &[JValue]) -> R {
         vm,
         "Lokhttp3/ResponseBody;",
         Native::RespBody {
-            bytes,
+            bytes: bytes[..count.min(bytes.len())].to_vec(),
             content_type,
         },
     )
@@ -2343,7 +2539,7 @@ pub(crate) fn response_is_redirect(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Response { code, .. }) => *code,
         _ => return Err(npe(vm)),
     };
-    Ok(JValue::Int(i32::from((300..400).contains(&code))))
+    Ok(JValue::Int(i32::from(matches!(code, 300 | 301 | 302 | 303 | 307 | 308))))
 }
 
 pub(crate) fn response_headers_string(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2401,8 +2597,29 @@ pub(crate) fn media_type_type(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Str(s)) => s.clone(),
         _ => return Err(npe(vm)),
     };
-    let t = s.split('/').next().unwrap_or(&s).to_string();
+    let t = s
+        .split(';')
+        .next()
+        .unwrap_or(&s)
+        .split('/')
+        .next()
+        .unwrap_or(&s)
+        .trim()
+        .to_string();
     Ok(new_str(vm, &t))
+}
+
+fn valid_media_type(s: &str) -> bool {
+    let base = s.split(';').next().unwrap_or("").trim();
+    let Some((kind, subtype)) = base.split_once('/') else {
+        return false;
+    };
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    };
+    token(kind) && token(subtype)
 }
 
 pub(crate) fn media_type_subtype(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2410,14 +2627,15 @@ pub(crate) fn media_type_subtype(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Str(s)) => s.clone(),
         _ => return Err(npe(vm)),
     };
-    let st = s.split('/').nth(1).unwrap_or("").to_string();
+    let base = s.split(';').next().unwrap_or("");
+    let st = base.split('/').nth(1).unwrap_or("").trim().to_string();
     Ok(new_str(vm, &st))
 }
 
 pub(crate) fn media_type_companion_parse(vm: &mut Vm, args: &[JValue]) -> R {
     match jstr(vm, args[1]) {
-        Ok(mt) => alloc(vm, "Lokhttp3/MediaType;", Native::Str(mt)),
-        Err(_) => Ok(JValue::Null),
+        Ok(mt) if valid_media_type(&mt) => alloc(vm, "Lokhttp3/MediaType;", Native::Str(mt.trim().to_string())),
+        _ => Ok(JValue::Null),
     }
 }
 
@@ -2490,7 +2708,7 @@ pub(crate) fn request_body_content_type(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-fn form_encode_component(value: &str) -> String {
+pub(crate) fn form_encode_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.as_bytes() {
         match *b {
@@ -2669,14 +2887,9 @@ pub(crate) fn http_url_query(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::HttpUrl(url)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    let query = url
-        .split_once('?')
-        .map(|(_, q)| q.split('#').next().unwrap_or("").to_string())
-        .unwrap_or_default();
-    if query.is_empty() {
-        Ok(JValue::Null)
-    } else {
-        Ok(vm.alloc_string(&query))
+    match url.split_once('?') {
+        Some((_, q)) => Ok(vm.alloc_string(&percent_decode(q.split('#').next().unwrap_or(""), true))),
+        None => Ok(JValue::Null),
     }
 }
 
@@ -2909,6 +3122,14 @@ fn host_execute(vm: &mut Vm, request: JValue) -> R {
     debug!("DBG HOST fetch {method} {url} hdrs={}", headers.len());
     let body_str = form_body_to_string(vm, &body);
     if let Some(JValue::Obj(id)) = body.as_ref() {
+        if matches!(vm.arena.get(*id).and_then(|o| o.native.as_ref()), Some(Native::FormBody(_)))
+            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            headers.push((
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ));
+        }
         if let Some(Native::RequestBody { content_type, .. }) =
             vm.arena.get(*id).and_then(|o| o.native.as_ref())
         {
@@ -3118,7 +3339,7 @@ pub(crate) fn response_builder_header(vm: &mut Vm, args: &[JValue]) -> R {
         return Err(npe(vm));
     };
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
-    headers.push((name, value));
+    headers.push((name, value.trim().to_string()));
     Ok(args[0])
 }
 
@@ -3128,7 +3349,7 @@ pub(crate) fn response_builder_add_header(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::ResponseBuilder { headers, .. }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    headers.push((name, value));
+    headers.push((name, value.trim().to_string()));
     Ok(args[0])
 }
 
@@ -3321,16 +3542,16 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     // wasm:
     ne!("Lokhttp3/HttpUrl$Builder;", "encodedFragment", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_fragment),
     // wasm:
-    ne!("Lokhttp3/HttpUrl$Builder;", "username", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_userinfo),
+    ne!("Lokhttp3/HttpUrl$Builder;", "username", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, url_builder_username),
     // wasm:
-    ne!("Lokhttp3/HttpUrl$Builder;", "password", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_userinfo),
+    ne!("Lokhttp3/HttpUrl$Builder;", "password", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, url_builder_password),
     // wasm:
-    ne!("Lokhttp3/HttpUrl$Builder;", "encodedUsername", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_userinfo),
+    ne!("Lokhttp3/HttpUrl$Builder;", "encodedUsername", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, url_builder_encoded_username),
     // wasm:
-    ne!("Lokhttp3/HttpUrl$Builder;", "encodedPassword", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_userinfo),
+    ne!("Lokhttp3/HttpUrl$Builder;", "encodedPassword", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, url_builder_encoded_password),
     ne!("Lokhttp3/RequestBody$Companion;", "create", "(Ljava/lang/String;Lokhttp3/MediaType;)Lokhttp3/RequestBody;", true, request_body_create_string),
     ne!("Lokhttp3/Request$Builder;", "post", "(Lokhttp3/RequestBody;)Lokhttp3/Request$Builder;", true, request_builder_post),
-    ne!("Lokhttp3/HttpUrl$Builder;", "addEncodedQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_add_query),
+    ne!("Lokhttp3/HttpUrl$Builder;", "addEncodedQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_add_encoded_query),
     ne!("Lokhttp3/HttpUrl$Builder;", "setQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_set_query),
     ne!("Lokhttp3/HttpUrl$Builder;", "build", "()Lokhttp3/HttpUrl;", true, okhttp_http_url_builder_build),
     ne!("Lokhttp3/Request$Builder;", "url", "(Lokhttp3/HttpUrl;)Lokhttp3/Request$Builder;", true, okhttp_request_builder_url),
@@ -3421,7 +3642,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/HttpUrl$Builder;", "host", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_host),
     ne!("Lokhttp3/HttpUrl$Builder;", "port", "(I)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_port),
     ne!("Lokhttp3/HttpUrl$Builder;", "removeAllQueryParameters", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_remove_all_query_parameters),
-    ne!("Lokhttp3/HttpUrl$Builder;", "setEncodedQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_set_encoded_query_parameter),
+    ne!("Lokhttp3/HttpUrl$Builder;", "setEncodedQueryParameter", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_set_encoded_query_parameter),
     ne!("Lokhttp3/HttpUrl$Builder;", "removePathSegment", "(I)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_remove_path_segment),
     ne!("Lokhttp3/HttpUrl$Builder;", "query", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_query),
     ne!("Lokhttp3/HttpUrl$Builder;", "encodedQuery", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, http_url_builder_encoded_query),
@@ -3458,3 +3679,53 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
 
 #[cfg(test)]
 mod tests;
+
+
+#[cfg(test)]
+mod url_audit_tests {
+    use super::*;
+
+    #[test]
+    fn host_drops_userinfo_port_and_brackets() {
+        for (url, want) in [
+            ("https://Example.com:8443/a", "example.com"),
+            ("https://u:p@example.com/", "example.com"),
+            ("http://[::1]/", "::1"),
+            ("https://example.com", "example.com"),
+        ] {
+            assert_eq!(http_url_host_of(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn query_components_are_encoded_and_decoded() {
+        assert_eq!(encode_query_component("a b&c=d#e", false, false), "a%20b%26c%3Dd%23e");
+        assert_eq!(encode_query_component("a=b c", true, false), "a%3Db+c");
+        assert_eq!(encode_query_component("a%20b", false, true), "a%20b");
+        assert_eq!(percent_decode("a%20b+c", true), "a b c");
+        assert_eq!(percent_decode("a+b%20c", false), "a+b c");
+        let (q, f) = split_query_fragment("#f");
+        assert_eq!((q.as_str(), f.as_str()), ("", "#f"));
+        let (q, f) = split_query_fragment("?a=1#f");
+        assert_eq!((q.as_str(), f.as_str()), ("a=1", "#f"));
+        let (q, f) = split_query_fragment("");
+        assert_eq!((q.as_str(), f.as_str()), ("", ""));
+        assert_eq!(render_query(&parse_query("a&b=1&c=")), "a&b=1&c=");
+    }
+
+    #[test]
+    fn canonical_url_matches_okhttp() {
+        for (raw, want) in [
+            ("HTTPS://EXAMPLE.COM/a/../b", Some("https://example.com/b".to_string())),
+            ("https://example.com", Some("https://example.com/".to_string())),
+            ("https://example.com:443/x", Some("https://example.com/x".to_string())),
+            ("http://example.com:8080/x", Some("http://example.com:8080/x".to_string())),
+            ("https://exa mple.com/", None),
+            ("ftp://example.com/", None),
+        ] {
+            assert_eq!(canonical_http_url(raw, false), want, "{raw}");
+        }
+        assert_eq!(canonical_http_url("wss://example.com/ws", true).as_deref(), Some("https://example.com/ws"));
+        assert_eq!(canonical_http_url("ws://example.com/ws", true).as_deref(), Some("http://example.com/ws"));
+    }
+}
