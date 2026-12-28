@@ -228,7 +228,45 @@ pub(crate) fn atomic_int_tostring(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
+pub(crate) fn atomics_fetch_and_increment(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::AtomicInt(slot)) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let old = *slot;
+    *slot = slot.wrapping_add(1);
+    Ok(JValue::Int(old))
+}
+pub(crate) fn atomics_fetch_and_decrement(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::AtomicInt(slot)) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let old = *slot;
+    *slot = slot.wrapping_sub(1);
+    Ok(JValue::Int(old))
+}
+pub(crate) fn atomics_add_and_fetch(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::AtomicInt(slot)) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    *slot = slot.wrapping_add(args[1].as_int());
+    Ok(JValue::Int(*slot))
+}
+pub(crate) fn atomics_fetch_and_add(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::AtomicInt(slot)) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let old = *slot;
+    *slot = slot.wrapping_add(args[1].as_int());
+    Ok(JValue::Int(old))
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/concurrent/atomics/AtomicsKt;", "incrementAndFetch", "(Ljava/util/concurrent/atomic/AtomicInteger;)I", false, atomic_int_increment_and_get),
+    ne!("Lkotlin/concurrent/atomics/AtomicsKt;", "fetchAndIncrement", "(Ljava/util/concurrent/atomic/AtomicInteger;)I", false, atomics_fetch_and_increment),
+    ne!("Lkotlin/concurrent/atomics/AtomicsKt;", "decrementAndFetch", "(Ljava/util/concurrent/atomic/AtomicInteger;)I", false, atomic_int_decrement_and_get),
+    ne!("Lkotlin/concurrent/atomics/AtomicsKt;", "fetchAndDecrement", "(Ljava/util/concurrent/atomic/AtomicInteger;)I", false, atomics_fetch_and_decrement),
+    ne!("Lkotlin/concurrent/atomics/AtomicsKt;", "addAndFetch", "(Ljava/util/concurrent/atomic/AtomicInteger;I)I", false, atomics_add_and_fetch),
+    ne!("Lkotlin/concurrent/atomics/AtomicsKt;", "fetchAndAdd", "(Ljava/util/concurrent/atomic/AtomicInteger;I)I", false, atomics_fetch_and_add),
     ne!(
         "Ljava/util/concurrent/atomic/AtomicReference;",
         "<init>",
