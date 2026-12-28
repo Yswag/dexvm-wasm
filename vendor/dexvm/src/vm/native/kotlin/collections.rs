@@ -1633,6 +1633,18 @@ pub(super) fn arraydeque_first_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     };
     Ok(items.first().copied().unwrap_or(JValue::Null))
 }
+pub(super) fn arraydeque_first(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::ArrayDeque(items)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    items.first().copied().ok_or_else(|| no_such_elem(vm))
+}
+pub(super) fn arraydeque_last(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::ArrayDeque(items)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    items.last().copied().ok_or_else(|| no_such_elem(vm))
+}
 pub(super) fn arraydeque_set(vm: &mut Vm, args: &[JValue]) -> R {
     let i = int_of(vm, args[1]);
     let value = args[2];
@@ -1956,6 +1968,8 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/ArrayDeque;", "<init>", "(I)V", true, arraydeque_init),
     ne!("Lkotlin/collections/ArrayDeque;", "<init>", "(Ljava/util/Collection;)V", true, arraydeque_init),
     ne!("Lkotlin/collections/ArrayDeque;", "firstOrNull", "()Ljava/lang/Object;", true, arraydeque_first_or_null),
+    ne!("Lkotlin/collections/ArrayDeque;", "first", "()Ljava/lang/Object;", true, arraydeque_first),
+    ne!("Lkotlin/collections/ArrayDeque;", "last", "()Ljava/lang/Object;", true, arraydeque_last),
     ne!("Lkotlin/collections/ArrayDeque;", "set", "(ILjava/lang/Object;)Ljava/lang/Object;", true, arraydeque_set),
     ne!("Lkotlin/collections/ArrayDeque;", "isEmpty", "()Z", true, arraydeque_is_empty),
     ne!("Lkotlin/collections/ArrayDeque;", "size", "()I", true, arraydeque_size),
