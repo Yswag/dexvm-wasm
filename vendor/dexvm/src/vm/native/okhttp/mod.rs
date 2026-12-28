@@ -2639,6 +2639,45 @@ pub(crate) fn media_type_companion_parse(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
+fn media_type_charset_name(mt: &str) -> Option<String> {
+    for part in mt.split(';').skip(1) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        let mut value = value.trim();
+        if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+            value = &value[1..value.len() - 1];
+        }
+        return crate::vm::native::java::normalize_charset(value);
+    }
+    None
+}
+
+fn media_type_charset_impl(vm: &mut Vm, args: &[JValue], default: JValue) -> R {
+    let mt = media_type_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    if let Some(name) = media_type_charset_name(&mt) {
+        return alloc(vm, "Ljava/nio/charset/Charset;", Native::Str(name));
+    }
+    if !default.is_null_ref() {
+        return Ok(default);
+    }
+    alloc(vm, "Ljava/nio/charset/Charset;", Native::Str("UTF-8".into()))
+}
+
+pub(crate) fn media_type_charset(vm: &mut Vm, args: &[JValue]) -> R {
+    let default = args.get(1).copied().unwrap_or(JValue::Null);
+    media_type_charset_impl(vm, args, default)
+}
+
+pub(crate) fn media_type_charset_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let mask = int_of(vm, args[2]);
+    let default = if mask & 1 != 0 { JValue::Null } else { args[1] };
+    media_type_charset_impl(vm, args, default)
+}
+
 pub(crate) fn form_body_size(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::FormBody(fields)) = payload(vm, args[0]) else {
         return Err(npe(vm));
@@ -3650,6 +3689,8 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/MediaType$Companion;", "parse", "(Ljava/lang/String;)Lokhttp3/MediaType;", true, media_type_companion_parse),
     ne!("Lokhttp3/MediaType;", "type", "()Ljava/lang/String;", true, media_type_type),
     ne!("Lokhttp3/MediaType;", "subtype", "()Ljava/lang/String;", true, media_type_subtype),
+    ne!("Lokhttp3/MediaType;", "charset", "(Ljava/nio/charset/Charset;)Ljava/nio/charset/Charset;", true, media_type_charset),
+    ne!("Lokhttp3/MediaType;", "charset$default", "(Lokhttp3/MediaType;Ljava/nio/charset/Charset;ILjava/lang/Object;)Ljava/nio/charset/Charset;", false, media_type_charset_default),
     ne!("Lokhttp3/Request;", "headers", "()Lokhttp3/Headers;", true, request_headers),
     ne!("Lokhttp3/Request;", "body", "()Lokhttp3/RequestBody;", true, request_body_get),
     ne!("Lokhttp3/Request;", "tag", "()Ljava/lang/Object;", true, request_tag),
