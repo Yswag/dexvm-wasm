@@ -289,6 +289,11 @@ pub enum Native {
     },
     /// kotlin.io.encoding.Base64 configured instance.
     Base64(crate::vm::native::kotlin::kbase64::Base64Cfg),
+    /// Kotlin `compareBy` / `thenBy` comparator.
+    Comparator {
+        selectors: Vec<JValue>,
+        descending: bool,
+    },
     /// java.util.concurrent.atomic.AtomicBoolean.
     AtomicBool(bool),
     /// java.util.concurrent.atomic.AtomicInteger.
@@ -1130,6 +1135,7 @@ impl Native {
         match self {
             Native::Array(ArrayData::Obj(v)) => push_all(v, out),
             Native::Base64(_) => {}
+            Native::Comparator { selectors, .. } => push_all(selectors, out),
             // ProtoDecoder holds no JValue references (only wire data).
             Native::ProtoDecoder { .. } => {}
             Native::Throwable { cause, .. } => push(Some(cause), out),

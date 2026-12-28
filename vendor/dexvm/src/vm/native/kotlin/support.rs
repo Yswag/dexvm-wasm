@@ -206,6 +206,67 @@ pub(super) fn comparisons_compare_values(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(java_cmp(vm, args[0], args[1])? as i32))
 }
 
+fn make_comparator(vm: &mut Vm, selectors: Vec<JValue>, descending: bool) -> R {
+    alloc(
+        vm,
+        "Ljava/util/Comparator;",
+        Native::Comparator {
+            selectors,
+            descending,
+        },
+    )
+}
+
+pub(super) fn comparisons_compare_by(vm: &mut Vm, args: &[JValue]) -> R {
+    let selectors = coll_elems(vm, args[0])?;
+    make_comparator(vm, selectors, false)
+}
+
+pub(super) fn comparisons_compare_by_single(vm: &mut Vm, args: &[JValue]) -> R {
+    make_comparator(vm, vec![args[0]], false)
+}
+
+pub(super) fn comparisons_compare_by_descending(vm: &mut Vm, args: &[JValue]) -> R {
+    make_comparator(vm, vec![args[0]], true)
+}
+
+pub(super) fn comparator_compare(vm: &mut Vm, args: &[JValue]) -> R {
+    let (selectors, descending) = match payload(vm, args[0]) {
+        Some(Native::Comparator {
+            selectors,
+            descending,
+        }) => (selectors.clone(), *descending),
+        _ => return Err(npe(vm)),
+    };
+    let (a, b) = (args[1], args[2]);
+    for selector in selectors {
+        let av = vm
+            .invoke_virtual_args(selector, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;", vec![a])
+            .map_err(nat_fatal)?;
+        let bv = vm
+            .invoke_virtual_args(selector, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;", vec![b])
+            .map_err(nat_fatal)?;
+        let ord = java_cmp(vm, av, bv)?;
+        if ord != Ordering::Equal {
+            let ord = if descending {
+                match ord {
+                    Ordering::Less => Ordering::Greater,
+                    Ordering::Greater => Ordering::Less,
+                    Ordering::Equal => Ordering::Equal,
+                }
+            } else {
+                ord
+            };
+            return Ok(JValue::Int(match ord {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            }));
+        }
+    }
+    Ok(JValue::Int(0))
+}
+
 pub(super) fn comparisons_max_of(vm: &mut Vm, args: &[JValue]) -> R {
     let a = args[0];
     let b = args[1];
@@ -312,6 +373,10 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/comparisons/ComparisonsKt;", "maxOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_max_of),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "maxOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_max_of3),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "compareValues", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)I", false, comparisons_compare_values),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "compareBy", "([Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;", false, comparisons_compare_by),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "compareBy", "(Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;", false, comparisons_compare_by_single),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "compareByDescending", "(Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;", false, comparisons_compare_by_descending),
+    ne!("Ljava/util/Comparator;", "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", true, comparator_compare),
     ne!("Lkotlin/random/Random;", "nextInt", "(I)I", true, kotlin_random_default_next_int),
     ne!("Lkotlin/random/Random;", "nextInt", "(II)I", true, kotlin_random_default_next_int),
     ne!("Lkotlin/random/Random$Default;", "nextInt", "(I)I", true, kotlin_random_default_next_int),
