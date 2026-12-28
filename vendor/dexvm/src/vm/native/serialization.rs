@@ -749,6 +749,14 @@ pub(crate) fn lazy_proto_int_fixed(vm: &mut Vm) -> JValue {
     )
     .unwrap_or(JValue::Null)
 }
+fn proto_type_type(vm: &mut Vm, _args: &[JValue]) -> R {
+    let fr = crate::vm::FieldRef {
+        class_desc: vm.intern("Lkotlinx/serialization/protobuf/ProtoIntegerType;"),
+        name: vm.intern("DEFAULT"),
+        ty: vm.intern("Lkotlinx/serialization/protobuf/ProtoIntegerType;"),
+    };
+    vm.static_field_get(fr).map_err(nat_fatal)
+}
 fn proto_int_values(vm: &mut Vm, _args: &[JValue]) -> R {
     let mut items = Vec::with_capacity(3);
     for name in ["DEFAULT", "SIGNED", "FIXED"] {
@@ -4675,6 +4683,7 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/serialization/internal/ByteArraySerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, byte_array_serializer_deserialize),
     ne!("Lkotlinx/serialization/internal/AbstractCollectionSerializer;", "merge", "(Lkotlinx/serialization/encoding/Decoder;Ljava/lang/Object;)Ljava/lang/Object;", true, abstract_collection_serializer_merge),
     ne!("Lkotlinx/serialization/protobuf/ProtoIntegerType;", "values", "()[Lkotlinx/serialization/protobuf/ProtoIntegerType;", false, proto_int_values),
+    ne!("Lkotlinx/serialization/protobuf/ProtoType;", "type", "()Lkotlinx/serialization/protobuf/ProtoIntegerType;", true, proto_type_type),
     ne!("Lkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;", "pushClassAnnotation", "(Ljava/lang/annotation/Annotation;)V", true, descriptor_push_class_annotation),
     // wasm: kotlinx.serialization.encoding.AbstractDecoder defaults (for custom decoders like MANGA Plus Protobuf).
     ne!("Lkotlinx/serialization/encoding/AbstractDecoder;", "<init>", "()V", true, abstract_decoder_init),
