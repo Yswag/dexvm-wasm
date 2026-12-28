@@ -935,7 +935,10 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
             "Ljava/io/Serializable;",
             "Ljava/lang/reflect/GenericDeclaration;",
             "Ljava/lang/reflect/Type;",
-            "Ljava/lang/reflect/AnnotatedElement;"
+            "Ljava/lang/reflect/AnnotatedElement;",
+            "Lkotlin/reflect/KClass;",
+            "Lkotlin/reflect/KClassifier;",
+            "Lkotlin/reflect/KType;"
         ],
         0
     ),
@@ -3155,7 +3158,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlin/reflect/KClass;",
         None,
-        &[],
+        &["Lkotlin/reflect/KClassifier;"],
         ACC_INTERFACE | ACC_ABSTRACT
     ),
     #[cfg(feature = "kotlin")]
