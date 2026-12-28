@@ -19,6 +19,45 @@ fn lazy_seq(vm: &mut Vm, source: SeqSource) -> R {
     alloc(vm, SEQ_CLASS, Native::LazySequence(source))
 }
 
+/// `SequencesKt.sequence(block)` — run the builder eagerly and collect every
+/// `yield`/`yieldAll` into an in-memory sequence. `yield` returns immediately
+/// (instead of suspending), which is sufficient for finite builders in this
+/// synchronous VM.
+pub(super) fn sequences_sequence(vm: &mut Vm, args: &[JValue]) -> R {
+    let block = args[0];
+    let scope = alloc(vm, "Lkotlin/sequences/SequenceScope;", Native::List(Vec::new()))?;
+    vm.invoke_virtual_args(
+        block,
+        "invoke",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        vec![scope, JValue::Null],
+    )
+    .map_err(nat_fatal)?;
+    let items = match payload(vm, scope) {
+        Some(Native::List(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    seq_alloc(vm, items)
+}
+
+pub(super) fn sequence_scope_yield(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = args[1];
+    match payload_mut(vm, args[0]) {
+        Some(Native::List(items)) => items.push(value),
+        _ => return Err(npe(vm)),
+    }
+    Ok(JValue::Null)
+}
+
+pub(super) fn sequence_scope_yield_all(vm: &mut Vm, args: &[JValue]) -> R {
+    let values = coll_elems(vm, args[1])?;
+    match payload_mut(vm, args[0]) {
+        Some(Native::List(items)) => items.extend(values),
+        _ => return Err(npe(vm)),
+    }
+    Ok(JValue::Null)
+}
+
 fn lazy_op(vm: &mut Vm, upstream: JValue, op: SeqOp) -> R {
     lazy_seq(vm, SeqSource::Upstream { upstream, op })
 }
@@ -887,6 +926,41 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "(Lkotlin/sequences/Sequence;Lkotlin/sequences/Sequence;Lkotlin/jvm/functions/Function2;)Lkotlin/sequences/Sequence;",
         false,
         sequence_zip_transform
+    ),
+    ne!(
+        "Lkotlin/sequences/SequencesKt;",
+        "sequence",
+        "(Lkotlin/jvm/functions/Function2;)Lkotlin/sequences/Sequence;",
+        false,
+        sequences_sequence
+    ),
+    ne!(
+        "Lkotlin/sequences/SequenceScope;",
+        "yield",
+        "(Ljava/lang/Object;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+        true,
+        sequence_scope_yield
+    ),
+    ne!(
+        "Lkotlin/sequences/SequenceScope;",
+        "yieldAll",
+        "(Ljava/lang/Iterable;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+        true,
+        sequence_scope_yield_all
+    ),
+    ne!(
+        "Lkotlin/sequences/SequenceScope;",
+        "yieldAll",
+        "(Lkotlin/sequences/Sequence;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+        true,
+        sequence_scope_yield_all
+    ),
+    ne!(
+        "Lkotlin/sequences/SequenceScope;",
+        "yieldAll",
+        "(Ljava/util/Iterator;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
+        true,
+        sequence_scope_yield_all
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
