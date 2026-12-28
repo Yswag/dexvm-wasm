@@ -232,9 +232,16 @@ pub fn global_native_entries() -> Vec<&'static NativeEntry> {
 }
 
 /// Number of globally registered natives (introspection / tests).
-/// Decodes an HTML document the way jsoup does: the explicit charset, else the
+/// Decodes an HTML document the way jsoup does: a byte order mark wins, then the
+/// explicit charset, else the
 /// one declared in a `<meta>` tag or XML declaration near the top, else UTF-8.
 pub fn decode_html(bytes: &[u8], charset: Option<&str>) -> String {
+    if let Some((encoding, bom)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding
+            .decode_without_bom_handling(&bytes[bom..])
+            .0
+            .into_owned();
+    }
     let encoding = match charset {
         Some(name) => legacy_encoding(name),
         None => {

@@ -1054,6 +1054,9 @@ mod tests {
             .collect();
         assert!(decode_html(&body, None).ends_with("漫画"));
         assert!(decode_html("<meta charset=utf-8>漫画".as_bytes(), None).ends_with("漫画"));
+        assert_eq!(decode_html(b"\xFF\xFE<\0a\0>\0", None), "<a>");
+        assert_eq!(decode_html(b"\xFE\xFF\0<\0a\0>", Some("GBK")), "<a>");
+        assert_eq!(decode_html(b"\xEF\xBB\xBF<a>", None), "<a>");
         assert_eq!(decode_body(&[0xC2, 0xFE], Some("text/html; charset=GBK")), "漫");
     }
 }
