@@ -4,7 +4,7 @@
 
 use crate::vm::native::*;
 
-fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, ()> {
+pub(crate) fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, ()> {
     if data.len() < 10 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
         return Err(());
     }

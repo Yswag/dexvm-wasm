@@ -232,6 +232,22 @@ pub(crate) fn okio_cipher_source(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(vm, "Lokio/CipherSource;", Native::OkioBuf { bytes, pos: 0 })
 }
 
+/// `GzipSource(source)`: eagerly reads and gunzips the wrapped source,
+/// then behaves like any other in-memory source from then on.
+pub(crate) fn okio_gzip_source_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let compressed = okio_bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
+    let decompressed = crate::vm::native::java::gzip_decompress(&compressed)
+        .map_err(|_| ioe(vm, "not a gzip stream"))?;
+    let Some(JValue::Obj(this)) = args.first().copied() else {
+        return Err(npe(vm));
+    };
+    vm.arena.objects[this as usize].native = Some(Native::OkioBuf {
+        bytes: decompressed,
+        pos: 0,
+    });
+    Ok(JValue::Null)
+}
+
 /// `ForwardingSource(delegate)`: this VM has no partial reads to forward
 /// through, so it's equivalent to just aliasing the delegate's buffer.
 pub(crate) fn okio_forwarding_source_init(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1116,6 +1132,13 @@ pub(crate) const OKIO_TABLE: &[NativeEntry] = &[
         "(Lokio/Source;Ljava/util/zip/Inflater;)V",
         true,
         okio_inflater_source_init
+    ),
+    ne!(
+        "Lokio/GzipSource;",
+        "<init>",
+        "(Lokio/Source;)V",
+        true,
+        okio_gzip_source_init
     ),
     ne!(
         "Lokio/ForwardingSource;",

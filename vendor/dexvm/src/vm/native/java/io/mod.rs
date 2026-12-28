@@ -14,6 +14,7 @@ mod print_stream;
 
 #[cfg(test)]
 pub(crate) use byte_array_input_stream::*;
+pub(crate) use gzip::gzip_decompress;
 pub(crate) use output_stream::*;
 pub(crate) use print_stream::*;
 
