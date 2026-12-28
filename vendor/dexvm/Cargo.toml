@@ -167,6 +167,9 @@ version = "0.22"
 version = "0.28.0"
 optional = true
 
+[dependencies.encoding_rs]
+version = "0.8"
+
 [dependencies.fancy-regex]
 version = "0.19.0"
 

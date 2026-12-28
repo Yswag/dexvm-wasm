@@ -566,9 +566,28 @@ pub(crate) fn response_body_len(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Long(len as i64))
 }
 
+/// Decodes a body with the charset of its Content-Type, UTF-8 otherwise.
+pub(crate) fn decode_body(bytes: &[u8], content_type: Option<&str>) -> String {
+    let encoding = content_type
+        .and_then(|ct| {
+            ct.split(';')
+                .filter_map(|p| p.trim().split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
+                .map(|(_, v)| v.trim().trim_matches(['"', '\'']))
+        })
+        .and_then(legacy_encoding);
+    match encoding {
+        Some(e) => e.decode_without_bom_handling(bytes).0.into_owned(),
+        None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 pub(crate) fn response_body_string(vm: &mut Vm, args: &[JValue]) -> R {
     let s = match payload(vm, args[0]) {
-        Some(Native::RespBody { bytes, .. }) => String::from_utf8_lossy(bytes).into_owned(),
+        Some(Native::RespBody {
+            bytes,
+            content_type,
+        }) => decode_body(bytes, content_type.as_deref()),
         _ => match jstr(vm, args[0]) {
             Ok(s) => s,
             Err(_) => return Err(npe(vm)),
@@ -1990,8 +2009,74 @@ pub(crate) fn http_url_url(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn http_url_top_private_domain(vm: &mut Vm, args: &[JValue]) -> R {
     let host = http_url_host_opt(vm, args[0]).unwrap_or_default();
-    let domain = host.strip_prefix("www.").unwrap_or(&host).to_string();
-    Ok(new_str(vm, &domain))
+    match top_private_domain(&host).map(str::to_string) {
+        Some(domain) => Ok(new_str(vm, &domain)),
+        None => Ok(JValue::Null),
+    }
+}
+
+/// Registrable domain of `host`. OkHttp ships the full public suffix list;
+/// this covers the generic second-level suffixes and common shared hosts.
+fn top_private_domain(host: &str) -> Option<&str> {
+    const SECOND_LEVEL: &[&str] = &[
+        "ac", "co", "com", "edu", "go", "gob", "gov", "idv", "mil", "ne", "net", "or", "org",
+    ];
+    const SHARED: &[&str] = &[
+        "blogspot.com",
+        "github.io",
+        "gitlab.io",
+        "herokuapp.com",
+        "netlify.app",
+        "onrender.com",
+        "pages.dev",
+        "vercel.app",
+        "web.app",
+        "workers.dev",
+    ];
+    let host = host.split(':').next().unwrap_or(host).trim_end_matches('.');
+    if host.starts_with('[') || host.split('.').all(|p| p.parse::<u8>().is_ok()) {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    if n < 2 {
+        return None;
+    }
+    let last_two = &host[host.len() - labels[n - 2].len() - labels[n - 1].len() - 1..];
+    let suffix = if (labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]))
+        || SHARED.contains(&last_two)
+    {
+        2
+    } else {
+        1
+    };
+    if n <= suffix {
+        return None;
+    }
+    let len = labels[n - suffix - 1..].iter().map(|l| l.len() + 1).sum::<usize>() - 1;
+    Some(&host[host.len() - len..])
+}
+
+#[cfg(test)]
+mod top_private_domain_tests {
+    use super::top_private_domain;
+
+    #[test]
+    fn strips_every_subdomain() {
+        for (host, want) in [
+            ("tw.myrenta.com", Some("myrenta.com")),
+            ("www.a.b.example.com", Some("example.com")),
+            ("example.com", Some("example.com")),
+            ("www.bookwalker.com.tw", Some("bookwalker.com.tw")),
+            ("m.site.co.jp", Some("site.co.jp")),
+            ("com.tw", None),
+            ("foo.bar.workers.dev", Some("bar.workers.dev")),
+            ("127.0.0.1", None),
+            ("localhost", None),
+        ] {
+            assert_eq!(top_private_domain(host), want, "{host}");
+        }
+    }
 }
 
 pub(crate) fn http_url_encoded_fragment(vm: &mut Vm, args: &[JValue]) -> R {

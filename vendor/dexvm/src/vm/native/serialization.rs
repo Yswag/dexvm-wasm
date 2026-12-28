@@ -2180,6 +2180,75 @@ fn serializer_opaque_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+fn json_transforming_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(JValue::Obj(this)) = args.first().copied() else {
+        return Err(npe(vm));
+    };
+    vm.arena.objects[this as usize].native =
+        Some(Native::JsonTransformingSerializer { inner: args[1] });
+    Ok(JValue::Null)
+}
+
+fn json_transforming_inner(vm: &mut Vm, this: JValue) -> R {
+    match payload(vm, this) {
+        Some(Native::JsonTransformingSerializer { inner }) => Ok(*inner),
+        _ => Err(npe(vm)),
+    }
+}
+
+/// `JsonTransformingSerializer.deserialize(decoder)` — the subclass rewrites
+/// the element, then the wrapped serializer decodes the result.
+fn json_transforming_deserialize(vm: &mut Vm, args: &[JValue]) -> R {
+    let inner = json_transforming_inner(vm, args[0])?;
+    let (element, module) = match payload(vm, args[1]) {
+        Some(Native::JsonDecoder {
+            element, module, ..
+        }) => (*element, *module),
+        _ => return Err(npe(vm)),
+    };
+    let element = inv_virt(
+        vm,
+        args[0],
+        "transformDeserialize",
+        "(Lkotlinx/serialization/json/JsonElement;)Lkotlinx/serialization/json/JsonElement;",
+        &[element],
+    )?;
+    run_serializer(vm, inner, element, module)
+}
+
+fn json_transforming_serialize(vm: &mut Vm, args: &[JValue]) -> R {
+    let inner = json_transforming_inner(vm, args[0])?;
+    let encoded = run_serializer_encode(vm, inner, args[2])?;
+    let node = alloc_json_node(vm, &encoded)?;
+    let node = inv_virt(
+        vm,
+        args[0],
+        "transformSerialize",
+        "(Lkotlinx/serialization/json/JsonElement;)Lkotlinx/serialization/json/JsonElement;",
+        &[node],
+    )?;
+    let value = match payload(vm, node) {
+        Some(Native::Json(value)) => value.clone(),
+        _ => return Err(npe(vm)),
+    };
+    encoder_set_value(vm, args[1], value)
+}
+
+fn json_transforming_identity(_vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(args[1])
+}
+
+fn json_transforming_descriptor(vm: &mut Vm, args: &[JValue]) -> R {
+    let inner = json_transforming_inner(vm, args[0])?;
+    inv_virt(
+        vm,
+        inner,
+        "getDescriptor",
+        "()Lkotlinx/serialization/descriptors/SerialDescriptor;",
+        &[],
+    )
+}
+
 /// `JsonObject$Companion.serializer()` / `JsonArray$Companion.serializer()`
 /// — the JsonElement serializer marker (decode/encode return the tree node).
 fn json_element_serializer_marker(vm: &mut Vm, _args: &[JValue]) -> R {
@@ -2592,11 +2661,14 @@ fn list_serializer(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 /// `BuiltinSerializersKt.MapSerializer(k, v)`.
-fn map_serializer(vm: &mut Vm, _args: &[JValue]) -> R {
+fn map_serializer(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(
         vm,
         "Lkotlinx/serialization/internal/LinkedHashMapSerializer;",
-        Native::Opaque,
+        Native::LinkedHashMapSerializer {
+            key: args[0],
+            value: args[1],
+        },
     )
 }
 
@@ -3765,7 +3837,12 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/serialization/BinaryFormat;", "getSerializersModule", "()Lkotlinx/serialization/modules/SerializersModule;", true, serializers_module_alloc),
     ne!("Lkotlinx/serialization/BinaryFormat;", "decodeFromByteArray", "(Lkotlinx/serialization/DeserializationStrategy;[B)Ljava/lang/Object;", true, binary_format_decode_bytes),
     ne!("Lkotlinx/serialization/BinaryFormat;", "encodeToByteArray", "(Lkotlinx/serialization/SerializationStrategy;Ljava/lang/Object;)[B", true, binary_format_encode_bytes),
-    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "<init>", "(Lkotlinx/serialization/KSerializer;)V", true, serializer_opaque_init),
+    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "<init>", "(Lkotlinx/serialization/KSerializer;)V", true, json_transforming_init),
+    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, json_transforming_deserialize),
+    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "serialize", "(Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V", true, json_transforming_serialize),
+    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "transformDeserialize", "(Lkotlinx/serialization/json/JsonElement;)Lkotlinx/serialization/json/JsonElement;", true, json_transforming_identity),
+    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "transformSerialize", "(Lkotlinx/serialization/json/JsonElement;)Lkotlinx/serialization/json/JsonElement;", true, json_transforming_identity),
+    ne!("Lkotlinx/serialization/json/JsonTransformingSerializer;", "getDescriptor", "()Lkotlinx/serialization/descriptors/SerialDescriptor;", true, json_transforming_descriptor),
     ne!("Lkotlinx/serialization/internal/PairSerializer;", "<init>", "(Lkotlinx/serialization/KSerializer;Lkotlinx/serialization/KSerializer;)V", true, tuple_serializer_init),
     ne!("Lkotlinx/serialization/internal/PairSerializer;", "deserialize", "(Lkotlinx/serialization/encoding/Decoder;)Ljava/lang/Object;", true, tuple_serializer_deserialize),
     ne!("Lkotlinx/serialization/internal/TripleSerializer;", "<init>", "(Lkotlinx/serialization/KSerializer;Lkotlinx/serialization/KSerializer;Lkotlinx/serialization/KSerializer;)V", true, tuple_serializer_init),

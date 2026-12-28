@@ -2,12 +2,13 @@
 
 use crate::vm::native::*;
 
-fn form_encode(value: &str) -> String {
+fn form_encode(value: &str, charset: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    for b in value.as_bytes() {
-        match *b {
+    for b in encode_bytes(value, charset) {
+        let b = b as u8;
+        match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(*b as char)
+                out.push(b as char)
             }
             b' ' => out.push('+'),
             _ => out.push_str(&format!("%{b:02X}")),
@@ -16,7 +17,7 @@ fn form_encode(value: &str) -> String {
     out
 }
 
-fn form_decode(value: &str) -> String {
+fn form_decode(value: &str, charset: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -43,31 +44,33 @@ fn form_decode(value: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let out: Vec<i8> = out.into_iter().map(|b: u8| b as i8).collect();
+    decode_bytes(&out, charset)
 }
 
 pub(crate) fn url_encoder_encode(vm: &mut Vm, args: &[JValue]) -> R {
-    // encode(String s, String charset): the charset is always UTF-8 here.
     let value = jstr(vm, args[0])?;
-    let encoded = form_encode(&value);
+    let charset = jstr(vm, args[1])?;
+    let encoded = form_encode(&value, &charset);
     Ok(new_str(vm, &encoded))
 }
 
 pub(crate) fn url_encoder_encode_default(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
-    let encoded = form_encode(&value);
+    let encoded = form_encode(&value, "UTF-8");
     Ok(new_str(vm, &encoded))
 }
 
 pub(crate) fn url_decoder_decode(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
-    let decoded = form_decode(&value);
+    let charset = jstr(vm, args[1])?;
+    let decoded = form_decode(&value, &charset);
     Ok(new_str(vm, &decoded))
 }
 
 pub(crate) fn url_decoder_decode_default(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
-    let decoded = form_decode(&value);
+    let decoded = form_decode(&value, "UTF-8");
     Ok(new_str(vm, &decoded))
 }
 
@@ -168,8 +171,8 @@ mod tests {
 
     #[test]
     fn form_encoding_round_trips_utf8() {
-        let encoded = form_encode("a b+c/你好");
+        let encoded = form_encode("a b+c/你好", "UTF-8");
         assert_eq!(encoded, "a+b%2Bc%2F%E4%BD%A0%E5%A5%BD");
-        assert_eq!(form_decode(&encoded), "a b+c/你好");
+        assert_eq!(form_decode(&encoded, "UTF-8"), "a b+c/你好");
     }
 }

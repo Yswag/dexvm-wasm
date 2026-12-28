@@ -527,7 +527,7 @@ pub(crate) fn jsoup_parse(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::Response { body, request, .. }) = payload(vm, args[0]) else {
         return Err(uoe(vm, "asJsoup: response body missing"));
     };
-    let text = String::from_utf8_lossy(body.as_deref().unwrap_or(b"")).into_owned();
+    let text = decode_html(body.as_deref().unwrap_or(b""), None);
     let doc = Document::from(text);
     let base = match payload(vm, *request) {
         Some(Native::Request { url, .. }) => Some(url.clone()),
@@ -755,6 +755,11 @@ pub(crate) fn element_attr(vm: &mut Vm, args: &[JValue]) -> R {
 /// trimmed first: some WordPress themes emit attributes like
 /// `src=" https://host/img.jpg"`, which real jsoup keeps verbatim and
 /// java.net.URL then mangles into a relative join.
+fn element_set_id(vm: &mut Vm, args: &[JValue]) -> R {
+    let key = new_str(vm, "id");
+    element_set_attr(vm, &[args[0], key, args[1]])
+}
+
 fn jsoup_abs_attr(doc: &JsoupDocRef, raw: &str) -> String {
     let raw = raw.trim();
     let Some(base) = doc.base.as_ref() else {
@@ -2420,6 +2425,13 @@ pub(crate) const JSOUP_TABLE: &[NativeEntry] = &[
         "()Ljava/lang/String;",
         true,
         element_id_attr
+    ),
+    ne!(
+        "Lorg/jsoup/nodes/Element;",
+        "id",
+        "(Ljava/lang/String;)Lorg/jsoup/nodes/Element;",
+        true,
+        element_set_id
     ),
     ne!(
         "Lorg/jsoup/nodes/Element;",

@@ -38,7 +38,11 @@ fn stream_bytes(vm: &Vm, v: JValue) -> Result<Vec<u8>, NatErr> {
 /// shim, so callers get the same Document object as the string overload.
 fn jsoup_parse_stream(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
     let bytes = stream_bytes(vm, args[0])?;
-    let html = String::from_utf8_lossy(&bytes).into_owned();
+    let charset = args.get(1).and_then(|&v| match vm.payload_of(v) {
+        Some(Native::Str(s)) => Some(s.clone()),
+        _ => None,
+    });
+    let html = dexvm::vm::native::decode_html(&bytes, charset.as_deref());
     // jsoup's signature is parse(InputStream, String charsetName, String baseUri).
     // The base URI is the third argument — using the charset here left
     // Document.location() empty, which some 1.6 sources build Referers from.

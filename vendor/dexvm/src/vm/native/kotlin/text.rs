@@ -252,13 +252,6 @@ fn match_groups(c: &fancy_regex::Captures<'_, String>) -> Vec<Option<(usize, usi
     for i in 0..c.len() {
         groups.push(c.get(i).map(|m| (m.start(), m.end())));
     }
-    // The VM path stores an extra pseudo group 0 (the whole match) before
-    // the real group 0; drop the duplicate so the list lines up with Kotlin
-    // `MatchResult.groupValues` (index 0 = whole match, then one entry per
-    // capturing group).
-    if groups.len() >= 2 && groups[0].is_some() && groups[1] == groups[0] {
-        groups.remove(1);
-    }
     groups
 }
 
@@ -2066,7 +2059,7 @@ fn ustrings_to_uint(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-fn radix_fmt(mut value: u32, radix: u32) -> String {
+fn radix_fmt(mut value: u64, radix: u64) -> String {
     if radix == 16 {
         return format!("{value:x}");
     }
@@ -2099,7 +2092,17 @@ fn ustrings_to_string_radix(vm: &mut Vm, args: &[JValue]) -> R {
     if !(2..=36).contains(&radix) {
         return Err(iae(vm, format!("radix {radix} was not in 2..36")));
     }
-    Ok(new_str(vm, &radix_fmt(value, radix as u32)))
+    Ok(new_str(vm, &radix_fmt(u64::from(value), radix as u64)))
+}
+
+/// `UStringsKt.toString-JSWoG40(long, int)` — ULong.toString(radix).
+fn ustrings_ulong_to_string_radix(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = long_of(vm, args[0]) as u64;
+    let radix = int_of(vm, args[1]);
+    if !(2..=36).contains(&radix) {
+        return Err(iae(vm, format!("radix {radix} was not in 2..36")));
+    }
+    Ok(new_str(vm, &radix_fmt(value, radix as u64)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2269,9 +2272,37 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/IndexedValue;", "getValue", "()Ljava/lang/Object;", true, indexed_value_get_value),
     ne!("Lkotlin/text/UStringsKt;", "toUInt", "(Ljava/lang/String;)I", false, ustrings_to_uint),
     ne!("Lkotlin/text/UStringsKt;", "toString-LxnNnR4", "(BI)Ljava/lang/String;", false, ustrings_to_string_radix),
+    ne!("Lkotlin/text/UStringsKt;", "toString-JSWoG40", "(JI)Ljava/lang/String;", false, ustrings_ulong_to_string_radix),
     ne!("Lkotlin/text/StringsKt;", "random", "(Ljava/lang/CharSequence;Lkotlin/random/Random;)C", false, stringskt_random),
 ];
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod match_groups_tests {
+    use super::*;
+
+    #[test]
+    fn ulong_radix_is_unsigned() {
+        assert_eq!(radix_fmt(u64::MAX, 36), "3w5e11264sgsf");
+        assert_eq!(radix_fmt(0, 36), "0");
+    }
+
+    #[test]
+    fn group_spanning_the_whole_match_is_kept() {
+        // The lookahead patterns run on fancy_regex's own engine, the rest on `regex`.
+        for (src, text, want) in [
+            (r"(\d+)", "12", vec![Some((0, 2)), Some((0, 2))]),
+            (r"(\d+)(?=x)", "12x", vec![Some((0, 2)), Some((0, 2))]),
+            (r"(\d+)(k)?", "12", vec![Some((0, 2)), Some((0, 2)), None]),
+            (r"(\d+)(k)?(?!z)", "12", vec![Some((0, 2)), Some((0, 2)), None]),
+        ] {
+            let re = Regex::new(src).unwrap();
+            let text = text.to_string();
+            let c = re.captures(&text).unwrap().unwrap();
+            assert_eq!(match_groups(&c), want, "{src}");
+        }
+    }
+}

@@ -3,6 +3,24 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.16
+
+### Fixes
+- **Regex groups**: a capturing group equal to the whole match was dropped, shifting every later group. `Regex("(\\d+)(k)?").find("12")` returned two `groupValues` instead of three; `all.webtoons` v1.6.9 failed on most detail pages with `IndexOutOfBoundsException: Index 2`.
+- **`JsonTransformingSerializer`**: only the constructor existed. It now keeps the wrapped serializer and implements `deserialize`, `serialize`, `getDescriptor` and the default transforms. `MapSerializer(k, v)` keeps its serializers too. Fixes `all.mangadex` v1.6.9.
+- **Charsets**: `Charset.forName`, `String(bytes, charset)`, `getBytes(charset)`, `InputStreamReader`, `URLEncoder` and `URLDecoder` support GBK, GB18030, Big5, Shift_JIS, EUC-KR and the other WHATWG legacy encodings (new dependency `encoding_rs`). `ResponseBody.string` follows the Content-Type charset, and `asJsoup` / `Jsoup.parse(InputStream)` the page's `<meta>` charset. Fixes `zh.zazhimi`.
+- **`HttpUrl.topPrivateDomain`** only removed `www.`; it now returns the registrable domain, or `null` for IP addresses and bare suffixes. It uses a short built-in list of two-level suffixes, not the full public suffix list. Fixes `zh.renta`, together with the missing `SuspendFunction` interface.
+
+### New APIs
+- `ULong.toString(radix)`, `Element.id(String)`, `WebSettings.setMixedContentMode`.
+
+### Known gaps
+- Sources that run pages in a `WebView` (`zh.bilimanga`, `zh.creativecomic`) are still unsupported.
+
+### Tests
+- Added `test/v0216.test.mjs` and fixtures `all.mangadex` v1.6.9, `all.webtoons` v1.6.9, `zh.renta` v1.6.0 and `zh.zazhimi` v1.6.4.
+- `test/run.mjs apks` matches regional tags (`zh-Hant`, `zh-Hans`) and reports APKs without a matching source as `SKIP`; it used to pass over them silently.
+
 ## v0.2.15
 
 ### `suspendCancellableCoroutine` network requests

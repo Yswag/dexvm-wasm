@@ -25,6 +25,21 @@ pub fn lazy_charset_ascii(vm: &mut Vm) -> JValue {
 // java.nio.charset.Charset
 // ---------------------------------------------------------------------------
 
+/// Multi-byte and windows-125x encodings; UTF-* and Latin-1 are handled apart.
+pub(crate) fn legacy_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+    let name = name.trim().to_ascii_lowercase();
+    let label = match name.as_str() {
+        "cp936" | "ms936" => "gbk",
+        "ms950" | "cp950" => "big5",
+        "ms932" | "cp932" => "shift_jis",
+        other => other,
+    };
+    encoding_rs::Encoding::for_label(label.as_bytes())
+        .filter(|e| !e.name().starts_with("UTF-") && *e != encoding_rs::REPLACEMENT)
+        // for_label maps ASCII and Latin-1 onto windows-1252.
+        .filter(|e| *e != encoding_rs::WINDOWS_1252 || label.contains("1252"))
+}
+
 pub(crate) fn normalize_charset(name: &str) -> Option<String> {
     let up = name.trim().to_uppercase();
     let n = match up.as_str() {
@@ -40,7 +55,11 @@ pub(crate) fn normalize_charset(name: &str) -> Option<String> {
             if up.contains("8859") || up.starts_with("LATIN") {
                 "ISO-8859-1"
             } else {
-                return None;
+                return legacy_encoding(&up).map(|e| {
+                    // Java keeps GB2312 distinct; WHATWG folds it into GBK.
+                    let java = if up == "GB2312" { "GB2312" } else { e.name() };
+                    java.to_string()
+                });
             }
         }
     };

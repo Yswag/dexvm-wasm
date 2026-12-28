@@ -2793,6 +2793,8 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     #[cfg(feature = "kotlin")]
     shim!("Lkotlin/jvm/functions/Function5;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
     #[cfg(feature = "kotlin")]
+    shim!("Lkotlin/coroutines/jvm/internal/SuspendFunction;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
+    #[cfg(feature = "kotlin")]
     shim!("Lkotlin/jvm/functions/Function6;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
     #[cfg(feature = "kotlin")]
     shim!("Lkotlin/jvm/functions/Function7;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
@@ -4341,7 +4343,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlinx/serialization/json/JsonTransformingSerializer;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Lkotlinx/serialization/KSerializer;"],
         0
     ),
     #[cfg(feature = "tachiyomi")]

@@ -3058,6 +3058,13 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
     ),
     ne!(
         "Landroid/webkit/WebSettings;",
+        "setMixedContentMode",
+        "(I)V",
+        true,
+        ui_noop
+    ),
+    ne!(
+        "Landroid/webkit/WebSettings;",
         "setUserAgentString",
         "(Ljava/lang/String;)V",
         true,

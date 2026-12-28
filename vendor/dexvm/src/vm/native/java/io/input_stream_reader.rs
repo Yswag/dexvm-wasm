@@ -10,6 +10,8 @@ fn input_stream_reader_init(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let text = if charset.eq_ignore_ascii_case("UTF-8") || charset.eq_ignore_ascii_case("UTF8") {
         String::from_utf8_lossy(&bytes).into_owned()
+    } else if let Some(e) = legacy_encoding(&charset) {
+        e.decode_without_bom_handling(&bytes).0.into_owned()
     } else {
         bytes.into_iter().map(char::from).collect()
     };

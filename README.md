@@ -215,6 +215,7 @@ it. This is how a host-side WebView challenge can hand cookies back to the VM.
 | `zip` default-features off, `["deflate"]` | drops zstd/bzip2 |
 | `raqote` default-features off | drops text/font-kit |
 | add `image-webp` | WebP pixels for `BitmapFactory` (image descrambling) |
+| add `encoding_rs` | GBK, Big5, Shift_JIS and other legacy charsets |
 
 In addition to the `Cargo.toml` patch, `vendor/dexvm/` carries targeted VM and
 shim fixes needed by ext-lib 1.6 sources (every edit site is marked `// wasm:`):

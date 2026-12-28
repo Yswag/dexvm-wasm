@@ -353,7 +353,10 @@ async function modeFlows(apks, { img = true, dir = FIXTURES, langs = null } = {}
     try {
       const opened = await openApk(vm, p);
       const sources = vm.call('sources', { handle: opened.handle });
-      const picked = langs ? sources.filter((s) => langs.includes(s.lang)) : (!process.env.DEXVM_ALL_LANGS && sources.length > 3 ? [sources.find((s) => s.lang === 'en') || sources[0]].filter(Boolean) : sources);
+      const picked = langs ? sources.filter((s) => langs.includes(s.lang) || langs.includes(s.lang.split('-')[0])) : (!process.env.DEXVM_ALL_LANGS && sources.length > 3 ? [sources.find((s) => s.lang === 'en') || sources[0]].filter(Boolean) : sources);
+      if (!picked.length) {
+        console.log(`SKIP no source for these langs (has: ${sources.map((s) => s.lang).join(',')})`);
+      }
       let trapped = false;
       for (const s of picked) {
         const row = await runSource(vm, opened.handle, s, { img });

@@ -232,6 +232,28 @@ pub fn global_native_entries() -> Vec<&'static NativeEntry> {
 }
 
 /// Number of globally registered natives (introspection / tests).
+/// Decodes an HTML document the way jsoup does: the explicit charset, else the
+/// one declared in a `<meta>` tag near the top, else UTF-8.
+pub fn decode_html(bytes: &[u8], charset: Option<&str>) -> String {
+    let encoding = match charset {
+        Some(name) => legacy_encoding(name),
+        None => {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(5120)]).to_lowercase();
+            head.split("<meta")
+                .skip(1)
+                .filter_map(|tag| tag.split('>').next()?.split_once("charset="))
+                .map(|(_, v)| v.trim_start_matches(['"', '\'', ' ']))
+                .filter_map(|v| v.split(['"', '\'', ' ', ';', '/']).next())
+                .next()
+                .and_then(legacy_encoding)
+        }
+    };
+    match encoding {
+        Some(e) => e.decode_without_bom_handling(bytes).0.into_owned(),
+        None => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 pub fn global_count() -> usize {
     global_native_entries().len()
 }

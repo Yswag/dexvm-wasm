@@ -905,6 +905,10 @@ pub enum Native {
         values: Vec<JValue>,
         names: Vec<String>,
     },
+    /// kotlinx.serialization JsonTransformingSerializer(tSerializer).
+    JsonTransformingSerializer {
+        inner: JValue,
+    },
     /// kotlinx.serialization ArrayListSerializer(elementSerializer).
     ArrayListSerializer {
         child: JValue,
@@ -1210,6 +1214,7 @@ impl Native {
                 }
             }
             Native::ArrayListSerializer { child } => push(Some(child), out),
+            Native::JsonTransformingSerializer { inner } => push(Some(inner), out),
             Native::ReferenceArraySerializer { class, child } => {
                 push(Some(class), out);
                 push(Some(child), out);

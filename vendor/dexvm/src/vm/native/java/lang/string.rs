@@ -108,6 +108,9 @@ pub(crate) fn decode_bytes(bs: &[i8], charset: &str) -> String {
             .collect()
     } else {
         let bytes: Vec<u8> = bs.iter().map(|&b| b as u8).collect();
+        if let Some(e) = legacy_encoding(charset) {
+            return e.decode_without_bom_handling(&bytes).0.into_owned();
+        }
         String::from_utf8_lossy(&bytes).to_string()
     }
 }
@@ -118,6 +121,19 @@ pub(crate) fn encode_bytes(s: &str, charset: &str) -> Vec<i8> {
         s.chars()
             .map(|c| ((c as u32).min(0xFF) as u8) as i8)
             .collect()
+    } else if let Some(e) = legacy_encoding(charset) {
+        // Unmappable characters become '?', as in Java.
+        let mut out = Vec::with_capacity(s.len());
+        for c in s.chars() {
+            let mut buf = [0u8; 4];
+            let (bytes, _, failed) = e.encode(c.encode_utf8(&mut buf));
+            if failed {
+                out.push(b'?' as i8);
+            } else {
+                out.extend(bytes.iter().map(|&b| b as i8));
+            }
+        }
+        out
     } else {
         s.as_bytes().iter().map(|&b| b as i8).collect()
     }
@@ -1012,3 +1028,32 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         string_format
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_charsets_round_trip() {
+        let gbk = encode_bytes("漫画a", "GBK");
+        assert_eq!(gbk, [0xC2u8, 0xFE, 0xBB, 0xAD, b'a'].map(|b| b as i8));
+        assert_eq!(decode_bytes(&gbk, "gb2312"), "漫画a");
+        assert_eq!(decode_bytes(&encode_bytes("漫畫", "Big5"), "Big5"), "漫畫");
+        assert_eq!(encode_bytes("\u{1F600}", "GBK"), [b'?' as i8]);
+        assert_eq!(encode_bytes("漫", "UTF-8").len(), 3);
+        assert_eq!(normalize_charset("GBK").as_deref(), Some("GBK"));
+        assert_eq!(normalize_charset("US-ASCII").as_deref(), Some("US-ASCII"));
+        assert_eq!(normalize_charset("nope"), None);
+    }
+
+    #[test]
+    fn html_charset_comes_from_meta() {
+        let body: Vec<u8> = encode_bytes("<meta charset=\"gbk\"><p>漫画", "GBK")
+            .into_iter()
+            .map(|b| b as u8)
+            .collect();
+        assert!(decode_html(&body, None).ends_with("漫画"));
+        assert!(decode_html("<meta charset=utf-8>漫画".as_bytes(), None).ends_with("漫画"));
+        assert_eq!(decode_body(&[0xC2, 0xFE], Some("text/html; charset=GBK")), "漫");
+    }
+}
