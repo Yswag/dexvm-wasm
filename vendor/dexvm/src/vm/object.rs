@@ -305,7 +305,7 @@ pub enum Native {
         locked: bool,
     },
     /// kotlinx.coroutines Semaphore state (synchronous cooperative VM).
-    Semaphore {
+    KotlinxSemaphore {
         permits: i32,
         max: i32,
     },
@@ -1141,7 +1141,7 @@ impl Native {
             Native::Array(ArrayData::Obj(v)) => push_all(v, out),
             Native::Base64(_) => {}
             Native::Comparator { selectors, .. } => push_all(selectors, out),
-            Native::Semaphore { .. } => {}
+            Native::KotlinxSemaphore { .. } => {}
             // ProtoDecoder holds no JValue references (only wire data).
             Native::ProtoDecoder { .. } => {}
             Native::Throwable { cause, .. } => push(Some(cause), out),

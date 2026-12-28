@@ -102,14 +102,14 @@ pub(crate) fn semaphore_default(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(
         vm,
         "Lkotlinx/coroutines/sync/Semaphore;",
-        Native::Semaphore {
+        Native::KotlinxSemaphore {
             permits: permits - acquired,
             max: permits,
         },
     )
 }
 pub(crate) fn semaphore_acquire(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::Semaphore { permits, .. }) = payload_mut(vm, args[0]) else {
+    let Some(Native::KotlinxSemaphore { permits, .. }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     if *permits > 0 {
@@ -122,7 +122,7 @@ pub(crate) fn semaphore_release(vm: &mut Vm, args: &[JValue]) -> R {
     if count < 0 {
         return Err(iae(vm, "Semaphore release count must be non-negative"));
     }
-    let Some(Native::Semaphore { permits, max }) = payload_mut(vm, args[0]) else {
+    let Some(Native::KotlinxSemaphore { permits, max }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     *permits = (*permits).saturating_add(count).min(*max);
@@ -130,7 +130,7 @@ pub(crate) fn semaphore_release(vm: &mut Vm, args: &[JValue]) -> R {
 }
 pub(crate) fn semaphore_available(vm: &mut Vm, args: &[JValue]) -> R {
     match payload(vm, args[0]) {
-        Some(Native::Semaphore { permits, .. }) => Ok(JValue::Int(*permits)),
+        Some(Native::KotlinxSemaphore { permits, .. }) => Ok(JValue::Int(*permits)),
         _ => Err(npe(vm)),
     }
 }
