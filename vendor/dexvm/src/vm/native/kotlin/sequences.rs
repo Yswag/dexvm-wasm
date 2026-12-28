@@ -26,7 +26,8 @@ fn lazy_op(vm: &mut Vm, upstream: JValue, op: SeqOp) -> R {
 /// Pull-based iterator over a (possibly lazy) Sequence payload. Each
 /// consumption creates a fresh cursor, so a lazy sequence can be iterated
 /// repeatedly.
-enum SeqIter {
+#[derive(Debug, Clone)]
+pub(crate) enum SeqIter {
     Items {
         items: Vec<JValue>,
         idx: usize,
@@ -81,6 +82,44 @@ enum SeqIter {
 }
 
 impl SeqIter {
+    /// Object ids stored in the cursor, for GC/tracing.
+    pub(crate) fn collect_object_ids(&self, out: &mut Vec<u32>) {
+        let mut vals = Vec::new();
+        self.collect_values(&mut vals);
+        for v in vals {
+            if let JValue::Obj(id) = v {
+                out.push(id);
+            }
+        }
+    }
+
+    /// Every JValue stored in the cursor, for GC/tracing.
+    fn collect_values(&self, out: &mut Vec<JValue>) {
+        match self {
+            SeqIter::Items { items, .. } => out.extend(items.iter().copied()),
+            SeqIter::Seed { current, next, .. } => {
+                out.push(*current);
+                out.push(*next);
+            }
+            SeqIter::Generator { next, .. } => out.push(*next),
+            SeqIter::Map { up, f }
+            | SeqIter::MapIndexed { up, f, .. }
+            | SeqIter::MapNotNull { up, f }
+            | SeqIter::Filter { up, f }
+            | SeqIter::FilterNot { up, f } => {
+                up.collect_values(out);
+                out.push(*f);
+            }
+            SeqIter::FilterNotNull { up }
+            | SeqIter::Take { up, .. }
+            | SeqIter::Drop { up, .. } => up.collect_values(out),
+            SeqIter::TakeWhile { up, f, .. } => {
+                up.collect_values(out);
+                out.push(*f);
+            }
+        }
+    }
+
     fn next(&mut self, vm: &mut Vm) -> Result<Option<JValue>, NatErr> {
         match self {
             SeqIter::Items { items, idx } => {
@@ -655,18 +694,71 @@ fn sequence_generate(vm: &mut Vm, args: &[JValue]) -> R {
     lazy_seq(vm, SeqSource::Generator { next })
 }
 
-// wasm: `Sequence.iterator()` — iterate over sequence items (used by `for (x in seq)`).
+// wasm: `Sequence.iterator()` — a lazy cursor; only `next()` pulls from the
+// sequence, so infinite `generateSequence` sources work with first/take/any.
 fn sequence_iterator(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = seq_to_vec(vm, args[0])?;
-    let list = list_alloc(vm, items)?;
+    let iter = make_seq_iter(vm, args[0])?;
     alloc(
         vm,
         "Ljava/util/Iterator;",
-        Native::Iter(IterKind::List {
-            list: list.as_obj(),
-            idx: 0,
-        }),
+        Native::SeqIter {
+            iter: Box::new(iter),
+            peeked: None,
+        },
     )
+}
+
+pub(crate) fn seq_guest_has_next(vm: &mut Vm, obj: JValue) -> Result<bool, NatErr> {
+    let id = obj.as_obj();
+    let Some(mut native) = vm.arena.objects.get_mut(id as usize).and_then(|o| o.native.take()) else {
+        return Err(npe(vm));
+    };
+    let result = match &mut native {
+        Native::SeqIter { iter, peeked } => {
+            if peeked.is_none() {
+                match iter.next(vm) {
+                    Ok(value) => *peeked = Some(value),
+                    Err(e) => {
+                        vm.arena.objects[id as usize].native = Some(native);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(peeked.as_ref().is_some_and(|p| p.is_some()))
+        }
+        _ => Err(npe(vm)),
+    };
+    vm.arena.objects[id as usize].native = Some(native);
+    result
+}
+
+pub(crate) fn seq_guest_next(vm: &mut Vm, obj: JValue) -> Result<JValue, NatErr> {
+    let id = obj.as_obj();
+    // Take the cursor out so guest callbacks can re-enter the VM.
+    let Some(mut native) = vm.arena.objects.get_mut(id as usize).and_then(|o| o.native.take()) else {
+        return Err(npe(vm));
+    };
+    let result = match &mut native {
+        Native::SeqIter { iter, peeked } => {
+            let next = match peeked.take() {
+                Some(value) => Some(value),
+                None => match iter.next(vm) {
+                    Ok(value) => Some(value),
+                    Err(e) => {
+                        vm.arena.objects[id as usize].native = Some(native);
+                        return Err(e);
+                    }
+                },
+            };
+            match next {
+                Some(Some(value)) => Ok(value),
+                _ => Err(no_such_elem(vm)),
+            }
+        }
+        _ => Err(npe(vm)),
+    };
+    vm.arena.objects[id as usize].native = Some(native);
+    result
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[

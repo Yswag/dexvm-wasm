@@ -308,6 +308,11 @@ pub enum Native {
     Set(Vec<JValue>),
     /// Iterators.
     Iter(IterKind),
+    #[cfg(feature = "kotlin")]
+    SeqIter {
+        iter: Box<crate::vm::native::kotlin::SeqIter>,
+        peeked: Option<Option<JValue>>,
+    },
     /// java.util.Map.Entry.
     MapEntry {
         map: u32,
@@ -1180,6 +1185,13 @@ impl Native {
                 for (k, val) in v {
                     push(Some(k), out);
                     push(Some(val), out);
+                }
+            }
+            #[cfg(feature = "kotlin")]
+            Native::SeqIter { iter, peeked } => {
+                iter.collect_object_ids(out);
+                if let Some(Some(JValue::Obj(id))) = peeked {
+                    out.push(*id);
                 }
             }
             Native::Iter(k) => match k {

@@ -30,6 +30,7 @@ pub(crate) use lazy::{
 pub(crate) use ranges::TABLE as RANGES_TABLE;
 pub(crate) use result::TABLE as RESULT_TABLE;
 pub(crate) use sequences::TABLE as SEQUENCES_TABLE;
+pub(crate) use sequences::{seq_guest_has_next, seq_guest_next, SeqIter};
 pub(crate) use statics::{
     clock_system_instance as lazy_clock_system_instance,
     duration_companion as lazy_duration_companion, duration_unit_days as lazy_duration_unit_days,

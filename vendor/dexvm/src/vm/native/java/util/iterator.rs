@@ -3,6 +3,9 @@
 use crate::vm::native::*;
 
 pub(crate) fn iter_has_next(vm: &mut Vm, args: &[JValue]) -> R {
+    if matches!(payload(vm, args[0]), Some(Native::SeqIter { .. })) {
+        return Ok(JValue::Int(i32::from(seq_guest_has_next(vm, args[0])?)));
+    }
     let Some(Native::Iter(k)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -39,6 +42,9 @@ pub(crate) fn iter_has_next(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn iter_next(vm: &mut Vm, args: &[JValue]) -> R {
+    if matches!(payload(vm, args[0]), Some(Native::SeqIter { .. })) {
+        return seq_guest_next(vm, args[0]);
+    }
     let k = match payload(vm, args[0]) {
         Some(Native::Iter(k)) => k.clone(),
         _ => return Err(npe(vm)),
