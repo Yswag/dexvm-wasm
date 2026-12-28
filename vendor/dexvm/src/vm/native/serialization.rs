@@ -4034,6 +4034,15 @@ fn json_primitive_double(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
+/// `JsonElementKt.getDoubleOrNull(primitive)`.
+fn json_primitive_double_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    let v = json_primitive_value(vm, args)?;
+    match json_number_to_f64(&v, true) {
+        Some(n) => boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(n)),
+        None => Ok(JValue::Null),
+    }
+}
+
 /// `JsonElementKt.getBoolean(primitive)`.
 fn json_primitive_bool(vm: &mut Vm, args: &[JValue]) -> R {
     let v = json_primitive_value(vm, args)?;
@@ -4647,6 +4656,7 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "getFloat", "(Lkotlinx/serialization/json/JsonPrimitive;)F", false, json_primitive_float),
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "getFloatOrNull", "(Lkotlinx/serialization/json/JsonPrimitive;)Ljava/lang/Float;", false, json_primitive_float_or_null),
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "getDouble", "(Lkotlinx/serialization/json/JsonPrimitive;)D", false, json_primitive_double),
+    ne!("Lkotlinx/serialization/json/JsonElementKt;", "getDoubleOrNull", "(Lkotlinx/serialization/json/JsonPrimitive;)Ljava/lang/Double;", false, json_primitive_double_or_null),
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "getBoolean", "(Lkotlinx/serialization/json/JsonPrimitive;)Z", false, json_primitive_bool),
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "getBooleanOrNull", "(Lkotlinx/serialization/json/JsonPrimitive;)Ljava/lang/Boolean;", false, json_primitive_bool_or_null),
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "JsonPrimitive", "(Ljava/lang/Boolean;)Lkotlinx/serialization/json/JsonPrimitive;", false, json_primitive_of_bool),
