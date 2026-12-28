@@ -2517,6 +2517,13 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!("Lkotlinx/serialization/descriptors/PolymorphicKind;", Some("Lkotlinx/serialization/descriptors/SerialKind;"), &[], ACC_ABSTRACT),
     #[cfg(feature = "tachiyomi")]
     shim!(
+        "Lkotlinx/serialization/internal/NullableSerializer;",
+        Some("Ljava/lang/Object;"),
+        &["Lkotlinx/serialization/KSerializer;"],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
         "Lkotlinx/serialization/internal/GeneratedSerializer;",
         None,
         &["Lkotlinx/serialization/KSerializer;"],
