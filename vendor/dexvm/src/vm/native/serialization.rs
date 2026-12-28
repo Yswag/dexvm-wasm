@@ -1985,7 +1985,7 @@ pub(crate) fn dec_decode_int_element(vm: &mut Vm, args: &[JValue]) -> R {
     let parsed = match &v {
         JsonVal::Int(i) => i32::try_from(*i).ok(),
         JsonVal::Double(_) => json_number_to_i32(&v, false),
-        JsonVal::Str(_) if lenient => json_number_to_i32(&v, true),
+        JsonVal::Str(_) => json_number_to_i32(&v, true),
         _ => None,
     };
     match parsed {
@@ -2006,7 +2006,7 @@ pub(crate) fn dec_decode_long_element(vm: &mut Vm, args: &[JValue]) -> R {
     }
     let parsed = match &v {
         JsonVal::Int(_) | JsonVal::Double(_) => json_number_to_i64(&v, false),
-        JsonVal::Str(_) if lenient => json_number_to_i64(&v, true),
+        JsonVal::Str(_) => json_number_to_i64(&v, true),
         _ => None,
     };
     match parsed {
@@ -2027,7 +2027,7 @@ pub(crate) fn dec_decode_bool_element(vm: &mut Vm, args: &[JValue]) -> R {
     }
     let parsed = match &v {
         JsonVal::Bool(b) => Some(*b),
-        JsonVal::Str(_) if lenient => json_bool_value(&v, true),
+        JsonVal::Str(_) => json_bool_value(&v, true),
         _ => None,
     };
     match parsed {
@@ -2048,7 +2048,7 @@ pub(crate) fn dec_decode_float_element(vm: &mut Vm, args: &[JValue]) -> R {
     }
     let parsed = match &v {
         JsonVal::Int(_) | JsonVal::Double(_) => json_number_to_f32(&v, false),
-        JsonVal::Str(_) if lenient => json_number_to_f32(&v, true),
+        JsonVal::Str(_) => json_number_to_f32(&v, true),
         _ => None,
     };
     match parsed {
@@ -2066,7 +2066,7 @@ pub(crate) fn dec_decode_double_element(vm: &mut Vm, args: &[JValue]) -> R {
     let v = member_primitive(vm, args)?;
     let parsed = match &v {
         JsonVal::Int(_) | JsonVal::Double(_) => json_number_to_f64(&v, false),
-        JsonVal::Str(_) if lenient => json_number_to_f64(&v, true),
+        JsonVal::Str(_) => json_number_to_f64(&v, true),
         _ => None,
     };
     match parsed {
