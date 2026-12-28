@@ -197,6 +197,64 @@ fn keiyoushi_duration_equals(vm: &mut Vm, args: &[JValue]) -> R {
         long_of(vm, args[0]) == long_of(vm, args[1]),
     )))
 }
+fn duration_plus(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Long(
+        long_of(vm, args[0]).saturating_add(long_of(vm, args[1])),
+    ))
+}
+fn duration_is_positive(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Int(i32::from(long_of(vm, args[0]) > 0)))
+}
+fn duration_negate(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Long(long_of(vm, args[0]).saturating_neg()))
+}
+fn duration_times_int(vm: &mut Vm, args: &[JValue]) -> R {
+    let factor = i64::from(int_of(vm, args[1]));
+    Ok(JValue::Long(long_of(vm, args[0]).saturating_mul(factor)))
+}
+fn kotlin_instant_plus(vm: &mut Vm, args: &[JValue]) -> R {
+    let base = instant_millis(vm, args[0]).ok_or_else(|| npe(vm))?;
+    let millis = base.saturating_add(long_of(vm, args[1]));
+    alloc(vm, "Lkotlin/time/Instant;", Native::EpochMillis(millis))
+}
+
+// TimeSource.Monotonic: a mark is the reading in milliseconds, the same unit as
+// a raw Duration, so mark arithmetic is plain Duration arithmetic.
+fn monotonic_millis() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64
+}
+/// A mark passed raw to the static `-impl` forms or boxed as the receiver.
+fn time_mark_of(vm: &Vm, mark: JValue) -> i64 {
+    match payload(vm, mark) {
+        Some(Native::Duration(raw)) => *raw,
+        _ => long_of(vm, mark),
+    }
+}
+fn time_mark_now(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Long(monotonic_millis()))
+}
+fn time_mark_elapsed(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Long(monotonic_millis() - time_mark_of(vm, args[0])))
+}
+fn time_mark_has_passed(vm: &mut Vm, args: &[JValue]) -> R {
+    let passed = monotonic_millis() >= time_mark_of(vm, args[0]);
+    Ok(JValue::Int(i32::from(passed)))
+}
+fn time_mark_has_not_passed(vm: &mut Vm, args: &[JValue]) -> R {
+    let pending = monotonic_millis() < time_mark_of(vm, args[0]);
+    Ok(JValue::Int(i32::from(pending)))
+}
+fn time_mark_box(vm: &mut Vm, args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;",
+        Native::Duration(long_of(vm, args[0])),
+    )
+}
 fn duration_box(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(
         vm,
@@ -283,6 +341,24 @@ fn duration_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/time/TimeSource$Monotonic;", "markNow-z9LOYto", "()J", true, time_mark_now),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "elapsedNow-UwyO8pc", "(J)J", false, time_mark_elapsed),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "elapsedNow-UwyO8pc", "()J", true, time_mark_elapsed),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "plus-LRDsOJo", "(JJ)J", false, duration_plus),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "minus-6eNON_k", "(JJ)J", false, keiyoushi_duration_minus),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "compareTo-6eNON_k", "(JJ)I", false, keiyoushi_duration_compare),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "hasPassedNow-impl", "(J)Z", false, time_mark_has_passed),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "hasPassedNow", "()Z", true, time_mark_has_passed),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "hasNotPassedNow-impl", "(J)Z", false, time_mark_has_not_passed),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "hasNotPassedNow", "()Z", true, time_mark_has_not_passed),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "box-impl", "(J)Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", false, time_mark_box),
+    ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "unbox-impl", "()J", true, duration_unbox),
+    ne!("Lkotlin/time/TimeMark;", "elapsedNow-UwyO8pc", "()J", true, time_mark_elapsed),
+    ne!("Lkotlin/time/TimeMark;", "hasNotPassedNow", "()Z", true, time_mark_has_not_passed),
+    ne!("Lkotlin/time/Duration;", "isPositive-impl", "(J)Z", false, duration_is_positive),
+    ne!("Lkotlin/time/Duration;", "unaryMinus-UwyO8pc", "(J)J", false, duration_negate),
+    ne!("Lkotlin/time/Duration;", "times-UwyO8pc", "(JI)J", false, duration_times_int),
+    ne!("Lkotlin/time/Instant;", "plus-LRDsOJo", "(J)Lkotlin/time/Instant;", true, kotlin_instant_plus),
     ne!("Lkotlin/time/Instant$Companion;", "fromEpochMilliseconds", "(J)Lkotlin/time/Instant;", true, kotlin_instant_from_epoch_millis),
     ne!("Lkotlin/time/Instant$Companion;", "fromEpochSeconds$default", "(Lkotlin/time/Instant$Companion;JJILjava/lang/Object;)Lkotlin/time/Instant;", false, kotlin_instant_from_epoch_seconds_default),
     ne!(

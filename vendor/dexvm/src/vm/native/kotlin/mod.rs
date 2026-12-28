@@ -39,12 +39,16 @@ pub(crate) use statics::{
     duration_unit_minutes as lazy_duration_unit_minutes,
     duration_unit_nanos as lazy_duration_unit_nanos,
     duration_unit_seconds as lazy_duration_unit_seconds, global_scope as lazy_global_scope,
-    result_companion as lazy_result_companion, unit_instance as lazy_unit_instance,
+    result_companion as lazy_result_companion,
+    time_source_monotonic as lazy_time_source_monotonic, unit_instance as lazy_unit_instance,
 };
 pub(crate) use support::opaque_inst;
 pub(crate) use support::{lazy_base64_default, lazy_uuid_companion};
 pub(crate) use support::lazy_random_default;
-pub(crate) use support::lazy_string_companion_object;
+pub(crate) use support::{
+    lazy_double_companion_object, lazy_float_companion_object, lazy_int_companion_object,
+    lazy_string_companion_object,
+};
 pub(crate) use support::TABLE as SUPPORT_TABLE;
 pub(crate) use text::*;
 pub(crate) use time::lazy_instant_companion;

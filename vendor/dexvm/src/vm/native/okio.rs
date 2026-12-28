@@ -428,6 +428,25 @@ fn okio_buffer_write_byte_string(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(args[0])
 }
 
+/// `Buffer.write(source, byteCount)` moves the bytes out of `source`.
+fn okio_buffer_write_buffer(vm: &mut Vm, args: &[JValue]) -> R {
+    let count = long_of(vm, args[2]).max(0) as usize;
+    let moved = match payload_mut(vm, args[1]) {
+        Some(Native::OkioBuf { bytes, pos }) if bytes.len() - *pos >= count => {
+            let moved = bytes[*pos..*pos + count].to_vec();
+            *pos += count;
+            moved
+        }
+        Some(Native::OkioBuf { .. }) => return Err(iae(vm, "size < byteCount")),
+        _ => return Err(npe(vm)),
+    };
+    match payload_mut(vm, args[0]) {
+        Some(Native::OkioBuf { bytes, .. }) => bytes.extend_from_slice(&moved),
+        _ => return Err(npe(vm)),
+    }
+    Ok(JValue::Null)
+}
+
 fn byte_string_decode_hex(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[1])?;
     let digits: Option<Vec<u8>> = s
@@ -925,6 +944,7 @@ pub(crate) const OKIO_TABLE: &[NativeEntry] = &[
     ne!("Lokio/BufferedSource;", "inputStream", "()Ljava/io/InputStream;", true, okio_input_stream),
     ne!("Lokio/BufferedSource;", "read", "(Lokio/Buffer;J)J", true, okio_forwarding_source_read),
     ne!("Lokio/Buffer;", "write", "(Lokio/ByteString;)Lokio/Buffer;", true, okio_buffer_write_byte_string),
+    ne!("Lokio/Buffer;", "write", "(Lokio/Buffer;J)V", true, okio_buffer_write_buffer),
     ne!("Lokio/ByteString$Companion;", "decodeHex", "(Ljava/lang/String;)Lokio/ByteString;", true, byte_string_decode_hex),
     ne!(
         "Lokio/ByteString$Companion;",

@@ -3236,6 +3236,17 @@ fn json_array_is_empty(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 /// `JsonObject.entrySet()` — a Set of Map.Entry backed by a HashMap.
+fn json_object_key_set(vm: &mut Vm, args: &[JValue]) -> R {
+    let keys: Vec<String> = match payload(vm, args[0]) {
+        Some(Native::Json(JsonVal::Object(entries))) => {
+            entries.iter().map(|(k, _)| k.clone()).collect()
+        }
+        _ => return Err(npe(vm)),
+    };
+    let keys = keys.iter().map(|k| new_str(vm, k)).collect();
+    alloc(vm, "Ljava/util/LinkedHashSet;", Native::Set(keys))
+}
+
 fn json_object_entry_set(vm: &mut Vm, args: &[JValue]) -> R {
     let entries = match payload(vm, args[0]) {
         Some(Native::Json(JsonVal::Object(entries))) => entries.clone(),
@@ -3460,6 +3471,7 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "JsonPrimitive", "(Ljava/lang/String;)Lkotlinx/serialization/json/JsonPrimitive;", false, json_primitive_string),
     ne!("Lkotlinx/serialization/json/JsonElementKt;", "getContentOrNull", "(Lkotlinx/serialization/json/JsonPrimitive;)Ljava/lang/String;", false, json_content_or_null),
     ne!("Lkotlinx/serialization/json/JsonPrimitive;", "isString", "()Z", true, json_primitive_is_string),
+    ne!("Lkotlinx/serialization/json/JsonObject;", "keySet", "()Ljava/util/Set;", true, json_object_key_set),
     ne!("Lkotlinx/serialization/json/JsonArray;", "<init>", "(Ljava/util/List;)V", true, json_array_init),
     ne!("Lkotlinx/serialization/json/JsonArray;", "get", "(I)Lkotlinx/serialization/json/JsonElement;", true, json_array_get),
     ne!("Lkotlinx/serialization/json/JsonArray;", "get", "(I)Ljava/lang/Object;", true, json_array_get),

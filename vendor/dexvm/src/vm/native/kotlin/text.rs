@@ -405,6 +405,29 @@ fn stringskt_remove_surrounding(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, stripped))
 }
 
+fn stringskt_remove_surrounding_pair(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = jstr(vm, args[0])?;
+    let prefix = charseq_of(vm, args[1])?;
+    let suffix = charseq_of(vm, args[2])?;
+    let stripped = value
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix(&suffix))
+        .unwrap_or(&value);
+    Ok(new_str(vm, stripped))
+}
+
+fn stringskt_single(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = charseq_of(vm, args[0])?;
+    match u16len(&s) {
+        1 => Ok(JValue::Int(i32::from(char_at(&s, 0).unwrap_or(0)))),
+        0 => Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/util/NoSuchElementException;",
+            "Char sequence is empty.".to_string(),
+        ))),
+        _ => Err(iae(vm, "Char sequence has more than one element.")),
+    }
+}
+
 fn stringskt_contains(vm: &mut Vm, args: &[JValue]) -> R {
     let haystack = charseq_of(vm, args[0])?;
     let needle = charseq_of(vm, args[1])?;
@@ -2143,6 +2166,8 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/text/StringsKt;", "trim", "(Ljava/lang/String;[C)Ljava/lang/String;", false, stringskt_trim_chars),
     ne!("Lkotlin/text/StringsKt;", "trimEnd", "(Ljava/lang/String;[C)Ljava/lang/String;", false, stringskt_trim_end_chars),
     ne!("Lkotlin/text/StringsKt;", "removeSurrounding", "(Ljava/lang/String;Ljava/lang/CharSequence;)Ljava/lang/String;", false, stringskt_remove_surrounding),
+    ne!("Lkotlin/text/StringsKt;", "removeSurrounding", "(Ljava/lang/String;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;", false, stringskt_remove_surrounding_pair),
+    ne!("Lkotlin/text/StringsKt;", "single", "(Ljava/lang/CharSequence;)C", false, stringskt_single),
     ne!("Lkotlin/text/StringsKt;", "contains", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Z)Z", false, stringskt_contains),
     ne!("Lkotlin/text/StringsKt;", "startsWith", "(Ljava/lang/String;Ljava/lang/String;Z)Z", false, stringskt_starts_with),
     ne!("Lkotlin/text/StringsKt;", "endsWith", "(Ljava/lang/String;Ljava/lang/String;Z)Z", false, stringskt_ends_with),

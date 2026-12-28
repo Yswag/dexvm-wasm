@@ -764,6 +764,71 @@ fn collections_remove_all_matching(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(i32::from(changed)))
 }
 
+/// `Iterable.minus(element)` drops only the first occurrence.
+fn collections_minus_elem(vm: &mut Vm, args: &[JValue]) -> R {
+    let mut out = Vec::new();
+    let mut removed = false;
+    for value in coll_elems(vm, args[0])? {
+        if !removed && java_equals(vm, value, args[1])? {
+            removed = true;
+        } else {
+            out.push(value);
+        }
+    }
+    list_alloc(vm, out)
+}
+
+fn arrayskt_reversed_bytes(vm: &mut Vm, args: &[JValue]) -> R {
+    let mut bytes = match payload(vm, args[0]) {
+        Some(Native::Array(ArrayData::Byte(bytes))) => bytes.clone(),
+        _ => return Err(npe(vm)),
+    };
+    bytes.reverse();
+    alloc_arr(vm, "B", bytes.len(), move || ArrayData::Byte(bytes))
+}
+
+/// `Grouping.eachCount()` over the guest's `sourceIterator` and `keyOf`.
+fn grouping_each_count(vm: &mut Vm, args: &[JValue]) -> R {
+    let iterator = inv_virt(
+        vm,
+        args[0],
+        "sourceIterator",
+        "()Ljava/util/Iterator;",
+        &[],
+    )?;
+    let mut counts: Vec<(JValue, i32)> = Vec::new();
+    loop {
+        let more = inv_virt(vm, iterator, "hasNext", "()Z", &[])?;
+        if !bool_of(vm, more) {
+            break;
+        }
+        let item = inv_virt(vm, iterator, "next", "()Ljava/lang/Object;", &[])?;
+        let key = inv_virt(
+            vm,
+            args[0],
+            "keyOf",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[item],
+        )?;
+        let mut known = None;
+        for (i, (other, _)) in counts.iter().enumerate() {
+            if java_equals(vm, *other, key)? {
+                known = Some(i);
+                break;
+            }
+        }
+        match known {
+            Some(i) => counts[i].1 += 1,
+            None => counts.push((key, 1)),
+        }
+    }
+    let mut entries = Vec::with_capacity(counts.len());
+    for (key, count) in counts {
+        entries.push((key, alloc(vm, "Ljava/lang/Integer;", Native::IntBox(count))?));
+    }
+    alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))
+}
+
 fn collections_minus_iterable(vm: &mut Vm, args: &[JValue]) -> R {
     let removed = coll_elems(vm, args[1])?;
     let mut out = Vec::new();
@@ -1665,6 +1730,10 @@ pub(super) fn arraydeque_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/CollectionsKt;", "removeAll", "(Ljava/lang/Iterable;Lkotlin/jvm/functions/Function1;)Z", false, collections_remove_all_matching),
     ne!("Lkotlin/collections/CollectionsKt;", "minus", "(Ljava/lang/Iterable;Ljava/lang/Iterable;)Ljava/util/List;", false, collections_minus_iterable),
+    ne!("Lkotlin/collections/CollectionsKt;", "minus", "(Ljava/lang/Iterable;Ljava/lang/Object;)Ljava/util/List;", false, collections_minus_elem),
+    ne!("Lkotlin/collections/ArraysKt;", "reversedArray", "([B)[B", false, arrayskt_reversed_bytes),
+    ne!("Lkotlin/collections/ArraysKt;", "last", "([Ljava/lang/Object;)Ljava/lang/Object;", false, collections_last),
+    ne!("Lkotlin/collections/GroupingKt;", "eachCount", "(Lkotlin/collections/Grouping;)Ljava/util/Map;", false, grouping_each_count),
     ne!("Lkotlin/collections/CollectionsKt;", "sumOfInt", "(Ljava/lang/Iterable;)I", false, collections_sum_of_int),
     ne!("Lkotlin/collections/ArraysKt;", "plus", "([I[I)[I", false, arrayskt_plus_ints),
     ne!("Lkotlin/collections/ArraysKt;", "copyInto", "([I[IIII)[I", false, arrayskt_copy_into_ints),

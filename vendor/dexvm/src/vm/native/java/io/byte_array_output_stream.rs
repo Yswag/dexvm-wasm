@@ -31,7 +31,21 @@ fn byte_array_output_stream_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &decode_bytes(&data, &charset)))
 }
 
+fn byte_array_output_stream_size(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::ByteArrayOutputStream(bytes)) => Ok(JValue::Int(bytes.len() as i32)),
+        _ => Err(npe(vm)),
+    }
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!(
+        "Ljava/io/ByteArrayOutputStream;",
+        "size",
+        "()I",
+        true,
+        byte_array_output_stream_size
+    ),
     ne!(
         "Ljava/io/ByteArrayOutputStream;",
         "<init>",

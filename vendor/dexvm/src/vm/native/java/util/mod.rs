@@ -9,6 +9,7 @@ mod calendar;
 mod collections;
 mod condition;
 mod count_down_latch;
+mod crc32;
 mod date;
 mod hashmap;
 mod hashset;
@@ -228,6 +229,7 @@ pub(crate) fn coll_generic_contains_all(vm: &mut Vm, args: &[JValue]) -> R {
 
 /// All java.util native tables, grouped for `register`.
 pub(crate) const UTIL_TABLE: &[&[NativeEntry]] = &[
+    crc32::TABLE,
     arraydeque::TABLE,
     arraylist::TABLE,
     arraylist::COW_TABLE,

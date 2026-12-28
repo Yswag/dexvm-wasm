@@ -43,6 +43,9 @@ pub(crate) fn duration_unit_days(vm: &mut Vm) -> JValue {
 pub(crate) fn clock_system_instance(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lkotlin/time/Clock$System;")
 }
+pub(crate) fn time_source_monotonic(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/time/TimeSource$Monotonic;")
+}
 pub(crate) fn unit_instance(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lkotlin/Unit;")
 }

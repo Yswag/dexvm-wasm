@@ -31,6 +31,13 @@ pub(crate) fn ldt_at_zone(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(vm, "Ljava/time/ZonedDateTime;", Native::EpochMillis(millis))
 }
 
+fn ldt_get_year(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::EpochMillis(m)) => Ok(JValue::Int(civil_components(*m).0 as i32)),
+        _ => Err(npe(vm)),
+    }
+}
+
 /// `LocalDateTime.now()` (any overload): the wall clock in the given zone, or UTC.
 pub(crate) fn ldt_now(vm: &mut Vm, args: &[JValue]) -> R {
     let offset = args
@@ -46,6 +53,13 @@ pub(crate) fn ldt_now(vm: &mut Vm, args: &[JValue]) -> R {
 
 /// Native methods for Ljava/time/LocalDateTime;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!(
+        "Ljava/time/LocalDateTime;",
+        "getYear",
+        "()I",
+        true,
+        ldt_get_year
+    ),
     ne!(
         "Ljava/time/LocalDateTime;",
         "now",

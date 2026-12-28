@@ -396,6 +396,20 @@ pub(crate) fn headers_get(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(v.unwrap_or(JValue::Null))
 }
 
+fn headers_values(vm: &mut Vm, args: &[JValue]) -> R {
+    let name = jstr(vm, args[1])?;
+    let Some(Native::Headers(headers)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let values: Vec<String> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(&name))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let values = values.iter().map(|v| vm.alloc_string(v)).collect();
+    list_alloc(vm, values)
+}
+
 pub(crate) fn headers_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::Headers(headers)) = payload(vm, args[0]) else {
         return Err(npe(vm));
@@ -3232,6 +3246,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/Headers;", "newBuilder", "()Lokhttp3/Headers$Builder;", true, headers_new_builder),
     ne!("Lokhttp3/Headers;", "size", "()I", true, headers_size),
     ne!("Lokhttp3/Headers;", "get", "(Ljava/lang/String;)Ljava/lang/String;", true, headers_get),
+    ne!("Lokhttp3/Headers;", "values", "(Ljava/lang/String;)Ljava/util/List;", true, headers_values),
     ne!("Lokhttp3/Headers;", "toString", "()Ljava/lang/String;", true, headers_to_string),
     ne!("Lokhttp3/Cookie$Companion;", "parse", "(Lokhttp3/HttpUrl;Ljava/lang/String;)Lokhttp3/Cookie;", true, cookie_companion_parse),
     ne!("Lokhttp3/Response;", "code", "()I", true, response_code),

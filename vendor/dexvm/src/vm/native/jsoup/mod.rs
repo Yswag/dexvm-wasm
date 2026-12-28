@@ -882,6 +882,12 @@ pub(crate) fn element_id_attr(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(vm.alloc_string(&node.attr("id").unwrap_or_default()))
 }
 
+fn element_class_name(vm: &mut Vm, args: &[JValue]) -> R {
+    let (doc, id) = element_payload(vm, args[0])?;
+    let class = node_ref_of(&doc.doc, id).attr("class").unwrap_or_default();
+    Ok(new_str(vm, class.trim()))
+}
+
 pub(crate) fn element_tag_name(vm: &mut Vm, args: &[JValue]) -> R {
     let doc = doc_of(vm, args[0])?;
     let payload0 = payload(vm, args[0]);
@@ -2418,6 +2424,13 @@ pub(crate) const JSOUP_TABLE: &[NativeEntry] = &[
         "(Ljava/lang/String;)Z",
         true,
         element_has_attr
+    ),
+    ne!(
+        "Lorg/jsoup/nodes/Element;",
+        "className",
+        "()Ljava/lang/String;",
+        true,
+        element_class_name
     ),
     ne!(
         "Lorg/jsoup/nodes/Element;",

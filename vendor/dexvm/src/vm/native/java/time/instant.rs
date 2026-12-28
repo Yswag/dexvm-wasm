@@ -48,8 +48,23 @@ pub(crate) fn instant_parse(vm: &mut Vm, args: &[JValue]) -> R {
     alloc(vm, "Ljava/time/Instant;", Native::EpochMillis(millis))
 }
 
+fn instant_now(vm: &mut Vm, _args: &[JValue]) -> R {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    alloc(vm, "Ljava/time/Instant;", Native::EpochMillis(millis))
+}
+
 /// Native methods for Ljava/time/Instant;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!(
+        "Ljava/time/Instant;",
+        "now",
+        "()Ljava/time/Instant;",
+        false,
+        instant_now
+    ),
     ne!(
         "Ljava/time/Instant;",
         "toEpochMilli",

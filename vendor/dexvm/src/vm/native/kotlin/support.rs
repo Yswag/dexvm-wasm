@@ -260,6 +260,15 @@ pub(crate) fn lazy_random_default(vm: &mut Vm) -> JValue {
 pub(crate) fn lazy_string_companion_object(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lkotlin/jvm/internal/StringCompanionObject;")
 }
+pub(crate) fn lazy_int_companion_object(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/jvm/internal/IntCompanionObject;")
+}
+pub(crate) fn lazy_float_companion_object(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/jvm/internal/FloatCompanionObject;")
+}
+pub(crate) fn lazy_double_companion_object(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/jvm/internal/DoubleCompanionObject;")
+}
 
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/uuid/Uuid$Companion;", "random", "()Lkotlin/uuid/Uuid;", true, kotlin_uuid_random),

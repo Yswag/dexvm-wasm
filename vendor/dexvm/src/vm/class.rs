@@ -1692,6 +1692,16 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
                 ShimValue::Lazy(native::lazy_locale_us)
             ),
             sdef!(
+                "FRENCH",
+                "Ljava/util/Locale;",
+                ShimValue::Lazy(native::lazy_locale_french)
+            ),
+            sdef!(
+                "ITALIAN",
+                "Ljava/util/Locale;",
+                ShimValue::Lazy(native::lazy_locale_italian)
+            ),
+            sdef!(
                 "UK",
                 "Ljava/util/Locale;",
                 ShimValue::Lazy(native::lazy_locale_uk)
@@ -3036,6 +3046,43 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0
     ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/jvm/internal/IntCompanionObject;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!("INSTANCE", "Lkotlin/jvm/internal/IntCompanionObject;", ShimValue::Lazy(native::lazy_int_companion_object))]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/jvm/internal/FloatCompanionObject;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!("INSTANCE", "Lkotlin/jvm/internal/FloatCompanionObject;", ShimValue::Lazy(native::lazy_float_companion_object))]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/jvm/internal/DoubleCompanionObject;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!("INSTANCE", "Lkotlin/jvm/internal/DoubleCompanionObject;", ShimValue::Lazy(native::lazy_double_companion_object))]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/time/TimeSource$Monotonic;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!("INSTANCE", "Lkotlin/time/TimeSource$Monotonic;", ShimValue::Lazy(native::lazy_time_source_monotonic))]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!("Lkotlin/time/TimeMark;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
+    #[cfg(feature = "kotlin")]
+    shim!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", Some("Ljava/lang/Object;"), &["Lkotlin/time/TimeMark;"], 0),
+    shim!("Ljava/time/Year;", Some("Ljava/lang/Object;"), &[], ACC_PUBLIC),
     #[cfg(feature = "kotlin")]
     shim!(
         "Lkotlin/jvm/internal/StringCompanionObject;",
