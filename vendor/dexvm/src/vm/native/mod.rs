@@ -232,6 +232,114 @@ pub fn global_native_entries() -> Vec<&'static NativeEntry> {
 }
 
 /// Number of globally registered natives (introspection / tests).
+/// Resolves `link` against `base` (RFC 3986), for jsoup's `abs:` attributes and
+/// `HttpUrl.resolve`.
+#[cfg_attr(not(all(feature = "jsoup", feature = "okhttp")), allow(dead_code))]
+pub(crate) fn resolve_url(base: &str, link: &str) -> String {
+    let scheme_len = link
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .filter(|&end| end > 0 && link[end..].starts_with(':'));
+    if let Some(end) = scheme_len {
+        return if link[end..].starts_with("://") {
+            remove_dot_segments(link)
+        } else {
+            link.to_string()
+        };
+    }
+    let Some(scheme_end) = base.find("://") else {
+        return link.to_string();
+    };
+    if link.starts_with("//") {
+        return remove_dot_segments(&format!("{}:{link}", &base[..scheme_end]));
+    }
+    let base = base.split('#').next().unwrap_or(base);
+    if link.is_empty() || link.starts_with('#') {
+        return format!("{base}{link}");
+    }
+    let authority_end = base[scheme_end + 3..]
+        .find(['/', '?'])
+        .map_or(base.len(), |i| scheme_end + 3 + i);
+    let (origin, rest) = base.split_at(authority_end);
+    if link.starts_with('/') {
+        return remove_dot_segments(&format!("{origin}{link}"));
+    }
+    let path = match rest.split('?').next() {
+        Some("") | None => "/",
+        Some(path) => path,
+    };
+    if link.starts_with('?') {
+        return format!("{origin}{path}{link}");
+    }
+    let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
+    remove_dot_segments(&format!("{origin}{dir}{link}"))
+}
+
+/// Drops `.` and `..` path segments; everything else, including empty segments
+/// and a trailing slash, stays as written.
+fn remove_dot_segments(url: &str) -> String {
+    let path_start = url
+        .find("://")
+        .and_then(|i| url[i + 3..].find(['/', '?', '#']).map(|j| i + 3 + j));
+    let Some(path_start) = path_start.filter(|&i| url[i..].starts_with('/')) else {
+        return url.to_string();
+    };
+    let path_end = url[path_start..]
+        .find(['?', '#'])
+        .map_or(url.len(), |i| path_start + i);
+    let segments: Vec<&str> = url[path_start + 1..path_end].split('/').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(segments.len());
+    for (i, segment) in segments.iter().enumerate() {
+        let last = i + 1 == segments.len();
+        match *segment {
+            "." | ".." => {
+                if *segment == ".." {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    format!("{}/{}{}", &url[..path_start], out.join("/"), &url[path_end..])
+}
+
+#[cfg(test)]
+mod resolve_url_tests {
+    use super::resolve_url;
+
+    #[test]
+    fn resolves_like_a_browser() {
+        let base = "https://h.example/a/b?q=1/2#f";
+        for (link, want) in [
+            ("c", "https://h.example/a/c"),
+            ("./c/", "https://h.example/a/c/"),
+            ("../c", "https://h.example/c"),
+            ("../../../c", "https://h.example/c"),
+            ("..", "https://h.example/"),
+            ("/x//y/", "https://h.example/x//y/"),
+            ("/go?u=https://z/", "https://h.example/go?u=https://z/"),
+            ("?p=2", "https://h.example/a/b?p=2"),
+            ("#top", "https://h.example/a/b?q=1/2#top"),
+            ("//cdn.example/i.jpg", "https://cdn.example/i.jpg"),
+            ("http://z/a/../b", "http://z/b"),
+            ("data:image/gif;base64,R0/lG", "data:image/gif;base64,R0/lG"),
+            ("javascript:void(0)", "javascript:void(0)"),
+        ] {
+            assert_eq!(resolve_url(base, link), want, "{link}");
+        }
+        for (base, link, want) in [
+            ("https://h.example?s=love", "/x/", "https://h.example/x/"),
+            ("https://h.example?s=love", "x", "https://h.example/x"),
+            ("https://h.example", "?p=2", "https://h.example/?p=2"),
+            ("", "/x", "/x"),
+        ] {
+            assert_eq!(resolve_url(base, link), want, "{base} {link}");
+        }
+    }
+}
+
 /// Decodes an HTML document the way jsoup does: a byte order mark wins, then the
 /// explicit charset, else the
 /// one declared in a `<meta>` tag or XML declaration near the top, else UTF-8.

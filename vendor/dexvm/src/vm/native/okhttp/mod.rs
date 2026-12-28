@@ -684,23 +684,26 @@ pub(crate) fn http_url_path_segments(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::HttpUrl(url)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    let path = url
-        .split("://")
-        .nth(1)
-        .and_then(|s| s.split(['?', '#']).next())
-        .unwrap_or("");
-    let path_owned = path.to_string();
-    // The authority (host[:port]) precedes the first '/'; path segments
-    // start after it.
-    let segments = match path_owned.split_once('/') {
-        Some((_, rest)) => rest
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| vm.alloc_string(s))
-            .collect::<Vec<_>>(),
-        None => Vec::new(),
-    };
+    let segments: Vec<String> = encoded_path_segments(url)
+        .map(|s| percent_decode_query(&s.replace('+', "%2B")))
+        .collect();
+    let segments = segments.iter().map(|s| vm.alloc_string(s)).collect();
     list_alloc(vm, segments)
+}
+
+pub(crate) fn http_url_encoded_path_segments(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::HttpUrl(url)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let segments: Vec<String> = encoded_path_segments(url).map(str::to_string).collect();
+    let segments = segments.iter().map(|s| vm.alloc_string(s)).collect();
+    list_alloc(vm, segments)
+}
+
+/// OkHttp keeps empty segments: `/a/` is `["a", ""]` and the root is `[""]`.
+fn encoded_path_segments(url: &str) -> impl Iterator<Item = &str> {
+    let path = http_url_encoded_path_value(url);
+    path.strip_prefix('/').unwrap_or(path).split('/')
 }
 
 pub(crate) fn http_url_to_string(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1531,45 +1534,9 @@ fn http_url_parts(url: &str) -> Option<(String, String, String, String)> {
     Some((scheme, authority, path, suffix))
 }
 
-fn normalize_dot_segments(url: &str) -> String {
-    let Some((scheme, authority, path, suffix)) = http_url_parts(url) else {
-        return url.to_string();
-    };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "." | "" => {}
-            ".." => {
-                segments.pop();
-            }
-            s => segments.push(s),
-        }
-    }
-    if segments.is_empty() {
-        format!("{scheme}://{authority}{suffix}")
-    } else {
-        format!("{scheme}://{authority}/{}", segments.join("/")) + &suffix
-    }
-}
-
+/// `HttpUrl.resolve(link)`.
 fn http_resolve(base: &str, link: &str) -> String {
-    if link.contains("://") {
-        return normalize_dot_segments(link);
-    }
-    if link.starts_with("//") {
-        let scheme = base.split("://").next().unwrap_or("http").to_string();
-        return normalize_dot_segments(&format!("{scheme}:{link}"));
-    }
-    let Some((scheme, authority, path, _)) = http_url_parts(base) else {
-        return link.to_string();
-    };
-    let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let joined = if link.starts_with('/') {
-        format!("{scheme}://{authority}{link}")
-    } else {
-        format!("{scheme}://{authority}{dir}/{link}")
-    };
-    normalize_dot_segments(&joined)
+    okhttp_url_encode(&resolve_url(base, link.trim()))
 }
 
 fn query_pairs(query: &str) -> Vec<(String, String)> {
@@ -1944,11 +1911,7 @@ pub(crate) fn http_url_path_size(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::HttpUrl(url)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    let count = http_url_encoded_path_value(url)
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .count();
+    let count = encoded_path_segments(url).count();
     Ok(JValue::Int(count as i32))
 }
 
@@ -2273,20 +2236,16 @@ pub(crate) fn http_url_builder_remove_path_segment(vm: &mut Vm, args: &[JValue])
         return Err(iae(vm, "unexpected url"));
     };
     let mut segments: Vec<String> = path
-        .trim_start_matches('/')
+        .strip_prefix('/')
+        .unwrap_or(&path)
         .split('/')
-        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
     if index as usize >= segments.len() {
         return Err(iae(vm, "unexpected path segment index"));
     }
     segments.remove(index as usize);
-    let new_path = if segments.is_empty() {
-        String::new()
-    } else {
-        format!("/{}", segments.join("/"))
-    };
+    let new_path = format!("/{}", segments.join("/"));
     *url = format!("{scheme}://{authority}{new_path}{suffix}");
     Ok(args[0])
 }
@@ -3433,7 +3392,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/HttpUrl;", "resolve", "(Ljava/lang/String;)Lokhttp3/HttpUrl;", true, http_url_resolve),
     ne!("Lokhttp3/HttpUrl;", "pathSize", "()I", true, http_url_path_size),
     ne!("Lokhttp3/HttpUrl;", "encodedQuery", "()Ljava/lang/String;", true, http_url_encoded_query),
-    ne!("Lokhttp3/HttpUrl;", "encodedPathSegments", "()Ljava/util/List;", true, http_url_path_segments),
+    ne!("Lokhttp3/HttpUrl;", "encodedPathSegments", "()Ljava/util/List;", true, http_url_encoded_path_segments),
     ne!("Lokhttp3/HttpUrl;", "query", "()Ljava/lang/String;", true, http_url_query),
     ne!("Lokhttp3/HttpUrl;", "topPrivateDomain", "()Ljava/lang/String;", true, http_url_top_private_domain),
     ne!("Lokhttp3/HttpUrl;", "url", "()Ljava/net/URL;", true, http_url_url),

@@ -322,6 +322,22 @@ fn http_url_parsing() {
         };
         let strs: Vec<String> = items.into_iter().map(|v| jstr(vm, v).unwrap()).collect();
         assert_eq!(strs, ["manga", "5"]);
+
+        for (url, decoded, encoded) in [
+            ("https://h/%E6%BC%AB+a/", vec!["漫+a", ""], vec!["%E6%BC%AB+a", ""]),
+            ("https://h/", vec![""], vec![""]),
+            ("https://h?q=a/b", vec![""], vec![""]),
+        ] {
+            let url = alloc(vm, "Lokhttp3/HttpUrl;", Native::HttpUrl(url.into())).unwrap();
+            for (list, want) in [
+                (http_url_path_segments(vm, &[url]).unwrap(), decoded),
+                (http_url_encoded_path_segments(vm, &[url]).unwrap(), encoded),
+            ] {
+                let items = coll_elems(vm, list).unwrap();
+                let got: Vec<String> = items.into_iter().map(|v| jstr(vm, v).unwrap()).collect();
+                assert_eq!(got, want);
+            }
+        }
     });
 }
 

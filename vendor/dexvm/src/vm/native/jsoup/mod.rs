@@ -768,24 +768,10 @@ fn jsoup_abs_attr(doc: &JsoupDocRef, raw: &str) -> String {
     let Some(base) = doc.base.as_ref() else {
         return raw.to_string();
     };
-    if raw.starts_with("http://") || raw.starts_with("https://") || raw.is_empty() {
-        return raw.to_string();
+    if raw.is_empty() {
+        return String::new();
     }
-    if raw.starts_with("//") {
-        let scheme = base.split("://").next().unwrap_or("http");
-        return format!("{scheme}:{raw}");
-    }
-    if raw.starts_with('/') {
-        let end = base.find("://").map(|i| i + 3).unwrap_or(0);
-        let host_end = base[end..].find('/').map(|i| end + i).unwrap_or(base.len());
-        return format!("{}{raw}", &base[..host_end]);
-    }
-    match base.rfind('/') {
-        Some(i) if i > base.find("://").unwrap_or(usize::MAX).saturating_add(2) => {
-            format!("{}{raw}", &base[..=i])
-        }
-        _ => format!("{base}/{raw}"),
-    }
+    resolve_url(base, raw)
 }
 
 pub(crate) fn element_children(vm: &mut Vm, args: &[JValue]) -> R {

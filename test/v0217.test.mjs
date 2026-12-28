@@ -75,3 +75,17 @@ test('spoilerplus: filters load from an XML sitemap', async () => {
   assert.equal(selects.length, 2);
   for (const { options } of selects) assert.deepEqual(options.slice(1), ['one', 'two']);
 });
+
+test('spoilerplus: pathSegments are decoded and links resolve past the query', async () => {
+  const slug = '%e6%bc%ab%e7%95%ab-raw-free';
+  const urls = [];
+  const call = await openSource('tachiyomi-ja.spoilerplus-v1.6.3.apk', (req) => {
+    urls.push(req.url);
+    if (req.url.includes('.xml')) return { type: 'text/xml', body: '<urlset/>' };
+    return html(`<div class="items"><article class="item"><h3><a href="/${slug}/">One</a></h3></article></div>`);
+  });
+  const { mangas } = call('search', { page: 1, query: 'love' });
+  assert.deepEqual(mangas.map((m) => m.url), ['漫畫-raw-free']);
+  assert.throws(() => call('details', { manga: mangas[0] }));
+  assert.match(urls.at(-1), /^https:\/\/spoilerplus\.sc\/%E6%BC%AB%E7%95%AB-raw-free\/$/);
+});
