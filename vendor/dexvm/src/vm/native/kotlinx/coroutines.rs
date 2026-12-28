@@ -31,22 +31,42 @@ pub(crate) fn coroutines_run_blocking(vm: &mut Vm, args: &[JValue]) -> R {
         &[JValue::Null, JValue::Null],
     )
 }
+/// wasm: `withTimeout(Duration)` — no timer interrupts execution, so the
+/// timeout is detected after the block returns by comparing host elapsed time
+/// against the positive timeout (nested `delay()` sleeps advance host time).
 pub(crate) fn coroutines_with_timeout(vm: &mut Vm, args: &[JValue]) -> R {
-    inv_virt(
+    let timeout_ms = long_of(vm, args[0]);
+    let start = Vm::monotonic_ms();
+    let result = inv_virt(
         vm,
         args[1],
         "invoke",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
         &[JValue::Null, args[2]],
-    )
+    );
+    if timeout_ms > 0 && Vm::monotonic_ms().saturating_sub(start) > timeout_ms as u64 {
+        let error = vm.throwable_of(
+            "Lkotlinx/coroutines/TimeoutCancellationException;",
+            format!("Timed out waiting for {timeout_ms} ms"),
+        );
+        return Err(NatErr::Throw(error));
+    }
+    result
 }
-/// wasm: `withTimeoutOrNull(Duration)`. No timer runs, so only a non-positive
-/// timeout yields null; the block's own exceptions propagate.
+/// wasm: `withTimeoutOrNull(Duration)`. A non-positive timeout yields null
+/// immediately; a positive timeout returns null when the block's measured host
+/// elapsed time exceeds it. The block's own exceptions propagate otherwise.
 pub(crate) fn coroutines_with_timeout_or_null(vm: &mut Vm, args: &[JValue]) -> R {
-    if long_of(vm, args[0]) <= 0 {
+    let timeout_ms = long_of(vm, args[0]);
+    if timeout_ms <= 0 {
         return Ok(JValue::Null);
     }
-    coroutines_scope(vm, &args[1..])
+    let start = Vm::monotonic_ms();
+    let result = coroutines_scope(vm, &args[1..]);
+    if Vm::monotonic_ms().saturating_sub(start) > timeout_ms as u64 {
+        return Ok(JValue::Null);
+    }
+    result
 }
 pub(crate) fn completable_deferred_default(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(
@@ -55,6 +75,7 @@ pub(crate) fn completable_deferred_default(vm: &mut Vm, _args: &[JValue]) -> R {
         Native::Deferred {
             value: JValue::Null,
             error: JValue::Null,
+            completed: false,
         },
     )
 }
@@ -67,16 +88,29 @@ pub(crate) fn completable_deferred_value(vm: &mut Vm, args: &[JValue]) -> R {
         Native::Deferred {
             value: args[0],
             error: JValue::Null,
+            completed: true,
         },
     )
 }
-pub(crate) fn mutex_default(vm: &mut Vm, _args: &[JValue]) -> R {
+pub(crate) fn mutex_default(vm: &mut Vm, args: &[JValue]) -> R {
+    // `Mutex$default(Z, I, Object)`: bit 0 of the mask means `locked` is
+    // defaulted to false; otherwise honour the passed initial state.
+    let locked = if args.len() > 1 && (int_of(vm, args[1]) & 1) != 0 {
+        false
+    } else if args.is_empty() {
+        false
+    } else {
+        int_of(vm, args[0]) != 0
+    };
     alloc(
         vm,
         "Lkotlinx/coroutines/sync/Mutex;",
-        Native::Mutex { locked: false },
+        Native::Mutex { locked },
     )
 }
+/// wasm: `lock` is wait-free (always succeeds) because coroutines run
+/// synchronously on a single thread; the optional `owner` argument is ignored
+/// and not tracked, matching the existing cooperative shim.
 pub(crate) fn mutex_lock(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::Mutex { locked }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -94,12 +128,14 @@ pub(crate) fn mutex_try_lock(vm: &mut Vm, args: &[JValue]) -> R {
     *locked = true;
     Ok(JValue::Int(1))
 }
+/// wasm: `unlock` on an unlocked mutex throws IllegalStateException, as
+/// kotlinx.coroutines does (the optional `owner` argument is ignored).
 pub(crate) fn mutex_unlock(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::Mutex { locked }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     if !*locked {
-        return Err(iae(vm, "Mutex is not locked"));
+        return Err(NatErr::Throw(vm.err_ise("Mutex is not locked")));
     }
     *locked = false;
     Ok(JValue::Null)
@@ -307,12 +343,24 @@ pub(crate) fn coroutines_launch_default(vm: &mut Vm, args: &[JValue]) -> R {
     let job_id = job.as_obj();
     if is_structured {
         vm.job_states.insert(job_id, crate::vm::JobState::Running);
-        let _ = vm.invoke_virtual_args(
+        let scope = args[0];
+        match vm.invoke_virtual_args(
             args[3],
             "invoke",
             "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            vec![args[0], JValue::Null],
-        );
+            vec![scope, JValue::Null],
+        ) {
+            Ok(_) => {}
+            // Structured child failures are collected on the scope and
+            // rethrown by coroutineScope/withContext at scope exit.
+            Err(JvmError::Uncaught(error_id)) => {
+                record_scope_failure(vm, scope, JValue::Obj(error_id));
+            }
+            Err(e) => {
+                vm.job_states.insert(job_id, crate::vm::JobState::Completed);
+                return Err(NatErr::Fatal(e));
+            }
+        }
         vm.job_states.insert(job_id, crate::vm::JobState::Completed);
     } else {
         vm.job_states.insert(job_id, crate::vm::JobState::Pending);
@@ -413,87 +461,155 @@ pub(crate) fn coroutines_is_active(_vm: &mut Vm, _args: &[JValue]) -> R {
 pub(crate) fn coroutines_get_immediate(_vm: &mut Vm, args: &[JValue]) -> R {
     Ok(args[0])
 }
-pub(crate) fn coroutines_supervisor_scope(vm: &mut Vm, args: &[JValue]) -> R {
-    let scope = alloc(vm, "Lkotlinx/coroutines/CoroutineScope;", Native::Opaque)?;
-    vm.structured_scopes.insert(scope.as_obj());
-    inv_virt(
+/// A structured scope stores `[first_child_failure, supervisor_flag]` in a
+/// Native::List payload so launch can record the first child failure and the
+/// scope-exit helper can decide whether to rethrow it.
+fn alloc_scope(vm: &mut Vm, supervisor: bool) -> R {
+    let scope = alloc(
         vm,
-        args[0],
+        "Lkotlinx/coroutines/CoroutineScope;",
+        Native::List(vec![JValue::Null, JValue::Int(i32::from(supervisor))]),
+    )?;
+    vm.structured_scopes.insert(scope.as_obj());
+    Ok(scope)
+}
+
+fn record_scope_failure(vm: &mut Vm, scope: JValue, error: JValue) {
+    if let Some(Native::List(slot)) = payload_mut(vm, scope) {
+        if !slot.is_empty() && slot[0].is_null_ref() {
+            slot[0] = error;
+        }
+    }
+}
+
+fn scope_failure(vm: &Vm, scope: JValue) -> JValue {
+    match payload(vm, scope) {
+        Some(Native::List(slot)) => slot.first().copied().unwrap_or(JValue::Null),
+        _ => JValue::Null,
+    }
+}
+
+fn run_structured_scope(vm: &mut Vm, block: JValue, cont: JValue, supervisor: bool) -> R {
+    let scope = alloc_scope(vm, supervisor)?;
+    let result = inv_virt(
+        vm,
+        block,
         "invoke",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        &[scope, args[1]],
-    )
+        &[scope, cont],
+    );
+    let failure = scope_failure(vm, scope);
+    match result {
+        Ok(value) => {
+            if let JValue::Obj(error_id) = failure {
+                if supervisor {
+                    let desc =
+                        format_jvm_error(vm, &JvmError::Uncaught(error_id));
+                    log::warn!("dexvm supervisorScope swallowed child failure: {desc}");
+                    Ok(value)
+                } else {
+                    Err(NatErr::Throw(error_id))
+                }
+            } else {
+                Ok(value)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn coroutines_supervisor_scope(vm: &mut Vm, args: &[JValue]) -> R {
+    run_structured_scope(vm, args[0], args[1], true)
 }
 pub(crate) fn coroutines_scope(vm: &mut Vm, args: &[JValue]) -> R {
-    let scope = alloc(vm, "Lkotlinx/coroutines/CoroutineScope;", Native::Opaque)?;
-    vm.structured_scopes.insert(scope.as_obj());
-    inv_virt(
-        vm,
-        args[0],
-        "invoke",
-        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        &[scope, args[1]],
-    )
+    run_structured_scope(vm, args[0], args[1], false)
 }
 pub(crate) fn coroutines_with_context(vm: &mut Vm, args: &[JValue]) -> R {
-    let scope = alloc(vm, "Lkotlinx/coroutines/CoroutineScope;", Native::Opaque)?;
-    vm.structured_scopes.insert(scope.as_obj());
-    inv_virt(
-        vm,
-        args[1],
-        "invoke",
-        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        &[scope, args[2]],
-    )
+    run_structured_scope(vm, args[1], args[2], false)
 }
 pub(crate) fn coroutines_async_default(vm: &mut Vm, args: &[JValue]) -> R {
-    // Run the body eagerly; a failure must surface here (like `await` would
-    // rethrow), not turn into a null Deferred value.
-    let value = inv_virt(
+    // Run the body eagerly (extensions rely on immediate execution), but
+    // capture a thrown Java exception into the Deferred; `await()` rethrows it.
+    let (value, error) = match inv_virt(
         vm,
         args[3],
         "invoke",
         "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
         &[args[0], JValue::Null],
-    )?;
+    ) {
+        Ok(value) => (value, JValue::Null),
+        Err(NatErr::Throw(id)) => (JValue::Null, JValue::Obj(id)),
+        Err(e) => return Err(e),
+    };
     alloc(
         vm,
         "Lkotlinx/coroutines/Deferred;",
         Native::Deferred {
             value,
-            error: JValue::Null,
+            error,
+            completed: true,
         },
     )
 }
 pub(crate) fn deferred_await(vm: &mut Vm, args: &[JValue]) -> R {
     match payload(vm, args[0]) {
-        Some(Native::Deferred { value, .. }) => Ok(*value),
+        Some(Native::Deferred { value, error, .. }) => {
+            if let JValue::Obj(id) = *error {
+                Err(NatErr::Throw(id))
+            } else {
+                Ok(*value)
+            }
+        }
         _ => Err(npe(vm)),
     }
 }
 
 /// wasm: `CompletableDeferred.complete(value)` / `completeExceptionally` —
-/// the VM has no scheduler, so completion is just the stored value.
+/// the VM has no scheduler, so completion is just storing the result. A
+/// deferred can only be completed once; later calls return false.
 pub(crate) fn deferred_complete(vm: &mut Vm, args: &[JValue]) -> R {
     let value = args[1];
-    let Some(Native::Deferred { value: slot, .. }) = payload_mut(vm, args[0]) else {
+    let Some(Native::Deferred {
+        value: slot,
+        error,
+        completed,
+    }) = payload_mut(vm, args[0])
+    else {
         return Err(npe(vm));
     };
+    if *completed {
+        return Ok(JValue::Int(0));
+    }
     *slot = value;
+    *error = JValue::Null;
+    *completed = true;
     Ok(JValue::Int(1))
 }
 
 pub(crate) fn deferred_complete_exceptionally(vm: &mut Vm, args: &[JValue]) -> R {
     let error = args[1];
-    let Some(Native::Deferred { error: slot, .. }) = payload_mut(vm, args[0]) else {
+    if error.is_null_ref() {
+        return Err(npe(vm));
+    }
+    let Some(Native::Deferred {
+        value,
+        error: slot,
+        completed,
+    }) = payload_mut(vm, args[0])
+    else {
         return Err(npe(vm));
     };
+    if *completed {
+        return Ok(JValue::Int(0));
+    }
+    *value = JValue::Null;
     *slot = error;
+    *completed = true;
     Ok(JValue::Int(1))
 }
 
-/// wasm: `CompletableDeferred.join`. Like `isCompleted`, treats every deferred
-/// as completed; unlike `await`, it never reports the stored error.
+/// wasm: `CompletableDeferred.join`. The VM is synchronous, so join is a
+/// no-op; unlike `await`, it never reports the stored error.
 pub(crate) fn deferred_join(vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(lazy_unit_instance(vm))
 }
@@ -562,8 +678,13 @@ pub(crate) fn cancellable_continuation_is_cancelled(_vm: &mut Vm, _args: &[JValu
     Ok(JValue::Int(0))
 }
 
-pub(crate) fn deferred_is_completed(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Int(1))
+pub(crate) fn deferred_is_completed(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::Deferred { completed, .. }) => {
+            Ok(JValue::Int(i32::from(*completed)))
+        }
+        _ => Err(npe(vm)),
+    }
 }
 pub(crate) fn deferred_await_all(vm: &mut Vm, args: &[JValue]) -> R {
     let values = coll_elems(vm, args[0])?

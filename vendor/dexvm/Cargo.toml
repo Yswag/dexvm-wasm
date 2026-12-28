@@ -39,6 +39,7 @@ repository = "https://github.com/tachibana-shin/dexvm"
 [features]
 android = [
     "dep:image-webp",
+    "dep:jpeg-encoder",
     "dep:png",
     "dep:zune-png",
     "dep:zune-jpeg",
@@ -190,6 +191,10 @@ version = "0.5.1"
 
 [dependencies.image-webp]
 version = "0.2.4"
+optional = true
+
+[dependencies.jpeg-encoder]
+version = "0.6"
 optional = true
 
 [dependencies.num-traits]

@@ -167,14 +167,61 @@ fn bigdecimal_scale(vm: &mut Vm, args: &[JValue]) -> R {
 fn bigdecimal_set_scale(vm: &mut Vm, args: &[JValue]) -> R {
     let a = dec_of(vm, args[0]).ok_or_else(|| npe(vm))?;
     let new_scale = int_of(vm, args[1]);
+    let mode = if args.len() > 2 {
+        match payload(vm, args[2]) {
+            Some(Native::Enum { name, .. }) => name.clone(),
+            Some(Native::Str(s)) => s.clone(),
+            _ => "HALF_UP".to_string(),
+        }
+    } else {
+        "HALF_UP".to_string()
+    };
     let unscaled = if new_scale >= a.scale {
         a.unscaled * BigInt::from(10u32).pow((new_scale - a.scale) as u32)
     } else {
         let divisor = BigInt::from(10u32).pow((a.scale - new_scale) as u32);
-        // Round half-up.
-        let half = &divisor / BigInt::from(2u32);
-        let sign = if a.unscaled.is_negative() { -1 } else { 1 };
-        (a.unscaled.abs() + half) / divisor * sign
+        let negative = a.unscaled.is_negative();
+        let abs = a.unscaled.abs();
+        let q = &abs / &divisor;
+        let r = &abs % &divisor;
+        let nonzero = !r.is_zero();
+        let twice = &r * BigInt::from(2u32);
+        let increment = match mode.as_str() {
+            "UP" => nonzero,
+            "DOWN" => false,
+            "CEILING" => nonzero && !negative,
+            "FLOOR" => nonzero && negative,
+            "HALF_UP" => nonzero && twice >= divisor,
+            "HALF_DOWN" => nonzero && twice > divisor,
+            "HALF_EVEN" => {
+                if !nonzero {
+                    false
+                } else if twice > divisor {
+                    true
+                } else if twice < divisor {
+                    false
+                } else {
+                    let two = BigInt::from(2u32);
+                    !(&q % &two).is_zero()
+                }
+            }
+            "UNNECESSARY" => {
+                if nonzero {
+                    return Err(NatErr::Throw(vm.throwable_of(
+                        "Ljava/lang/ArithmeticException;",
+                        "Rounding necessary",
+                    )));
+                }
+                false
+            }
+            _ => nonzero && twice >= divisor,
+        };
+        let rounded = if increment { q + BigInt::from(1u32) } else { q };
+        if negative {
+            -rounded
+        } else {
+            rounded
+        }
     };
     alloc_dec(
         vm,
@@ -196,7 +243,7 @@ fn bigdecimal_strip_trailing_zeros(vm: &mut Vm, args: &[JValue]) -> R {
         );
     }
     let ten = BigInt::from(10u32);
-    while a.scale > 0 {
+    loop {
         let (q, r) = (&a.unscaled / &ten, &a.unscaled % &ten);
         if !r.is_zero() {
             break;
@@ -228,17 +275,51 @@ fn bigdecimal_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(ua.cmp(&ub) as i32))
 }
 
-fn to_plain_string(dec: &Dec) -> String {
-    let neg = dec.unscaled.is_negative();
-    let digits = dec.unscaled.abs().to_string();
-    let scale = dec.scale;
-    let body = if scale <= 0 {
+fn plain_body(digits: &str, scale: i32) -> String {
+    if scale <= 0 {
+        if digits == "0" {
+            return "0".to_string();
+        }
         format!("{digits}{}", "0".repeat((-scale) as usize))
     } else if (scale as usize) < digits.len() {
         let split = digits.len() - scale as usize;
         format!("{}.{}", &digits[..split], &digits[split..])
     } else {
         format!("0.{}{digits}", "0".repeat(scale as usize - digits.len()))
+    }
+}
+
+fn to_plain_string(dec: &Dec) -> String {
+    let neg = dec.unscaled.is_negative();
+    let digits = dec.unscaled.abs().to_string();
+    let body = plain_body(&digits, dec.scale);
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+fn to_java_string(dec: &Dec) -> String {
+    let neg = dec.unscaled.is_negative();
+    let digits = dec.unscaled.abs().to_string();
+    let adjusted = digits.len() as i32 - dec.scale - 1;
+    let body = if dec.scale >= 0 && adjusted >= -6 {
+        plain_body(&digits, dec.scale)
+    } else {
+        let mut s = String::new();
+        s.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            s.push('.');
+            s.push_str(&digits[1..]);
+        }
+        s.push('E');
+        if adjusted >= 0 {
+            s.push('+');
+        } else {
+            s.push('-');
+        }
+        s.push_str(&adjusted.abs().to_string());
+        s
     };
     if neg {
         format!("-{body}")
@@ -252,7 +333,7 @@ fn bigdecimal_to_plain_string(vm: &mut Vm, args: &[JValue]) -> R {
 }
 fn bigdecimal_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     let a = dec_of(vm, args[0]).ok_or_else(|| npe(vm))?;
-    Ok(new_str(vm, &to_plain_string(&a)))
+    Ok(new_str(vm, &to_java_string(&a)))
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[

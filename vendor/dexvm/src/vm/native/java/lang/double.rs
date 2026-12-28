@@ -81,7 +81,9 @@ pub(crate) fn double_compare(vm: &mut Vm, args: &[JValue]) -> R {
     } else if a > b {
         1
     } else {
-        a.partial_cmp(&b).unwrap_or(Ordering::Equal) as i32
+        let ab = a.to_bits() as i64;
+        let bb = b.to_bits() as i64;
+        ab.cmp(&bb) as i32
     };
     Ok(JValue::Int(r))
 }

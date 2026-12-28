@@ -1,122 +1,363 @@
 //! Kotlin sequence bridge registrations.
 use crate::vm::native::*;
+use crate::vm::object::{SeqOp, SeqSource};
 
-use super::collections::{
-    collections_first_or_null, collections_join_to_string_default, collections_last_or_null,
-    collections_max_or_null, setskt_to_set,
-};
+use super::collections::collections_join_to_string_default;
+
+const SEQ_CLASS: &str = "Lkotlin/sequences/Sequence;";
 
 pub(super) fn sequence_as_sequence(vm: &mut Vm, args: &[JValue]) -> R {
     let values = coll_elems(vm, args[0])?;
-    alloc(vm, "Lkotlin/sequences/Sequence;", Native::List(values))
+    alloc(vm, SEQ_CLASS, Native::List(values))
 }
-pub(super) fn sequence_to_list(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    list_alloc(vm, values)
-}
-fn sequence_map(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    let f = args[1];
-    let mut out = Vec::with_capacity(values.len());
-    for value in values {
-        out.push(inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[value],
-        )?);
-    }
-    alloc(vm, "Lkotlin/sequences/Sequence;", Native::List(out))
-}
-fn sequence_filter(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    let f = args[1];
-    let mut out = Vec::new();
-    for value in values {
-        let keep = inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[value],
-        )?;
-        if int_of(vm, keep) != 0 {
-            out.push(value);
-        }
-    }
-    alloc(vm, "Lkotlin/sequences/Sequence;", Native::List(out))
-}
-// wasm: Kotlin Function2<Int, T, R> erases to invoke(Object, Object)Object with boxed Integer.
-fn sequence_map_indexed(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    let f = args[1];
-    let mut out = Vec::with_capacity(values.len());
-    for (i, value) in values.into_iter().enumerate() {
-        let idx_box = boxed(vm, "Ljava/lang/Integer;", Native::IntBox(i as i32))?;
-        out.push(inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            &[idx_box, value],
-        )?);
-    }
-    alloc(vm, "Lkotlin/sequences/Sequence;", Native::List(out))
-}
-fn sequence_map_not_null(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    let f = args[1];
-    let mut out = Vec::new();
-    for value in values {
-        let mapped = inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[value],
-        )?;
-        if !mapped.is_null_ref() {
-            out.push(mapped);
-        }
-    }
-    alloc(vm, "Lkotlin/sequences/Sequence;", Native::List(out))
-}
-
-const SEQ_CLASS: &str = "Lkotlin/sequences/Sequence;";
 
 fn seq_alloc(vm: &mut Vm, items: Vec<JValue>) -> R {
     alloc(vm, SEQ_CLASS, Native::List(items))
 }
 
-fn sequence_filter_not(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    let f = args[1];
-    let mut out = Vec::new();
-    for value in values {
-        let keep = inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[value],
-        )?;
-        if int_of(vm, keep) == 0 {
-            out.push(value);
+fn lazy_seq(vm: &mut Vm, source: SeqSource) -> R {
+    alloc(vm, SEQ_CLASS, Native::LazySequence(source))
+}
+
+fn lazy_op(vm: &mut Vm, upstream: JValue, op: SeqOp) -> R {
+    lazy_seq(vm, SeqSource::Upstream { upstream, op })
+}
+
+/// Pull-based iterator over a (possibly lazy) Sequence payload. Each
+/// consumption creates a fresh cursor, so a lazy sequence can be iterated
+/// repeatedly.
+enum SeqIter {
+    Items {
+        items: Vec<JValue>,
+        idx: usize,
+    },
+    Seed {
+        current: JValue,
+        next: JValue,
+        first_pending: bool,
+        done: bool,
+    },
+    Generator {
+        next: JValue,
+        done: bool,
+    },
+    Map {
+        up: Box<SeqIter>,
+        f: JValue,
+    },
+    MapIndexed {
+        up: Box<SeqIter>,
+        f: JValue,
+        idx: i32,
+    },
+    MapNotNull {
+        up: Box<SeqIter>,
+        f: JValue,
+    },
+    Filter {
+        up: Box<SeqIter>,
+        f: JValue,
+    },
+    FilterNot {
+        up: Box<SeqIter>,
+        f: JValue,
+    },
+    FilterNotNull {
+        up: Box<SeqIter>,
+    },
+    Take {
+        up: Box<SeqIter>,
+        left: usize,
+    },
+    Drop {
+        up: Box<SeqIter>,
+        skip: usize,
+    },
+    TakeWhile {
+        up: Box<SeqIter>,
+        f: JValue,
+        done: bool,
+    },
+}
+
+impl SeqIter {
+    fn next(&mut self, vm: &mut Vm) -> Result<Option<JValue>, NatErr> {
+        match self {
+            SeqIter::Items { items, idx } => {
+                if *idx >= items.len() {
+                    return Ok(None);
+                }
+                let v = items[*idx];
+                *idx += 1;
+                Ok(Some(v))
+            }
+            SeqIter::Seed {
+                current,
+                next,
+                first_pending,
+                done,
+            } => {
+                if *done {
+                    return Ok(None);
+                }
+                if *first_pending {
+                    *first_pending = false;
+                    if current.is_null_ref() {
+                        *done = true;
+                        return Ok(None);
+                    }
+                    return Ok(Some(*current));
+                }
+                let f = *next;
+                let arg = *current;
+                let v = inv_virt(
+                    vm,
+                    f,
+                    "invoke",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[arg],
+                )?;
+                if v.is_null_ref() {
+                    *done = true;
+                    return Ok(None);
+                }
+                *current = v;
+                Ok(Some(v))
+            }
+            SeqIter::Generator { next, done } => {
+                if *done {
+                    return Ok(None);
+                }
+                let f = *next;
+                let v = inv_virt(vm, f, "invoke", "()Ljava/lang/Object;", &[])?;
+                if v.is_null_ref() {
+                    *done = true;
+                    return Ok(None);
+                }
+                Ok(Some(v))
+            }
+            SeqIter::Map { up, f } => {
+                let f = *f;
+                let Some(v) = up.next(vm)? else {
+                    return Ok(None);
+                };
+                let mapped = inv_virt(
+                    vm,
+                    f,
+                    "invoke",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[v],
+                )?;
+                Ok(Some(mapped))
+            }
+            SeqIter::MapIndexed { up, f, idx } => {
+                let f = *f;
+                let Some(v) = up.next(vm)? else {
+                    return Ok(None);
+                };
+                let current_idx = *idx;
+                *idx = current_idx.wrapping_add(1);
+                let idx_box = boxed(vm, "Ljava/lang/Integer;", Native::IntBox(current_idx))?;
+                let mapped = inv_virt(
+                    vm,
+                    f,
+                    "invoke",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[idx_box, v],
+                )?;
+                Ok(Some(mapped))
+            }
+            SeqIter::MapNotNull { up, f } => {
+                let f = *f;
+                loop {
+                    let Some(v) = up.next(vm)? else {
+                        return Ok(None);
+                    };
+                    let mapped = inv_virt(
+                        vm,
+                        f,
+                        "invoke",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[v],
+                    )?;
+                    if !mapped.is_null_ref() {
+                        return Ok(Some(mapped));
+                    }
+                }
+            }
+            SeqIter::Filter { up, f } => {
+                let f = *f;
+                loop {
+                    let Some(v) = up.next(vm)? else {
+                        return Ok(None);
+                    };
+                    let keep = inv_virt(
+                        vm,
+                        f,
+                        "invoke",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[v],
+                    )?;
+                    if int_of(vm, keep) != 0 {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+            SeqIter::FilterNot { up, f } => {
+                let f = *f;
+                loop {
+                    let Some(v) = up.next(vm)? else {
+                        return Ok(None);
+                    };
+                    let keep = inv_virt(
+                        vm,
+                        f,
+                        "invoke",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[v],
+                    )?;
+                    if int_of(vm, keep) == 0 {
+                        return Ok(Some(v));
+                    }
+                }
+            }
+            SeqIter::FilterNotNull { up } => loop {
+                let Some(v) = up.next(vm)? else {
+                    return Ok(None);
+                };
+                if !v.is_null_ref() {
+                    return Ok(Some(v));
+                }
+            },
+            SeqIter::Take { up, left } => {
+                let rem = *left;
+                if rem == 0 {
+                    return Ok(None);
+                }
+                *left = rem - 1;
+                up.next(vm)
+            }
+            SeqIter::Drop { up, skip } => {
+                let mut remaining = *skip;
+                while remaining > 0 {
+                    remaining -= 1;
+                    if up.next(vm)?.is_none() {
+                        *skip = 0;
+                        return Ok(None);
+                    }
+                }
+                *skip = 0;
+                up.next(vm)
+            }
+            SeqIter::TakeWhile { up, f, done } => {
+                if *done {
+                    return Ok(None);
+                }
+                let f = *f;
+                let Some(v) = up.next(vm)? else {
+                    *done = true;
+                    return Ok(None);
+                };
+                let keep = inv_virt(
+                    vm,
+                    f,
+                    "invoke",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                    &[v],
+                )?;
+                if int_of(vm, keep) == 0 {
+                    *done = true;
+                    return Ok(None);
+                }
+                Ok(Some(v))
+            }
         }
     }
-    seq_alloc(vm, out)
+}
+
+fn make_seq_iter(vm: &mut Vm, seq: JValue) -> Result<SeqIter, NatErr> {
+    if let Some(Native::List(items)) = payload(vm, seq) {
+        return Ok(SeqIter::Items {
+            items: items.clone(),
+            idx: 0,
+        });
+    }
+    let lazy = match payload(vm, seq) {
+        Some(Native::LazySequence(src)) => Some(src.clone()),
+        _ => None,
+    };
+    let Some(src) = lazy else {
+        let items = coll_elems(vm, seq)?;
+        return Ok(SeqIter::Items { items, idx: 0 });
+    };
+    match src {
+        SeqSource::Seed { seed, next } => Ok(SeqIter::Seed {
+            current: seed,
+            next,
+            first_pending: true,
+            done: false,
+        }),
+        SeqSource::Generator { next } => Ok(SeqIter::Generator { next, done: false }),
+        SeqSource::Upstream { upstream, op } => {
+            let up = Box::new(make_seq_iter(vm, upstream)?);
+            Ok(match op {
+                SeqOp::Map(f) => SeqIter::Map { up, f },
+                SeqOp::MapIndexed(f) => SeqIter::MapIndexed { up, f, idx: 0 },
+                SeqOp::MapNotNull(f) => SeqIter::MapNotNull { up, f },
+                SeqOp::Filter(f) => SeqIter::Filter { up, f },
+                SeqOp::FilterNot(f) => SeqIter::FilterNot { up, f },
+                SeqOp::FilterNotNull => SeqIter::FilterNotNull { up },
+                SeqOp::Take(n) => SeqIter::Take { up, left: n },
+                SeqOp::Drop(n) => SeqIter::Drop { up, skip: n },
+                SeqOp::TakeWhile(f) => SeqIter::TakeWhile {
+                    up,
+                    f,
+                    done: false,
+                },
+            })
+        }
+    }
+}
+
+fn seq_to_vec(vm: &mut Vm, seq: JValue) -> Result<Vec<JValue>, NatErr> {
+    if let Some(Native::List(items)) = payload(vm, seq) {
+        return Ok(items.clone());
+    }
+    let mut iter = make_seq_iter(vm, seq)?;
+    let mut out = Vec::new();
+    while let Some(v) = iter.next(vm)? {
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn sequence_to_list(vm: &mut Vm, args: &[JValue]) -> R {
+    let values = seq_to_vec(vm, args[0])?;
+    list_alloc(vm, values)
+}
+fn sequence_map(vm: &mut Vm, args: &[JValue]) -> R {
+    lazy_op(vm, args[0], SeqOp::Map(args[1]))
+}
+fn sequence_filter(vm: &mut Vm, args: &[JValue]) -> R {
+    lazy_op(vm, args[0], SeqOp::Filter(args[1]))
+}
+// wasm: Kotlin Function2<Int, T, R> erases to invoke(Object, Object)Object with boxed Integer.
+fn sequence_map_indexed(vm: &mut Vm, args: &[JValue]) -> R {
+    lazy_op(vm, args[0], SeqOp::MapIndexed(args[1]))
+}
+fn sequence_map_not_null(vm: &mut Vm, args: &[JValue]) -> R {
+    lazy_op(vm, args[0], SeqOp::MapNotNull(args[1]))
+}
+
+fn sequence_filter_not(vm: &mut Vm, args: &[JValue]) -> R {
+    lazy_op(vm, args[0], SeqOp::FilterNot(args[1]))
 }
 fn sequence_filter_not_null(vm: &mut Vm, args: &[JValue]) -> R {
-    let out = coll_elems(vm, args[0])?
-        .into_iter()
-        .filter(|v| !v.is_null_ref())
-        .collect();
-    seq_alloc(vm, out)
+    lazy_op(vm, args[0], SeqOp::FilterNotNull)
 }
 fn sequence_distinct(vm: &mut Vm, args: &[JValue]) -> R {
     let mut out: Vec<JValue> = Vec::new();
-    for value in coll_elems(vm, args[0])? {
+    for value in seq_to_vec(vm, args[0])? {
         let mut found = false;
         for existing in &out {
             if java_equals(vm, *existing, value)? {
@@ -131,7 +372,7 @@ fn sequence_distinct(vm: &mut Vm, args: &[JValue]) -> R {
     seq_alloc(vm, out)
 }
 fn sequence_distinct_by(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
+    let values = seq_to_vec(vm, args[0])?;
     let f = args[1];
     let mut keys: Vec<JValue> = Vec::new();
     let mut out = Vec::new();
@@ -158,7 +399,7 @@ fn sequence_distinct_by(vm: &mut Vm, args: &[JValue]) -> R {
     seq_alloc(vm, out)
 }
 fn sequence_sorted_with(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut values = coll_elems(vm, args[0])?;
+    let mut values = seq_to_vec(vm, args[0])?;
     let comparator = args[1];
     let mut err: Option<NatErr> = None;
     values.sort_by(|a, b| {
@@ -183,43 +424,24 @@ fn sequence_sorted_with(vm: &mut Vm, args: &[JValue]) -> R {
 }
 fn sequence_take(vm: &mut Vm, args: &[JValue]) -> R {
     let n = int_of(vm, args[1]).max(0) as usize;
-    let mut values = coll_elems(vm, args[0])?;
-    values.truncate(n);
-    seq_alloc(vm, values)
+    lazy_op(vm, args[0], SeqOp::Take(n))
 }
 fn sequence_drop(vm: &mut Vm, args: &[JValue]) -> R {
     let n = int_of(vm, args[1]).max(0) as usize;
-    let values = coll_elems(vm, args[0])?;
-    seq_alloc(vm, values.into_iter().skip(n).collect())
+    lazy_op(vm, args[0], SeqOp::Drop(n))
 }
 fn sequence_take_while(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
-    let f = args[1];
-    let mut out = Vec::new();
-    for value in values {
-        let keep = inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[value],
-        )?;
-        if int_of(vm, keep) == 0 {
-            break;
-        }
-        out.push(value);
-    }
-    seq_alloc(vm, out)
+    lazy_op(vm, args[0], SeqOp::TakeWhile(args[1]))
 }
 fn sequence_flatten(vm: &mut Vm, args: &[JValue]) -> R {
     let mut out = Vec::new();
-    for value in coll_elems(vm, args[0])? {
-        out.extend(coll_elems(vm, value)?);
+    for value in seq_to_vec(vm, args[0])? {
+        out.extend(seq_to_vec(vm, value)?);
     }
     seq_alloc(vm, out)
 }
 fn sequence_flat_map_iterable(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[0])?;
+    let values = seq_to_vec(vm, args[0])?;
     let f = args[1];
     let mut out = Vec::new();
     for value in values {
@@ -230,13 +452,19 @@ fn sequence_flat_map_iterable(vm: &mut Vm, args: &[JValue]) -> R {
             "(Ljava/lang/Object;)Ljava/lang/Object;",
             &[value],
         )?;
-        out.extend(coll_elems(vm, mapped)?);
+        let is_lazy = matches!(payload(vm, mapped), Some(Native::LazySequence(_)));
+        let inner = if is_lazy {
+            seq_to_vec(vm, mapped)?
+        } else {
+            coll_elems(vm, mapped)?
+        };
+        out.extend(inner);
     }
     seq_alloc(vm, out)
 }
 fn sequence_zip(vm: &mut Vm, args: &[JValue]) -> R {
-    let a = coll_elems(vm, args[0])?;
-    let b = coll_elems(vm, args[1])?;
+    let a = seq_to_vec(vm, args[0])?;
+    let b = seq_to_vec(vm, args[1])?;
     let mut out = Vec::with_capacity(a.len().min(b.len()));
     for (x, y) in a.into_iter().zip(b) {
         out.push(alloc(vm, "Lkotlin/Pair;", Native::Pair(x, y))?);
@@ -244,8 +472,8 @@ fn sequence_zip(vm: &mut Vm, args: &[JValue]) -> R {
     seq_alloc(vm, out)
 }
 fn sequence_zip_transform(vm: &mut Vm, args: &[JValue]) -> R {
-    let a = coll_elems(vm, args[0])?;
-    let b = coll_elems(vm, args[1])?;
+    let a = seq_to_vec(vm, args[0])?;
+    let b = seq_to_vec(vm, args[1])?;
     let f = args[2];
     let mut out = Vec::with_capacity(a.len().min(b.len()));
     for (x, y) in a.into_iter().zip(b) {
@@ -266,25 +494,148 @@ fn sequence_sequence_of(vm: &mut Vm, args: &[JValue]) -> R {
 fn sequence_empty(vm: &mut Vm, _args: &[JValue]) -> R {
     seq_alloc(vm, Vec::new())
 }
-fn sequence_as_iterable(_vm: &mut Vm, args: &[JValue]) -> R {
+fn sequence_as_iterable(vm: &mut Vm, args: &[JValue]) -> R {
+    let is_lazy = matches!(payload(vm, args[0]), Some(Native::LazySequence(_)));
+    if is_lazy {
+        let values = seq_to_vec(vm, args[0])?;
+        return seq_alloc(vm, values);
+    }
     Ok(args[0])
 }
 fn sequence_count(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Int(coll_elems(vm, args[0])?.len() as i32))
+    let mut iter = make_seq_iter(vm, args[0])?;
+    let mut count = 0i32;
+    while iter.next(vm)?.is_some() {
+        count = count.wrapping_add(1);
+    }
+    Ok(JValue::Int(count))
 }
 fn sequence_element_at(vm: &mut Vm, args: &[JValue]) -> R {
     let idx = int_of(vm, args[1]);
-    let values = coll_elems(vm, args[0])?;
-    if idx < 0 || idx as usize >= values.len() {
+    if idx < 0 {
         return Err(NatErr::Throw(vm.throwable_of(
             "Ljava/lang/IndexOutOfBoundsException;",
             format!("index {idx}"),
         )));
     }
-    Ok(values[idx as usize])
+    let mut iter = make_seq_iter(vm, args[0])?;
+    let mut i = 0i32;
+    while let Some(v) = iter.next(vm)? {
+        if i == idx {
+            return Ok(v);
+        }
+        i += 1;
+    }
+    Err(NatErr::Throw(vm.throwable_of(
+        "Ljava/lang/IndexOutOfBoundsException;",
+        format!("index {idx}"),
+    )))
+}
+fn sequence_first_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(Native::List(items)) = payload(vm, args[0]) {
+        return Ok(items.first().copied().unwrap_or(JValue::Null));
+    }
+    let mut iter = make_seq_iter(vm, args[0])?;
+    Ok(iter.next(vm)?.unwrap_or(JValue::Null))
+}
+fn sequence_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(Native::List(items)) = payload(vm, args[0]) {
+        return Ok(items.last().copied().unwrap_or(JValue::Null));
+    }
+    let mut iter = make_seq_iter(vm, args[0])?;
+    let mut last = JValue::Null;
+    while let Some(v) = iter.next(vm)? {
+        last = v;
+    }
+    Ok(last)
+}
+fn sequence_first(vm: &mut Vm, args: &[JValue]) -> R {
+    let from_list = match payload(vm, args[0]) {
+        Some(Native::List(items)) => Some(items.first().copied()),
+        _ => None,
+    };
+    if let Some(item) = from_list {
+        return match item {
+            Some(v) => Ok(v),
+            None => Err(no_such_elem(vm)),
+        };
+    }
+    let mut iter = make_seq_iter(vm, args[0])?;
+    let first = iter.next(vm)?;
+    match first {
+        Some(v) => Ok(v),
+        None => Err(no_such_elem(vm)),
+    }
+}
+fn sequence_last(vm: &mut Vm, args: &[JValue]) -> R {
+    let from_list = match payload(vm, args[0]) {
+        Some(Native::List(items)) => Some(items.last().copied()),
+        _ => None,
+    };
+    if let Some(item) = from_list {
+        return match item {
+            Some(v) => Ok(v),
+            None => Err(no_such_elem(vm)),
+        };
+    }
+    let mut iter = make_seq_iter(vm, args[0])?;
+    let mut last = None;
+    while let Some(v) = iter.next(vm)? {
+        last = Some(v);
+    }
+    match last {
+        Some(v) => Ok(v),
+        None => Err(no_such_elem(vm)),
+    }
+}
+fn sequence_max_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    let values = seq_to_vec(vm, args[0])?;
+    let mut best: Option<JValue> = None;
+    for value in values {
+        best = Some(match best {
+            None => value,
+            Some(b) => match java_cmp(vm, b, value)? {
+                Ordering::Less => value,
+                _ => b,
+            },
+        });
+    }
+    Ok(best.unwrap_or(JValue::Null))
+}
+fn seq_unique(vm: &mut Vm, seq: JValue) -> Result<Vec<JValue>, NatErr> {
+    let mut unique = Vec::new();
+    for value in seq_to_vec(vm, seq)? {
+        let mut found = false;
+        for existing in &unique {
+            if java_equals(vm, *existing, value)? {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            unique.push(value);
+        }
+    }
+    Ok(unique)
+}
+fn sequence_to_set(vm: &mut Vm, args: &[JValue]) -> R {
+    let values = seq_unique(vm, args[0])?;
+    alloc(vm, "Ljava/util/HashSet;", Native::Set(values))
+}
+fn sequence_to_sorted_set(vm: &mut Vm, args: &[JValue]) -> R {
+    let mut values = seq_unique(vm, args[0])?;
+    values.sort_by(|a, b| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    alloc(vm, "Ljava/util/HashSet;", Native::Set(values))
+}
+fn sequence_join_to_string_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = seq_to_vec(vm, args[0])?;
+    let list = list_alloc(vm, items)?;
+    let mut tmp = args.to_vec();
+    tmp[0] = list;
+    collections_join_to_string_default(vm, &tmp)
 }
 fn sequence_to_collection(vm: &mut Vm, args: &[JValue]) -> R {
-    let extra = coll_elems(vm, args[0])?;
+    let extra = seq_to_vec(vm, args[0])?;
     let Some(n) = payload_mut(vm, args[1]) else {
         return Err(npe(vm));
     };
@@ -294,40 +645,19 @@ fn sequence_to_collection(vm: &mut Vm, args: &[JValue]) -> R {
     }
     Ok(args[1])
 }
-const CAP: usize = 100_000;
 fn sequence_generate_with_seed(vm: &mut Vm, args: &[JValue]) -> R {
     let seed = args[0];
-    let f = args[1];
-    let mut out = Vec::new();
-    let mut cur = seed;
-    while !cur.is_null_ref() && out.len() < CAP {
-        out.push(cur);
-        cur = inv_virt(
-            vm,
-            f,
-            "invoke",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[cur],
-        )?;
-    }
-    seq_alloc(vm, out)
+    let next = args[1];
+    lazy_seq(vm, SeqSource::Seed { seed, next })
 }
 fn sequence_generate(vm: &mut Vm, args: &[JValue]) -> R {
-    let f = args[0];
-    let mut out = Vec::new();
-    loop {
-        let v = inv_virt(vm, f, "invoke", "()Ljava/lang/Object;", &[])?;
-        if v.is_null_ref() || out.len() >= CAP {
-            break;
-        }
-        out.push(v);
-    }
-    seq_alloc(vm, out)
+    let next = args[0];
+    lazy_seq(vm, SeqSource::Generator { next })
 }
 
-// wasm: `Sequence.iterator()` — iterate over materialized sequence items (used by `for (x in seq)`).
+// wasm: `Sequence.iterator()` — iterate over sequence items (used by `for (x in seq)`).
 fn sequence_iterator(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = coll_elems(vm, args[0])?;
+    let items = seq_to_vec(vm, args[0])?;
     let list = list_alloc(vm, items)?;
     alloc(
         vm,
@@ -503,38 +833,52 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
+        "first",
+        "(Lkotlin/sequences/Sequence;)Ljava/lang/Object;",
+        false,
+        sequence_first
+    ),
+    ne!(
+        "Lkotlin/sequences/SequencesKt;",
         "firstOrNull",
         "(Lkotlin/sequences/Sequence;)Ljava/lang/Object;",
         false,
-        collections_first_or_null
+        sequence_first_or_null
+    ),
+    ne!(
+        "Lkotlin/sequences/SequencesKt;",
+        "last",
+        "(Lkotlin/sequences/Sequence;)Ljava/lang/Object;",
+        false,
+        sequence_last
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
         "lastOrNull",
         "(Lkotlin/sequences/Sequence;)Ljava/lang/Object;",
         false,
-        collections_last_or_null
+        sequence_last_or_null
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
         "maxOrNull",
         "(Lkotlin/sequences/Sequence;)Ljava/lang/Comparable;",
         false,
-        collections_max_or_null
+        sequence_max_or_null
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
         "toSet",
         "(Lkotlin/sequences/Sequence;)Ljava/util/Set;",
         false,
-        setskt_to_set
+        sequence_to_set
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
         "toSortedSet",
         "(Lkotlin/sequences/Sequence;)Ljava/util/SortedSet;",
         false,
-        setskt_to_set
+        sequence_to_sorted_set
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",
@@ -548,7 +892,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "joinToString$default",
         "(Lkotlin/sequences/Sequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;ILjava/lang/CharSequence;Lkotlin/jvm/functions/Function1;ILjava/lang/Object;)Ljava/lang/String;",
         false,
-        collections_join_to_string_default
+        sequence_join_to_string_default
     ),
     ne!(
         "Lkotlin/sequences/SequencesKt;",

@@ -339,6 +339,17 @@ fn json_put_bool(vm: &mut Vm, args: &[JValue]) -> R {
     json_put_prim(vm, &[args[0], args[1], boxed])
 }
 
+fn json_remove(vm: &mut Vm, args: &[JValue]) -> R {
+    let key = jstr(vm, args[1])?;
+    let pairs = json_obj_mut(vm, args[0])?;
+    if let Some(pos) = pairs.iter().position(|(k, _)| *k == key) {
+        let (_, old) = pairs.remove(pos);
+        Ok(old)
+    } else {
+        Ok(JValue::Null)
+    }
+}
+
 fn json_opt_string(vm: &mut Vm, args: &[JValue]) -> R {
     let key = jstr(vm, args[1])?;
     let dflt = match args.len() {
@@ -630,7 +641,7 @@ pub(crate) const JSON_TABLE: &[NativeEntry] = &[
         "remove",
         "(Ljava/lang/String;)Ljava/lang/Object;",
         true,
-        json_get
+        json_remove
     ),
     ne!(
         "Lorg/json/JSONObject;",

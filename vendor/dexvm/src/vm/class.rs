@@ -4903,42 +4903,42 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
             sdef!(
                 "UP",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_up)
             ),
             sdef!(
                 "DOWN",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_down)
             ),
             sdef!(
                 "CEILING",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_ceiling)
             ),
             sdef!(
                 "FLOOR",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_floor)
             ),
             sdef!(
                 "HALF_UP",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_half_up)
             ),
             sdef!(
                 "HALF_DOWN",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_half_down)
             ),
             sdef!(
                 "HALF_EVEN",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_half_even)
             ),
             sdef!(
                 "UNNECESSARY",
                 "Ljava/math/RoundingMode;",
-                ShimValue::Lazy(native::lazy_rounding_mode)
+                ShimValue::Lazy(native::lazy_rounding_mode_unnecessary)
             ),
         ]
     ),

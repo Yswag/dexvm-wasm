@@ -19,6 +19,14 @@ pub(crate) use civil::components as civil_components;
 #[cfg(feature = "kotlin")]
 pub(crate) use util::random_uuid_string;
 pub(crate) use math::lazy_rounding_mode;
+pub(crate) use math::lazy_rounding_mode_up;
+pub(crate) use math::lazy_rounding_mode_down;
+pub(crate) use math::lazy_rounding_mode_ceiling;
+pub(crate) use math::lazy_rounding_mode_floor;
+pub(crate) use math::lazy_rounding_mode_half_up;
+pub(crate) use math::lazy_rounding_mode_half_down;
+pub(crate) use math::lazy_rounding_mode_half_even;
+pub(crate) use math::lazy_rounding_mode_unnecessary;
 pub(crate) use math::{
     lazy_bigint_one, lazy_bigint_ten, lazy_bigint_two, lazy_bigint_zero,
 };

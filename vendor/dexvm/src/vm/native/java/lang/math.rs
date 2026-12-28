@@ -108,7 +108,24 @@ pub(crate) fn math_ceil(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn math_rint(vm: &mut Vm, args: &[JValue]) -> R {
-    math_unop_f64(vm, args, f64::round)
+    let v = double_of(vm, args[0]);
+    let r = if !v.is_finite() {
+        v
+    } else {
+        let rounded = v.round();
+        if (v - v.trunc()).abs() == 0.5 {
+            let even = (rounded % 2.0) == 0.0;
+            if even {
+                rounded
+            } else {
+                rounded - v.signum()
+            }
+        } else {
+            rounded
+        }
+    };
+    let r = if r == 0.0 { v.signum() * 0.0 } else { r };
+    Ok(JValue::Double(r))
 }
 
 pub(crate) fn math_floor_div_int(vm: &mut Vm, args: &[JValue]) -> R {

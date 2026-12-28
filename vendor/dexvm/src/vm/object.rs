@@ -157,6 +157,37 @@ pub enum JsonVal {
     Null,
 }
 
+/// kotlinx.serialization Json configuration captured from `Json { ... }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonConfig {
+    pub ignore_unknown_keys: bool,
+    pub encode_defaults: bool,
+    pub explicit_nulls: bool,
+    pub lenient: bool,
+    pub allow_trailing_comma: bool,
+    pub allow_special_floating_point_values: bool,
+    pub pretty_print: bool,
+    pub use_array_polymorphism: bool,
+    pub coerce_input_values: bool,
+}
+
+impl Default for JsonConfig {
+    fn default() -> Self {
+        Self {
+            // Historically the VM skipped unknown keys; keep that unless a source sets it false.
+            ignore_unknown_keys: true,
+            encode_defaults: false,
+            explicit_nulls: true,
+            lenient: false,
+            allow_trailing_comma: false,
+            allow_special_floating_point_values: false,
+            pretty_print: false,
+            use_array_polymorphism: false,
+            coerce_input_values: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreferenceValue {
     Bool(bool),
@@ -193,6 +224,31 @@ pub enum WireValue {
     Fixed64(u64),
     Bytes(Vec<u8>),
     Fixed32(u32),
+}
+
+/// A lazy kotlin.sequences.Sequence operator applied to an upstream sequence.
+#[derive(Debug, Clone)]
+pub enum SeqOp {
+    Map(JValue),
+    MapIndexed(JValue),
+    MapNotNull(JValue),
+    Filter(JValue),
+    FilterNot(JValue),
+    FilterNotNull,
+    Take(usize),
+    Drop(usize),
+    TakeWhile(JValue),
+}
+
+/// Source of a lazy sequence. Evaluated on demand by kotlin/sequences.rs.
+#[derive(Debug, Clone)]
+pub enum SeqSource {
+    /// `generateSequence(seed, next)`: yields seed, then next(value) until null.
+    Seed { seed: JValue, next: JValue },
+    /// `generateSequence(next)`: calls the Function0 until it returns null.
+    Generator { next: JValue },
+    /// An operator over another sequence object.
+    Upstream { upstream: JValue, op: SeqOp },
 }
 
 /// Native (Rust-backed) objects. Objects of shim classes carry one of these
@@ -241,8 +297,8 @@ pub enum Native {
     Mutex {
         locked: bool,
     },
-    /// java.time.LocalDate (days since epoch).
-    LocalDay(u32),
+    /// java.time.LocalDate (signed days since epoch).
+    LocalDay(i64),
     /// java.time.Instant / ZonedDateTime (epoch millis).
     EpochMillis(i64),
     List(Vec<JValue>),
@@ -637,11 +693,16 @@ pub enum Native {
     },
     /// kotlin.Result failure marker: holds the wrapped throwable.
     ResultFailure(JValue),
-    /// Completed synchronous kotlinx.coroutines Deferred.
+    /// Synchronous kotlinx.coroutines Deferred. `completed` distinguishes an
+    /// explicitly completed deferred from an incomplete one; `error` is the
+    /// throwable stored by `completeExceptionally` / a failed `async` body.
     Deferred {
         value: JValue,
         error: JValue,
+        completed: bool,
     },
+    /// Lazy kotlin.sequences.Sequence (generateSequence / lazy operators).
+    LazySequence(SeqSource),
     /// wasm: kotlinx.coroutines CancellableContinuationImpl. `None` until
     /// resumed, so a `null` success value stays distinct from "not resumed".
     CancellableContinuation(Option<Result<JValue, JValue>>),
@@ -838,6 +899,8 @@ pub enum Native {
         /// SerializersModule attached to the Json that started the decode,
         /// used by `PolymorphicSerializer.deserialize`.
         module: Option<JValue>,
+        /// Json configuration attached to the Json that started the decode.
+        config: JsonConfig,
     },
     /// kotlin.Lazy (SynchronizedLazyImpl): memoized Function0.
     KotlinLazy {
@@ -854,15 +917,23 @@ pub enum Native {
     SerializersModule {
         polys: Vec<(JValue, Vec<(JValue, JValue)>, Option<JValue>)>,
     },
-    /// kotlinx.serialization Json instance carrying a SerializersModule.
+    /// kotlinx.serialization Json instance (and JsonBuilder state) carrying
+    /// an optional SerializersModule and JsonConfig.
     JsonWithModule {
-        module: JValue,
+        module: Option<JValue>,
+        config: JsonConfig,
     },
     /// kotlinx.serialization encoder state for one JSON value. Structured
     /// serializers append descriptor-named members before `endStructure`.
     JsonEncoder {
         value: Option<JsonVal>,
         elements: Vec<(String, JsonVal)>,
+    },
+    /// JsonEncoder carrying the Json configuration (encodeDefaults, explicitNulls).
+    JsonEncoderWithConfig {
+        value: Option<JsonVal>,
+        elements: Vec<(String, JsonVal)>,
+        config: JsonConfig,
     },
     /// kotlinx.serialization.protobuf decoder over parsed wire fields.
     ProtoDecoder {
@@ -889,6 +960,10 @@ pub enum Native {
         // wasm: SerialKind class descriptor & owning serializer for getKind/getElementDescriptor.
         kind_desc: &'static str,
         owner: JValue,
+    },
+    /// Marker descriptor wrapping another descriptor to report `isNullable == true`.
+    NullableSerialDescriptor {
+        inner: JValue,
     },
     /// wasm: ReferenceArraySerializer(elementClass, elementSerializer).
     ReferenceArraySerializer {
@@ -920,6 +995,10 @@ pub enum Native {
     },
     /// StringSerializer / IntSerializer / LongSerializer singleton marker.
     PrimitiveSerializer(PrimitiveSerializerKind),
+    /// `BuiltinSerializersKt.getNullable(inner)` wrapper serializer.
+    NullableSerializer {
+        inner: JValue,
+    },
 }
 
 /// app.cash.quickjs.QuickJs host state: one rquickjs runtime/context plus the
@@ -1047,10 +1126,31 @@ impl Native {
             Native::ProtoDecoder { .. } => {}
             Native::Throwable { cause, .. } => push(Some(cause), out),
             Native::ResultFailure(t) => push(Some(t), out),
-            Native::Deferred { value, error } => {
+            Native::Deferred {
+                value, error, ..
+            } => {
                 push(Some(value), out);
                 push(Some(error), out);
             }
+            Native::LazySequence(source) => match source {
+                SeqSource::Seed { seed, next } => {
+                    push(Some(seed), out);
+                    push(Some(next), out);
+                }
+                SeqSource::Generator { next } => push(Some(next), out),
+                SeqSource::Upstream { upstream, op } => {
+                    push(Some(upstream), out);
+                    match op {
+                        SeqOp::Map(f)
+                        | SeqOp::MapIndexed(f)
+                        | SeqOp::MapNotNull(f)
+                        | SeqOp::Filter(f)
+                        | SeqOp::FilterNot(f)
+                        | SeqOp::TakeWhile(f) => push(Some(f), out),
+                        SeqOp::FilterNotNull | SeqOp::Take(_) | SeqOp::Drop(_) => {}
+                    }
+                }
+            },
             Native::CancellableContinuation(result) => {
                 push(result.as_ref().map(|(Ok(v) | Err(v))| v), out);
             }
@@ -1196,10 +1296,17 @@ impl Native {
                     }
                 }
             }
-            Native::JsonWithModule { module } => push(Some(module), out),
+            Native::JsonWithModule { module, .. } => {
+                if let Some(module) = module {
+                    push(Some(module), out);
+                }
+            }
+            Native::NullableSerialDescriptor { inner } => push(Some(inner), out),
+            Native::NullableSerializer { inner } => push(Some(inner), out),
             Native::EnumSerializer { values, .. } => push_all(values, out),
             Native::Json(_)
             | Native::JsonEncoder { .. }
+            | Native::JsonEncoderWithConfig { .. }
             | Native::SerialDescriptor { .. }
             | Native::JsonElementSerializer
             | Native::PrimitiveSerializer(_) => {}

@@ -19,7 +19,141 @@ fn select_selector(selector: &str) -> Option<Matcher> {
     // wasm: rewrite literal `[attr~=lit]` to `[attr*="lit"]` since jsoup's `~=`
     // is a regex match (substring search), not CSS whitespace-word match.
     let rewritten = rewrite_literal_attr_regex(selector);
-    Matcher::new(&normalize_attr_values(&normalize_contains(&rewritten))).ok()
+    // wasm: jsoup class selectors match class tokens case-insensitively.
+    let class_rewritten = rewrite_class_selectors(&rewritten);
+    Matcher::new(&normalize_attr_values(&normalize_contains(&class_rewritten))).ok()
+}
+
+/// wasm: Rewrites CSS class tokens (`.foo`) to `[class~="foo" i]` so dom_query
+/// matches class names case-insensitively like jsoup. Pseudo arguments that
+/// take regex/text (where a dot must stay literal) are left untouched.
+fn rewrite_class_selectors(selector: &str) -> String {
+    if !selector.contains('.') {
+        return selector.to_string();
+    }
+    let s = selector;
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0usize;
+    let mut brackets = 0i32;
+    let mut quote: Option<char> = None;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if let Some(q) = quote {
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < s.len() {
+                let escaped = s[i..].chars().next().unwrap();
+                out.push(escaped);
+                i += escaped.len_utf8();
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            i += ch.len_utf8();
+            if i < s.len() {
+                let escaped = s[i..].chars().next().unwrap();
+                out.push(escaped);
+                i += escaped.len_utf8();
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            '[' => {
+                brackets += 1;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            ']' => {
+                brackets -= 1;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            ':' if brackets <= 0 => {
+                if let Some(end) = skip_text_pseudo(s, i) {
+                    out.push_str(&s[i..end]);
+                    i = end;
+                    continue;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            '.' if brackets <= 0 => {
+                let mut j = i + 1;
+                let mut raw = String::new();
+                while j < s.len() {
+                    let c = s[j..].chars().next().unwrap();
+                    if c == '\\' {
+                        raw.push(c);
+                        j += c.len_utf8();
+                        if j < s.len() {
+                            let escaped = s[j..].chars().next().unwrap();
+                            raw.push(escaped);
+                            j += escaped.len_utf8();
+                        }
+                        continue;
+                    }
+                    if c.is_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
+                        raw.push(c);
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !raw.is_empty() && !raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    out.push_str("[class~=\"");
+                    out.push_str(&raw);
+                    out.push_str("\" i]");
+                    i = j;
+                } else {
+                    out.push('.');
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// If `s[pos]` is a `:` introducing a pseudo whose argument can contain dots
+/// that are not class selectors, returns the index just past its `)`.
+fn skip_text_pseudo(s: &str, pos: usize) -> Option<usize> {
+    if !s[pos..].starts_with(':') {
+        return None;
+    }
+    let rest = &s[pos + 1..];
+    for name in [
+        "matchesown",
+        "matches",
+        "containsown",
+        "containsdata",
+        "contains",
+        "has-text",
+    ] {
+        if rest.len() > name.len()
+            && rest.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && rest.as_bytes()[name.len()] == b'('
+        {
+            let open = pos + 1 + name.len();
+            let track_quotes = name.starts_with("contains") || name == "has-text";
+            let close = find_paren_close(s, open, track_quotes)?;
+            return Some(close + 1);
+        }
+    }
+    None
 }
 
 /// wasm: In jsoup, `[attr~=regex]` tests whether `attr` matches `regex`
@@ -235,26 +369,275 @@ fn node_ref_of<'a>(doc: &'a Document, id: NodeId) -> NodeRef<'a> {
     NodeRef::new(id, &doc.tree)
 }
 
-/// jsoup element().select: includes the node itself when it matches
-/// (mirroring rakuyomi's compatibility layer).
-/// wasm: jsoup accepts selectors relative to an element (`container.select("> ul")`).
-/// dom_query treats a leading combinator as invalid, so handle that shape by
-/// matching the element's direct children.
-fn select_relative_children(root: NodeRef, selector: &str) -> Option<Vec<NodeId>> {
-    let rest = selector.trim_start().strip_prefix('>')?.trim();
+/// Attribute name as jsoup sees it (preserving XML's original case).
+fn attr_display_name(attr: &dom_query::Attr) -> String {
+    if let Some(prefix) = attr.name.prefix.as_ref() {
+        let p: &str = prefix;
+        if let Some(original) = p.strip_prefix(xml::XML_ORIG_NAME_MARK) {
+            return original.to_string();
+        }
+    }
+    let local: &str = attr.name.local.as_ref();
+    local.to_string()
+}
+
+/// jsoup Element.tagName() / nodeName(): HTML tag names are lowercase, XML
+/// parser preserves the original case (stored in the QualName prefix marker).
+fn element_display_name(node: NodeRef) -> String {
+    if let Some(q) = node.qual_name_ref() {
+        if let Some(prefix) = q.prefix.as_ref() {
+            let p: &str = prefix;
+            if let Some(original) = p.strip_prefix(xml::XML_ORIG_NAME_MARK) {
+                return original.to_string();
+            }
+        }
+        let local: &str = q.local.as_ref();
+        return local.to_string();
+    }
+    String::new()
+}
+
+/// Case-insensitive jsoup attribute lookup (HTML attrs are lowercased by
+/// html5ever; XML attrs keep original case only in the display prefix).
+fn attr_value_ci(node: NodeRef, name: &str) -> Option<String> {
+    if let Some(v) = node.attr(name) {
+        return Some(v.to_string());
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower != name {
+        if let Some(v) = node.attr(&lower) {
+            return Some(v.to_string());
+        }
+    }
+    for attr in node.attrs() {
+        let display = attr_display_name(&attr);
+        let local: &str = attr.name.local.as_ref();
+        if display.eq_ignore_ascii_case(name) || local.eq_ignore_ascii_case(name) {
+            let value: &str = attr.value.as_ref();
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn has_attr_ci(node: NodeRef, name: &str) -> bool {
+    attr_value_ci(node, name).is_some()
+}
+
+fn split_abs_prefix(name: &str) -> Option<&str> {
+    if name.len() >= 4 && name.as_bytes()[..4].eq_ignore_ascii_case(b"abs:") {
+        Some(&name[4..])
+    } else {
+        None
+    }
+}
+
+fn node_has_attr_jsoup(doc: &JsoupDocRef, node: NodeRef, name: &str) -> bool {
+    if let Some(rest) = split_abs_prefix(name) {
+        if has_attr_ci(node, rest) {
+            let raw = attr_value_ci(node, rest).unwrap_or_default();
+            if !jsoup_abs_attr(doc, &raw).is_empty() {
+                return true;
+            }
+        }
+    }
+    has_attr_ci(node, name)
+}
+
+fn element_attr_resolved(doc: &JsoupDocRef, node: NodeRef, name: &str) -> String {
+    let literal = attr_value_ci(node, name).unwrap_or_default();
+    if !literal.is_empty() {
+        return literal;
+    }
+    if let Some(rest) = split_abs_prefix(name) {
+        if let Some(raw) = attr_value_ci(node, rest) {
+            return jsoup_abs_attr(doc, &raw);
+        }
+    }
+    literal
+}
+
+#[derive(Clone, Copy)]
+enum RelComb {
+    Descendant,
+    Child,
+    Adjacent,
+    Sibling,
+}
+
+struct RelativeStep<'a> {
+    first: &'a str,
+    next: Option<(RelComb, &'a str)>,
+}
+
+fn split_relative_step(s: &str) -> Option<RelativeStep<'_>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut brackets = 0i32;
+    let mut parens = 0i32;
+    let mut quote: Option<char> = None;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if let Some(q) = quote {
+            if ch == '\\' {
+                i += ch.len_utf8();
+                if i < s.len() {
+                    i += s[i..].chars().next().unwrap().len_utf8();
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '\\' {
+            i += ch.len_utf8();
+            if i < s.len() {
+                i += s[i..].chars().next().unwrap().len_utf8();
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            '[' => brackets += 1,
+            ']' => brackets -= 1,
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            _ => {}
+        }
+        if brackets <= 0 && parens <= 0 {
+            if ch.is_whitespace() {
+                let ws_start = i;
+                let mut j = i;
+                while j < s.len() && s[j..].chars().next().unwrap().is_whitespace() {
+                    j += s[j..].chars().next().unwrap().len_utf8();
+                }
+                if j >= s.len() {
+                    break;
+                }
+                let next = s[j..].chars().next().unwrap();
+                if matches!(next, '>' | '+' | '~') {
+                    let comb = match next {
+                        '>' => RelComb::Child,
+                        '+' => RelComb::Adjacent,
+                        _ => RelComb::Sibling,
+                    };
+                    let mut k = j + next.len_utf8();
+                    while k < s.len() && s[k..].chars().next().unwrap().is_whitespace() {
+                        k += s[k..].chars().next().unwrap().len_utf8();
+                    }
+                    return Some(RelativeStep {
+                        first: &s[..ws_start],
+                        next: Some((comb, &s[k..])),
+                    });
+                }
+                return Some(RelativeStep {
+                    first: &s[..ws_start],
+                    next: Some((RelComb::Descendant, &s[j..])),
+                });
+            }
+            if matches!(ch, '>' | '+' | '~') {
+                let comb = match ch {
+                    '>' => RelComb::Child,
+                    '+' => RelComb::Adjacent,
+                    _ => RelComb::Sibling,
+                };
+                let mut k = i + ch.len_utf8();
+                while k < s.len() && s[k..].chars().next().unwrap().is_whitespace() {
+                    k += s[k..].chars().next().unwrap().len_utf8();
+                }
+                return Some(RelativeStep {
+                    first: &s[..i],
+                    next: Some((comb, &s[k..])),
+                });
+            }
+        }
+        i += ch.len_utf8();
+    }
+    Some(RelativeStep {
+        first: s,
+        next: None,
+    })
+}
+
+fn resolve_relative(
+    doc: &Document,
+    anchor: NodeRef,
+    comb: RelComb,
+    chain: &str,
+) -> Vec<NodeId> {
+    let Some(step) = split_relative_step(chain) else {
+        return Vec::new();
+    };
+    if step.first.is_empty() {
+        return Vec::new();
+    }
+    let candidates: Vec<NodeRef> = match comb {
+        RelComb::Child => anchor.element_children(),
+        RelComb::Descendant => anchor
+            .descendants()
+            .into_iter()
+            .filter(|n| n.is_element())
+            .collect(),
+        RelComb::Adjacent => anchor.next_element_sibling().into_iter().collect(),
+        RelComb::Sibling => {
+            let mut out = Vec::new();
+            let mut cur = anchor.next_element_sibling();
+            while let Some(n) = cur {
+                out.push(n);
+                cur = n.next_element_sibling();
+            }
+            out
+        }
+    };
+    let mut out = Vec::new();
+    for cand in candidates {
+        if !node_matches_selector(doc, cand, step.first) {
+            continue;
+        }
+        match step.next {
+            None => {
+                if !out.contains(&cand.id) {
+                    out.push(cand.id);
+                }
+            }
+            Some((next_comb, next_chain)) => {
+                for id in resolve_relative(doc, cand, next_comb, next_chain) {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// wasm: jsoup accepts selectors relative to an element (`container.select("> ul")`,
+/// `select("+ p")`, `select("~ div")`, and chains like `select("> a b")`).
+/// dom_query rejects a leading combinator, so resolve relative chains ourselves.
+fn select_relative_matches(doc: &Document, root: NodeRef, selector: &str) -> Option<Vec<NodeId>> {
+    let s = selector.trim_start();
+    let comb = match s.chars().next()? {
+        '>' => RelComb::Child,
+        '+' => RelComb::Adjacent,
+        '~' => RelComb::Sibling,
+        _ => return None,
+    };
+    let rest = s[1..].trim_start();
     if rest.is_empty() {
         return Some(Vec::new());
     }
-    let Some(matcher) = select_selector(rest) else {
-        return Some(Vec::new());
-    };
-    let mut out = Vec::new();
-    for child in root.children() {
-        if matcher.match_element(&child) {
-            out.push(child.id);
-        }
-    }
-    Some(out)
+    Some(resolve_relative(doc, root, comb, rest))
 }
 
 /// wasm: which text a jsoup `:contains*` pseudo-class looks at.
@@ -266,45 +649,6 @@ enum ContainsKind {
     Own,
 }
 
-/// A `:contains*(needle)` found in a selector, with the text around it.
-struct ContainsPseudo {
-    before: String,
-    kind: ContainsKind,
-    needle: String,
-    after: String,
-}
-
-/// Splits off the first `:contains*` pseudo-class. The CSS engine only knows a
-/// case-sensitive `:contains`, so all of them are evaluated here.
-fn split_contains(selector: &str) -> Option<ContainsPseudo> {
-    let markers = [
-        (":containsData(", ContainsKind::All),
-        (":containsOwn(", ContainsKind::Own),
-        (":contains(", ContainsKind::All),
-    ];
-    let (pos, marker, kind) = markers
-        .iter()
-        .filter_map(|(marker, kind)| selector.find(marker).map(|pos| (pos, *marker, *kind)))
-        .min_by_key(|(pos, _, _)| *pos)?;
-    let arg = &selector[pos + marker.len()..];
-    let mut depth = 1;
-    let end = arg.char_indices().find_map(|(i, c)| {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-        (depth == 0).then_some(i)
-    })?;
-    let needle = arg[..end].trim().trim_matches(|c| c == '"' || c == '\'');
-    Some(ContainsPseudo {
-        before: selector[..pos].to_string(),
-        kind,
-        needle: normalize_text(needle),
-        after: arg[end + 1..].to_string(),
-    })
-}
-
 /// jsoup compares `:contains*` text lowercased and with whitespace collapsed.
 fn normalize_text(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -313,56 +657,279 @@ fn normalize_text(text: &str) -> String {
 
 fn node_text_contains(node: &NodeRef, kind: ContainsKind, needle: &str) -> bool {
     let text = match kind {
+        // dom_query's text() includes raw <script>/<style> contents, needed by :containsData.
         ContainsKind::All => node.text().to_string(),
-        ContainsKind::Own => node
-            .children()
-            .iter()
-            .filter(|child| child.is_text())
-            .map(|child| child.text().to_string())
-            .collect(),
+        ContainsKind::Own => soup_own_text(*node),
     };
     normalize_text(&text).contains(needle)
 }
 
-/// Selects with a `:contains*` pseudo-class anywhere in the selector: elements
-/// satisfying it are tagged with a temporary attribute, which takes its place.
-fn select_containing(doc: &Document, root: NodeRef, pseudo: ContainsPseudo) -> Vec<NodeId> {
-    let ContainsPseudo {
-        before,
-        kind,
-        needle,
-        after,
-    } = pseudo;
-    // On the last compound it can simply filter the matches.
-    let nested = before.matches('(').count() != before.matches(')').count();
-    if after.trim().is_empty() && !nested && !before.contains(',') {
-        let ends_compound = before.ends_with(|c: char| c.is_whitespace() || ">+~".contains(c));
-        let base = if before.is_empty() || ends_compound {
-            format!("{before}*")
-        } else {
-            before
-        };
-        let mut ids = select_matches(doc, root, &base);
-        ids.retain(|id| node_text_contains(&NodeRef::new(*id, &doc.tree), kind, &needle));
-        return ids;
+struct PseudoCall {
+    start: usize,
+    end: usize,
+    name: &'static str,
+    arg: String,
+}
+
+const PSEUDO_NAMES: &[&str] = &[
+    "containsdata",
+    "containsown",
+    "contains",
+    "matchesown",
+    "matches",
+    "eq",
+    "lt",
+    "gt",
+];
+
+/// Finds the closing `)` matching the `(` at `open`. Escapes and regex
+/// character classes are skipped; quotes are only tracked for contains-style
+/// arguments (regexes commonly contain unmatched apostrophes).
+fn find_paren_close(s: &str, open: usize, track_quotes: bool) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 1i32;
+    let mut i = open + 1;
+    let mut quote: Option<u8> = None;
+    let mut in_class = false;
+    let track_class = !track_quotes;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += s[i..].chars().next()?.len_utf8();
+            }
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' if track_quotes => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'[' if track_class => {
+                in_class = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => {
+                i += s[i..].chars().next()?.len_utf8();
+            }
+        }
     }
-    let mut tag = 0;
-    while before.contains(&format!("[data-dexvm-contains-{tag}]")) {
+    None
+}
+
+fn find_first_pseudo_call(selector: &str) -> Option<PseudoCall> {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut brackets = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = selector[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = selector[i..].chars().next()?;
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                brackets += 1;
+                i += 1;
+                continue;
+            }
+            b']' => {
+                brackets -= 1;
+                i += 1;
+                continue;
+            }
+            b':' if brackets <= 0 => {
+                let rest = &selector[i + 1..];
+                for name in PSEUDO_NAMES {
+                    let name: &'static str = *name;
+                    if rest.len() > name.len()
+                        && rest.as_bytes()[..name.len()]
+                            .eq_ignore_ascii_case(name.as_bytes())
+                        && rest.as_bytes()[name.len()] == b'('
+                    {
+                        let open = i + 1 + name.len();
+                        let track_quotes = name.starts_with("contains");
+                        if let Some(close) = find_paren_close(selector, open, track_quotes) {
+                            return Some(PseudoCall {
+                                start: i,
+                                end: close + 1,
+                                name,
+                                arg: selector[open + 1..close].to_string(),
+                            });
+                        }
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let ch = selector[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Tags every element satisfying a Rust-side predicate with a temporary
+/// attribute, replaces the unsupported selector fragment with that attribute,
+/// and lets the normal selector pipeline evaluate the rest.
+fn apply_tag_filter(
+    doc: &Document,
+    root: NodeRef,
+    selector: &str,
+    start: usize,
+    end: usize,
+    ids: &[NodeId],
+) -> Vec<NodeId> {
+    let before = &selector[..start];
+    let after = &selector[end..];
+    let mut tag = 0u32;
+    let attr = loop {
+        let candidate = format!("data-dexvm-post-{tag}");
+        if !selector.contains(&candidate) {
+            break candidate;
+        }
         tag += 1;
+    };
+    for id in ids {
+        NodeRef::new(*id, &doc.tree).set_attr(&attr, "");
     }
-    let attr = format!("data-dexvm-contains-{tag}");
-    let tagged: Vec<NodeRef> = std::iter::once(root)
+    let replacement = format!("{before}[{attr}]{after}");
+    let out = select_matches(doc, root, &replacement);
+    for id in ids {
+        NodeRef::new(*id, &doc.tree).remove_attr(&attr);
+    }
+    out
+}
+
+fn element_sibling_index(node: NodeRef) -> usize {
+    let mut idx = 0usize;
+    let mut cur = node.prev_element_sibling();
+    while let Some(prev) = cur {
+        idx += 1;
+        cur = prev.prev_element_sibling();
+    }
+    idx
+}
+
+fn element_candidates<'a>(root: NodeRef<'a>) -> impl Iterator<Item = NodeRef<'a>> {
+    std::iter::once(root)
         .chain(root.descendants())
-        .filter(|node| node.is_element() && node_text_contains(node, kind, &needle))
-        .collect();
-    for node in &tagged {
-        node.set_attr(&attr, "");
-    }
-    let ids = select_matches(doc, root, &format!("{before}[{attr}]{after}"));
-    for node in &tagged {
-        node.remove_attr(&attr);
-    }
-    ids
+        .filter(|node| node.is_element())
+}
+
+fn select_pseudo(doc: &Document, root: NodeRef, selector: &str, call: PseudoCall) -> Vec<NodeId> {
+    let ids: Vec<NodeId> = match call.name {
+        "contains" | "containsdata" | "containsown" => {
+            let kind = if call.name == "containsown" {
+                ContainsKind::Own
+            } else {
+                ContainsKind::All
+            };
+            let needle = normalize_text(
+                call.arg
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\''),
+            );
+            element_candidates(root)
+                .filter(|node| node_text_contains(node, kind, &needle))
+                .map(|node| node.id)
+                .collect()
+        }
+        "matches" | "matchesown" => {
+            let Ok(re) = fancy_regex::Regex::new(call.arg.trim()) else {
+                return Vec::new();
+            };
+            let own = call.name == "matchesown";
+            element_candidates(root)
+                .filter(|node| {
+                    let text = if own {
+                        soup_own_text(*node)
+                    } else {
+                        soup_text(*node)
+                    };
+                    re.is_match(&text).unwrap_or(false)
+                })
+                .map(|node| node.id)
+                .collect()
+        }
+        "eq" | "lt" | "gt" => {
+            let Ok(index) = call.arg.trim().parse::<i32>() else {
+                return Vec::new();
+            };
+            element_candidates(root)
+                .filter(|node| {
+                    let sib = element_sibling_index(*node) as i32;
+                    match call.name {
+                        "eq" => sib == index,
+                        "lt" => sib < index,
+                        _ => sib > index,
+                    }
+                })
+                .map(|node| node.id)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    apply_tag_filter(doc, root, selector, call.start, call.end, &ids)
 }
 
 /// Splits a selector list on commas that are not inside `[...]`, `(...)` or quotes.
@@ -389,6 +956,199 @@ fn split_top_level_commas(selector: &str) -> Vec<&str> {
     parts
 }
 
+enum AttrSpecialKind {
+    NotEqual { attr: String, value: String },
+    NameStartsWith { prefix: String },
+}
+
+struct AttrSpecial {
+    start: usize,
+    end: usize,
+    kind: AttrSpecialKind,
+}
+
+fn find_bracket_close(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next()?.len_utf8();
+                }
+            }
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b']' => return Some(i),
+            _ => i += s[i..].chars().next()?.len_utf8(),
+        }
+    }
+    None
+}
+
+fn find_unquoted(s: &str, needle: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if s[i..].starts_with(needle) {
+            return Some(i);
+        }
+        let ch = s[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn find_first_attr_selector_special(selector: &str) -> Option<AttrSpecial> {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    i += selector[i..].chars().next()?.len_utf8();
+                }
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += selector[i..].chars().next()?.len_utf8();
+                }
+            }
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'[' => {
+                let close = find_bracket_close(selector, i)?;
+                let content = selector[i + 1..close].trim();
+                if content.starts_with('^') && !content.starts_with("^=") {
+                    let prefix = content[1..].trim();
+                    if !prefix.is_empty() && !prefix.contains('=') {
+                        return Some(AttrSpecial {
+                            start: i,
+                            end: close + 1,
+                            kind: AttrSpecialKind::NameStartsWith {
+                                prefix: unquote_attr_val(prefix).to_string(),
+                            },
+                        });
+                    }
+                }
+                if let Some(op) = find_unquoted(content, "!=") {
+                    let attr = content[..op].trim();
+                    let raw = content[op + 2..].trim();
+                    if !attr.is_empty() && !attr.chars().any(|c| c.is_whitespace()) {
+                        return Some(AttrSpecial {
+                            start: i,
+                            end: close + 1,
+                            kind: AttrSpecialKind::NotEqual {
+                                attr: attr.to_string(),
+                                value: unquote_attr_val(raw).to_string(),
+                            },
+                        });
+                    }
+                }
+                i = close + 1;
+            }
+            _ => {
+                i += selector[i..].chars().next()?.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn selector_needs_custom(selector: &str) -> bool {
+    let trimmed = selector.trim_start();
+    if trimmed.starts_with('>') || trimmed.starts_with('+') || trimmed.starts_with('~') {
+        return true;
+    }
+    if selector.contains('|') {
+        return true;
+    }
+    let rewritten = rewrite_literal_attr_regex(selector);
+    split_attr_regex(&rewritten).is_some()
+        || find_first_attr_selector_special(&rewritten).is_some()
+        || find_first_pseudo_call(&rewritten).is_some()
+}
+
+fn node_matches_selector(doc: &Document, node: NodeRef, selector: &str) -> bool {
+    if !node.is_element() {
+        return false;
+    }
+    let parts = split_top_level_commas(selector);
+    if parts.len() > 1 {
+        return parts
+            .iter()
+            .any(|part| node_matches_selector(doc, node, part.trim()));
+    }
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !selector_needs_custom(trimmed) {
+        if let Some(matcher) = select_selector(trimmed) {
+            return matcher.match_element(&node);
+        }
+        return false;
+    }
+    if trimmed.starts_with('>') || trimmed.starts_with('+') || trimmed.starts_with('~') {
+        return select_matches(doc, node, selector).contains(&node.id);
+    }
+    select_matches(doc, doc.root(), selector).contains(&node.id)
+}
+
 fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> {
     let parts = split_top_level_commas(selector);
     if parts.len() > 1 {
@@ -409,9 +1169,8 @@ fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> 
         };
         let mut matched = select_matches(doc, root, &left);
         matched.retain(|id| {
-            NodeRef::new(*id, &doc.tree)
-                .attr(&attr)
-                .map(|v| re.is_match(v.as_ref()).unwrap_or(false))
+            attr_value_ci(NodeRef::new(*id, &doc.tree), &attr)
+                .map(|v| re.is_match(&v).unwrap_or(false))
                 .unwrap_or(false)
         });
         if let Some(tail) = tail {
@@ -428,17 +1187,53 @@ fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> 
         }
         return matched;
     }
-    match split_contains(&rewritten) {
-        Some(pseudo) => select_containing(doc, root, pseudo),
-        None => select_matches_inner(root, &rewritten),
+    let attr_special = find_first_attr_selector_special(&rewritten);
+    let mut pseudo_call = find_first_pseudo_call(&rewritten);
+    let pseudo_first = match (&attr_special, &pseudo_call) {
+        (Some(special), Some(call)) => call.start < special.start,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if pseudo_first {
+        if let Some(call) = pseudo_call.take() {
+            return select_pseudo(doc, root, &rewritten, call);
+        }
     }
+    if let Some(special) = attr_special {
+        let ids: Vec<NodeId> = element_candidates(root)
+            .filter(|node| match &special.kind {
+                AttrSpecialKind::NotEqual { attr, value } => {
+                    let actual = attr_value_ci(*node, attr).unwrap_or_default();
+                    !actual.to_lowercase().eq(&value.to_lowercase())
+                }
+                AttrSpecialKind::NameStartsWith { prefix } => {
+                    let want = prefix.to_lowercase();
+                    node.attrs().iter().any(|a| {
+                        let key: &str = a.name.local.as_ref();
+                        key.to_lowercase().starts_with(&want)
+                    })
+                }
+            })
+            .map(|node| node.id)
+            .collect();
+        return apply_tag_filter(doc, root, &rewritten, special.start, special.end, &ids);
+    }
+    if let Some(call) = pseudo_call {
+        return select_pseudo(doc, root, &rewritten, call);
+    }
+    select_matches_inner(doc, root, &rewritten)
 }
 
-fn select_matches_inner(root: NodeRef, selector: &str) -> Vec<NodeId> {
-    if let Some(ids) = select_relative_children(root, selector) {
+fn select_matches_inner(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> {
+    let namespaced = if selector.contains('|') {
+        xml::rewrite_namespaces(doc, selector)
+    } else {
+        selector.to_string()
+    };
+    if let Some(ids) = select_relative_matches(doc, root, &namespaced) {
         return ids;
     }
-    let Some(matcher) = select_selector(selector) else {
+    let Some(matcher) = select_selector(&namespaced) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -699,11 +1494,7 @@ fn select_first_at(vm: &mut Vm, doc: JsoupDocRef, node: NodeId, selector: &str) 
     let out_id = {
         let d = &*doc.doc;
         let node_ref = NodeRef::new(node, &d.tree);
-        if split_contains(selector).is_some()
-            || selector.trim_start().starts_with('>')
-            || selector.contains("~=")
-            || selector.contains('|')
-        {
+        if selector_needs_custom(selector) {
             let ids = select_matches(d, node_ref, selector);
             return match ids.first() {
                 Some(id) => alloc(
@@ -773,7 +1564,7 @@ pub(crate) fn element_val(vm: &mut Vm, args: &[JValue]) -> R {
     {
         node.text().to_string()
     } else {
-        node.attr("value").unwrap_or_default().to_string()
+        attr_value_ci(node, "value").unwrap_or_default()
     };
     Ok(vm.alloc_string(&value))
 }
@@ -784,14 +1575,7 @@ pub(crate) fn element_attr(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload0.and_then(element_id_of).ok_or_else(|| npe(vm))?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    let (abs, name) = match name.strip_prefix("abs:") {
-        Some(n) => (true, n.to_string()),
-        None => (false, name),
-    };
-    let mut v = node.attr(&name).unwrap_or_default().to_string();
-    if abs {
-        v = jsoup_abs_attr(&doc, &v);
-    }
+    let v = element_attr_resolved(&doc, node, &name);
     Ok(vm.alloc_string(&v))
 }
 
@@ -902,7 +1686,7 @@ pub(crate) fn element_abs_url(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload0.and_then(element_id_of).ok_or_else(|| npe(vm))?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    let v = node.attr(&name).unwrap_or_default().to_string();
+    let v = attr_value_ci(node, &name).unwrap_or_default();
     Ok(vm.alloc_string(&jsoup_abs_attr(&doc, &v)))
 }
 
@@ -912,7 +1696,8 @@ pub(crate) fn element_has_attr(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload0.and_then(element_id_of).ok_or_else(|| npe(vm))?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    Ok(JValue::Int(i32::from(node.has_attr(&name))))
+    let has = node_has_attr_jsoup(&doc, node, &name);
+    Ok(JValue::Int(i32::from(has)))
 }
 
 pub(crate) fn element_id_attr(vm: &mut Vm, args: &[JValue]) -> R {
@@ -921,12 +1706,13 @@ pub(crate) fn element_id_attr(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload0.and_then(element_id_of).ok_or_else(|| npe(vm))?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    Ok(vm.alloc_string(&node.attr("id").unwrap_or_default()))
+    let value = attr_value_ci(node, "id").unwrap_or_default();
+    Ok(vm.alloc_string(&value))
 }
 
 fn element_class_name(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
-    let class = node_ref_of(&doc.doc, id).attr("class").unwrap_or_default();
+    let class = attr_value_ci(node_ref_of(&doc.doc, id), "class").unwrap_or_default();
     Ok(new_str(vm, class.trim()))
 }
 
@@ -936,7 +1722,7 @@ pub(crate) fn element_tag_name(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload0.and_then(element_id_of).ok_or_else(|| npe(vm))?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    let tag = node.node_name().unwrap_or_default().to_lowercase();
+    let tag = element_display_name(node);
     Ok(vm.alloc_string(&tag))
 }
 
@@ -1074,20 +1860,14 @@ pub(crate) fn elements_attr(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let name = jsoup_first_selector_arg(vm, args)?;
-    let (abs, name) = match name.strip_prefix("abs:") {
-        Some(n) => (true, n.to_string()),
-        None => (false, name),
-    };
     let d = &*doc.doc;
     let mut value = String::new();
     for id in &ids {
-        if let Some(v) = node_ref_of(d, *id).attr(&name) {
-            value = v.to_string();
+        let node = node_ref_of(d, *id);
+        if node_has_attr_jsoup(&doc, node, &name) {
+            value = element_attr_resolved(&doc, node, &name);
             break;
         }
-    }
-    if abs {
-        value = jsoup_abs_attr(&doc, &value);
     }
     Ok(vm.alloc_string(&value))
 }
@@ -1098,19 +1878,14 @@ pub(crate) fn elements_each_attr(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let name = jsoup_first_selector_arg(vm, args)?;
-    let (abs, name) = match name.strip_prefix("abs:") {
-        Some(n) => (true, n.to_string()),
-        None => (false, name),
-    };
     let d = &*doc.doc;
     let mut items = Vec::new();
     for id in &ids {
-        let Some(mut v) = node_ref_of(d, *id).attr(&name).map(|v| v.to_string()) else {
+        let node = node_ref_of(d, *id);
+        if !node_has_attr_jsoup(&doc, node, &name) {
             continue;
-        };
-        if abs {
-            v = jsoup_abs_attr(&doc, &v);
         }
+        let v = element_attr_resolved(&doc, node, &name);
         items.push(vm.alloc_string(&v));
     }
     list_alloc(vm, items)
@@ -1622,8 +2397,10 @@ pub(crate) fn jsoup_node_name(vm: &mut Vm, args: &[JValue]) -> R {
             let n = node_ref_of(&doc.doc, *id);
             let name = if n.is_text() {
                 "#text".to_string()
+            } else if n.is_comment() {
+                "#comment".to_string()
             } else {
-                n.node_name().unwrap_or_default().to_lowercase()
+                element_display_name(n)
             };
             Ok(new_str(vm, &name))
         }
@@ -1649,17 +2426,22 @@ pub(crate) fn element_whole_own_text(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
-    let text: String = node
-        .children()
-        .iter()
-        .filter(|c| c.is_text())
-        .map(|c| c.text().to_string())
-        .collect();
+    let mut text = String::new();
+    for child in node.children() {
+        if child.is_text() {
+            text.push_str(child.text().as_ref());
+        } else if child
+            .node_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("br"))
+        {
+            text.push('\n');
+        }
+    }
     Ok(new_str(vm, &text))
 }
 
 fn has_class_ci(node: NodeRef, cls: &str) -> bool {
-    node.attr("class").is_some_and(|classes| {
+    attr_value_ci(node, "class").is_some_and(|classes| {
         classes
             .split_ascii_whitespace()
             .any(|c| c.eq_ignore_ascii_case(cls))
@@ -1796,13 +2578,10 @@ pub(crate) fn element_next_sibling_node(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn element_closest(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
     let sel = jstr(vm, args[1])?;
-    let Some(matcher) = select_selector(&normalize_contains(&sel)) else {
-        return Ok(JValue::Null);
-    };
     let d = &*doc.doc;
     let mut cur = Some(node_ref_of(d, id));
     while let Some(n) = cur {
-        if n.is_element() && matcher.match_element(&n) {
+        if n.is_element() && node_matches_selector(d, n, &sel) {
             return alloc(
                 vm,
                 "Lorg/jsoup/nodes/Element;",
@@ -1900,23 +2679,32 @@ pub(crate) fn document_create_element(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn elements_clone(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, ids) = elements_payload(vm, args[0])?;
-    if ids.len() > 1 {
-        log::warn!(
-            "jsoup Elements.clone: {} elements, only the first is cloned",
-            ids.len()
-        );
+    if ids.is_empty() {
+        return jsoup_elements(vm, doc, Vec::new());
     }
-    match ids.first() {
-        Some(id) => {
-            let frag = node_ref_of(&doc.doc, *id).to_fragment();
-            let refd = JsoupDocRef::new(frag);
-            let Some(cid) = fragment_first_element(&refd.doc) else {
-                return jsoup_elements(vm, refd, Vec::new());
-            };
-            jsoup_elements(vm, refd, vec![cid])
-        }
-        None => jsoup_elements(vm, doc, Vec::new()),
+    if ids.len() == 1 {
+        let frag = node_ref_of(&doc.doc, ids[0]).to_fragment();
+        let refd = JsoupDocRef::new(frag);
+        let Some(cid) = fragment_first_element(&refd.doc) else {
+            return jsoup_elements(vm, refd, Vec::new());
+        };
+        return jsoup_elements(vm, refd, vec![cid]);
     }
+    let d = &*doc.doc;
+    let mut html = String::new();
+    for id in &ids {
+        html.push_str(node_ref_of(d, *id).html().as_ref());
+    }
+    let frag = Document::fragment(html);
+    let refd = JsoupDocRef::new(frag);
+    let cloned: Vec<NodeId> = refd
+        .doc
+        .html_root()
+        .element_children()
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    jsoup_elements(vm, refd, cloned)
 }
 
 pub(crate) fn element_attributes(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1924,11 +2712,8 @@ pub(crate) fn element_attributes(vm: &mut Vm, args: &[JValue]) -> R {
     let d = &*doc.doc;
     let mut items = Vec::new();
     for a in node_ref_of(d, id).attrs() {
-        items.push(attribute_alloc(
-            vm,
-            a.name.local.as_ref(),
-            a.value.as_ref(),
-        )?);
+        let key = attr_display_name(&a);
+        items.push(attribute_alloc(vm, &key, a.value.as_ref())?);
     }
     alloc(vm, "Lorg/jsoup/nodes/Attributes;", Native::List(items))
 }
@@ -1941,8 +2726,7 @@ pub(crate) fn element_remove(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn element_class_names(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
-    let classes = node_ref_of(&doc.doc, id)
-        .class()
+    let classes = attr_value_ci(node_ref_of(&doc.doc, id), "class")
         .map(|c| {
             c.split_whitespace()
                 .map(|s| new_str(vm, s))
@@ -2041,9 +2825,10 @@ pub(crate) fn document_get_element_by_id(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn elements_has_attr(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, ids) = elements_payload(vm, args[0])?;
     let name = jstr(vm, args[1])?;
-    let name = name.strip_prefix("abs:").unwrap_or(&name);
     let d = &*doc.doc;
-    let has = ids.iter().any(|id| node_ref_of(d, *id).has_attr(name));
+    let has = ids
+        .iter()
+        .any(|id| node_has_attr_jsoup(&doc, node_ref_of(d, *id), &name));
     Ok(JValue::Int(i32::from(has)))
 }
 
@@ -2058,7 +2843,7 @@ pub(crate) fn element_get_elements_by_class(vm: &mut Vm, args: &[JValue]) -> R {
 fn elements_by_class(vm: &mut Vm, args: &[JValue], include_self: bool) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
     let cls = jstr(vm, args[1])?;
-    elements_matching(vm, doc, id, include_self, |n| n.has_class(&cls))
+    elements_matching(vm, doc, id, include_self, |n| has_class_ci(*n, &cls))
 }
 
 pub(crate) fn document_get_elements_by_tag(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2106,9 +2891,11 @@ pub(crate) fn element_dataset(vm: &mut Vm, args: &[JValue]) -> R {
     let d = &*doc.doc;
     let mut entries = Vec::new();
     for a in node_ref_of(d, id).attrs() {
-        let key = a.name.local.as_ref();
-        if let Some(data_key) = key.strip_prefix("data-") {
-            entries.push((new_str(vm, data_key), new_str(vm, a.value.as_ref())));
+        let key = attr_display_name(&a);
+        let key_lower = key.to_ascii_lowercase();
+        if let Some(data_key) = key_lower.strip_prefix("data-") {
+            let data_key = data_key.to_string();
+            entries.push((new_str(vm, &data_key), new_str(vm, a.value.as_ref())));
         }
     }
     alloc(vm, "Ljava/util/HashMap;", Native::Map(entries))
@@ -2131,18 +2918,17 @@ pub(crate) fn element_replace_with(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn elements_not(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, ids) = elements_payload(vm, args[0])?;
     let sel = jstr(vm, args[1])?;
-    let Some(matcher) = select_selector(&normalize_contains(&sel)) else {
+    if !selector_needs_custom(&sel) && select_selector(&sel).is_none() {
         return Err(iae(vm, format!("invalid selector {sel}")));
-    };
+    }
     let d = &*doc.doc;
-    let out = ids
-        .iter()
-        .filter(|id| {
-            let n = node_ref_of(d, **id);
-            !(n.is_element() && matcher.match_element(&n))
-        })
-        .copied()
-        .collect();
+    let mut out = Vec::new();
+    for id in &ids {
+        let n = node_ref_of(d, *id);
+        if !(n.is_element() && node_matches_selector(d, n, &sel)) {
+            out.push(*id);
+        }
+    }
     jsoup_elements(vm, doc, out)
 }
 
@@ -2250,8 +3036,9 @@ pub(crate) fn element_set_html(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn element_is(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
     let sel = jstr(vm, args[1])?;
-    let node = node_ref_of(&doc.doc, id);
-    let matched = node.is_element() && node.is(&normalize_contains(&sel));
+    let d = &*doc.doc;
+    let node = node_ref_of(d, id);
+    let matched = node.is_element() && node_matches_selector(d, node, &sel);
     Ok(JValue::Int(i32::from(matched)))
 }
 
@@ -2283,10 +3070,7 @@ pub(crate) fn element_prepend_element(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn element_tag(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
-    let name = node_ref_of(&doc.doc, id)
-        .node_name()
-        .unwrap_or_default()
-        .to_lowercase();
+    let name = element_display_name(node_ref_of(&doc.doc, id));
     alloc(vm, "Lorg/jsoup/parser/Tag;", Native::Str(name))
 }
 
@@ -2295,7 +3079,7 @@ pub(crate) fn tag_normal_name(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Str(s)) => s.clone(),
         _ => return Err(npe(vm)),
     };
-    Ok(new_str(vm, &s))
+    Ok(new_str(vm, &s.to_ascii_lowercase()))
 }
 
 pub(crate) fn elements_remove_first(vm: &mut Vm, args: &[JValue]) -> R {

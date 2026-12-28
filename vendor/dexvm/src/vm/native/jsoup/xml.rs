@@ -4,7 +4,35 @@
 use super::unescape_entities;
 use dom_query::{Document, NodeRef};
 
-/// Names are stored lowercased, as every lookup on them ignores case. A
+/// Marker stored in a QualName prefix so XML's original tag / attribute case
+/// survives while dom_query still sees lowercased names for CSS matching.
+/// html5ever's HTML serializer ignores the prefix field.
+pub(super) const XML_ORIG_NAME_MARK: &str = "\u{1}dexvm:";
+
+fn set_original_element_name(element: &NodeRef, original: &str) {
+    let marked = format!("{XML_ORIG_NAME_MARK}{original}");
+    element.update(|node| {
+        if let dom_query::NodeData::Element(e) = &mut node.data {
+            e.name.prefix = Some(marked.as_str().into());
+        }
+    });
+}
+
+fn set_original_attr_name(element: &NodeRef, lower_key: &str, original: &str) {
+    let marked = format!("{XML_ORIG_NAME_MARK}{original}");
+    element.update(|node| {
+        if let dom_query::NodeData::Element(e) = &mut node.data {
+            for a in &mut e.attrs {
+                if a.name.local.as_ref() == lower_key {
+                    a.name.prefix = Some(marked.as_str().into());
+                }
+            }
+        }
+    });
+}
+
+/// Names are stored lowercased for selector matching, with the original case
+/// preserved in the prefix marker for jsoup tagName()/attributes(). A
 /// namespace prefix stays part of the name (`media:content`).
 pub(super) fn parse_xml(xml: &str) -> Document {
     let doc = Document::default();
@@ -40,13 +68,21 @@ pub(super) fn parse_xml(xml: &str) -> Document {
                 rest = after;
             } else if tag[1..].starts_with(|c: char| c.is_alphabetic() || c == '_') {
                 let (name, attrs, closed, after) = start_tag(&tag[1..]);
-                let element = tree.new_element(&name);
+                let lower = name.to_lowercase();
+                let element = tree.new_element(&lower);
+                if name != lower {
+                    set_original_element_name(&element, &name);
+                }
                 for (key, value) in attrs {
-                    element.set_attr(&key, &value);
+                    let lower_key = key.to_lowercase();
+                    element.set_attr(&lower_key, &value);
+                    if key != lower_key {
+                        set_original_attr_name(&element, &lower_key, &key);
+                    }
                 }
                 parent.append_child(&element);
                 if !closed {
-                    open.push((name, element));
+                    open.push((lower, element));
                 }
                 rest = after;
             } else {
@@ -92,7 +128,7 @@ type StartTag<'a> = (String, Vec<(String, String)>, bool, &'a str);
 fn start_tag(s: &str) -> StartTag<'_> {
     let end = |c: char| c.is_whitespace() || c == '>' || c == '/';
     let name_end = s.find(end).unwrap_or(s.len());
-    let name = s[..name_end].to_lowercase();
+    let name = s[..name_end].to_string();
     let mut attrs = Vec::new();
     let mut rest = &s[name_end..];
     loop {

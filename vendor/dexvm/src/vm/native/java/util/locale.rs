@@ -4,7 +4,10 @@ pub fn lazy_opaque_locale(vm: &mut Vm) -> JValue {
     let Ok(class) = vm.ensure_class_by_desc("Ljava/util/Locale;") else {
         return JValue::Null;
     };
-    JValue::Obj(vm.arena.alloc(class, Vec::new(), Some(Native::Opaque)))
+    JValue::Obj(
+        vm.arena
+            .alloc(class, Vec::new(), Some(Native::Str("en-US".into()))),
+    )
 }
 
 // Locale constants (e.g. Locale.US) used by `String.lowercase(Locale)` etc.
@@ -43,11 +46,34 @@ pub(crate) fn locale_get_default(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(crate) fn locale_init(vm: &mut Vm, args: &[JValue]) -> R {
-    let tag = if args.len() > 1 {
+    let lang = if args.len() > 1 && !args[1].is_null_ref() {
         jstr(vm, args[1])?
     } else {
         String::new()
     };
+    let country = if args.len() > 2 && !args[2].is_null_ref() {
+        jstr(vm, args[2])?
+    } else {
+        String::new()
+    };
+    let variant = if args.len() > 3 && !args[3].is_null_ref() {
+        jstr(vm, args[3])?
+    } else {
+        String::new()
+    };
+    let mut tag = lang;
+    if !country.is_empty() {
+        if !tag.is_empty() {
+            tag.push('-');
+        }
+        tag.push_str(&country);
+    }
+    if !variant.is_empty() {
+        if !tag.is_empty() {
+            tag.push('-');
+        }
+        tag.push_str(&variant);
+    }
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -79,11 +105,273 @@ pub(crate) fn locale_get_language(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &lang))
 }
 
+fn locale_country_of(tag: &str) -> String {
+    for part in tag.split(['_', '-']).skip(1) {
+        let is_region = (part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit()));
+        if is_region {
+            return part.to_ascii_uppercase();
+        }
+    }
+    String::new()
+}
+
+fn locale_script_of(tag: &str) -> String {
+    for part in tag.split(['_', '-']).skip(1) {
+        if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+            let mut chars = part.chars();
+            let mut out = String::new();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(&chars.as_str().to_ascii_lowercase());
+            }
+            return out;
+        }
+    }
+    String::new()
+}
+
 pub(crate) fn locale_get_country(vm: &mut Vm, args: &[JValue]) -> R {
     let tag = locale_tag(vm, args[0]);
-    let mut parts = tag.split(['_', '-']);
-    let _lang = parts.next();
-    Ok(new_str(vm, parts.next().unwrap_or("")))
+    Ok(new_str(vm, &locale_country_of(&tag)))
+}
+
+fn locale_get_script(vm: &mut Vm, args: &[JValue]) -> R {
+    let tag = locale_tag(vm, args[0]);
+    Ok(new_str(vm, &locale_script_of(&tag)))
+}
+
+fn language_display_name(code: &str) -> String {
+    let lower = code.to_ascii_lowercase();
+    let name = match lower.as_str() {
+        "en" => "English",
+        "ja" => "Japanese",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "ru" => "Russian",
+        "ar" => "Arabic",
+        "id" => "Indonesian",
+        "th" => "Thai",
+        "vi" => "Vietnamese",
+        "hi" => "Hindi",
+        "tr" => "Turkish",
+        "pl" => "Polish",
+        "nl" => "Dutch",
+        "uk" => "Ukrainian",
+        "cs" => "Czech",
+        "ro" => "Romanian",
+        "hu" => "Hungarian",
+        "el" => "Greek",
+        "he" => "Hebrew",
+        "fa" => "Persian",
+        "ms" => "Malay",
+        "tl" => "Tagalog",
+        "fil" => "Filipino",
+        "bn" => "Bengali",
+        "ur" => "Urdu",
+        "sv" => "Swedish",
+        "no" => "Norwegian",
+        "nb" => "Norwegian Bokmål",
+        "nn" => "Norwegian Nynorsk",
+        "da" => "Danish",
+        "fi" => "Finnish",
+        "ca" => "Catalan",
+        "hr" => "Croatian",
+        "sr" => "Serbian",
+        "sk" => "Slovak",
+        "bg" => "Bulgarian",
+        "lt" => "Lithuanian",
+        "lv" => "Latvian",
+        "et" => "Estonian",
+        "sl" => "Slovenian",
+        "is" => "Icelandic",
+        "sq" => "Albanian",
+        "az" => "Azerbaijani",
+        "be" => "Belarusian",
+        "bs" => "Bosnian",
+        "eu" => "Basque",
+        "gl" => "Galician",
+        "ka" => "Georgian",
+        "kk" => "Kazakh",
+        "km" => "Khmer",
+        "lo" => "Lao",
+        "mk" => "Macedonian",
+        "ml" => "Malayalam",
+        "mr" => "Marathi",
+        "mn" => "Mongolian",
+        "my" => "Burmese",
+        "ne" => "Nepali",
+        "pa" => "Punjabi",
+        "si" => "Sinhala",
+        "sw" => "Swahili",
+        "ta" => "Tamil",
+        "te" => "Telugu",
+        "uz" => "Uzbek",
+        "yo" => "Yoruba",
+        "zu" => "Zulu",
+        "af" => "Afrikaans",
+        "am" => "Amharic",
+        "hy" => "Armenian",
+        "gu" => "Gujarati",
+        "kn" => "Kannada",
+        "mt" => "Maltese",
+        _ => "",
+    };
+    if name.is_empty() {
+        code.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn country_display_name(code: &str) -> String {
+    let upper = code.to_ascii_uppercase();
+    let name = match upper.as_str() {
+        "US" => "United States",
+        "GB" | "UK" => "United Kingdom",
+        "CN" => "China",
+        "TW" => "Taiwan",
+        "JP" => "Japan",
+        "KR" => "South Korea",
+        "KP" => "North Korea",
+        "DE" => "Germany",
+        "FR" => "France",
+        "IT" => "Italy",
+        "ES" => "Spain",
+        "PT" => "Portugal",
+        "BR" => "Brazil",
+        "RU" => "Russia",
+        "CA" => "Canada",
+        "AU" => "Australia",
+        "IN" => "India",
+        "ID" => "Indonesia",
+        "TH" => "Thailand",
+        "VN" => "Vietnam",
+        "TR" => "Turkey",
+        "PL" => "Poland",
+        "NL" => "Netherlands",
+        "UA" => "Ukraine",
+        "CZ" => "Czechia",
+        "RO" => "Romania",
+        "HU" => "Hungary",
+        "GR" => "Greece",
+        "IL" => "Israel",
+        "IR" => "Iran",
+        "MY" => "Malaysia",
+        "PH" => "Philippines",
+        "BD" => "Bangladesh",
+        "PK" => "Pakistan",
+        "SE" => "Sweden",
+        "NO" => "Norway",
+        "DK" => "Denmark",
+        "FI" => "Finland",
+        "MX" => "Mexico",
+        "AR" => "Argentina",
+        "CL" => "Chile",
+        "CO" => "Colombia",
+        "PE" => "Peru",
+        "EG" => "Egypt",
+        "SA" => "Saudi Arabia",
+        "AE" => "United Arab Emirates",
+        "SG" => "Singapore",
+        "HK" => "Hong Kong",
+        "MO" => "Macao",
+        "CH" => "Switzerland",
+        "AT" => "Austria",
+        "BE" => "Belgium",
+        "IE" => "Ireland",
+        "NZ" => "New Zealand",
+        "SK" => "Slovakia",
+        "SI" => "Slovenia",
+        "HR" => "Croatia",
+        "RS" => "Serbia",
+        "BG" => "Bulgaria",
+        "LT" => "Lithuania",
+        "LV" => "Latvia",
+        "EE" => "Estonia",
+        "IS" => "Iceland",
+        "LU" => "Luxembourg",
+        "QA" => "Qatar",
+        "KW" => "Kuwait",
+        "ZA" => "South Africa",
+        "NG" => "Nigeria",
+        "KE" => "Kenya",
+        "MA" => "Morocco",
+        _ => "",
+    };
+    if name.is_empty() {
+        upper
+    } else {
+        name.to_string()
+    }
+}
+
+fn script_display_name(code: &str) -> String {
+    let name = match code {
+        "Latn" => "Latin",
+        "Cyrl" => "Cyrillic",
+        "Grek" => "Greek",
+        "Arab" => "Arabic",
+        "Hebr" => "Hebrew",
+        "Deva" => "Devanagari",
+        "Thai" => "Thai",
+        "Hans" => "Simplified Han",
+        "Hant" => "Traditional Han",
+        "Hani" => "Han",
+        "Hang" => "Hangul",
+        "Jpan" => "Japanese",
+        "Kore" => "Korean",
+        "Beng" => "Bengali",
+        "Taml" => "Tamil",
+        "Telu" => "Telugu",
+        "Geor" => "Georgian",
+        "Armn" => "Armenian",
+        _ => "",
+    };
+    if name.is_empty() {
+        code.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn locale_get_display_language(vm: &mut Vm, args: &[JValue]) -> R {
+    let tag = locale_tag(vm, args[0]);
+    let code = tag.split(['_', '-']).next().unwrap_or("");
+    Ok(new_str(vm, &language_display_name(code)))
+}
+
+fn locale_get_display_country(vm: &mut Vm, args: &[JValue]) -> R {
+    let tag = locale_tag(vm, args[0]);
+    Ok(new_str(vm, &country_display_name(&locale_country_of(&tag))))
+}
+
+fn locale_get_display_script(vm: &mut Vm, args: &[JValue]) -> R {
+    let tag = locale_tag(vm, args[0]);
+    Ok(new_str(vm, &script_display_name(&locale_script_of(&tag))))
+}
+
+fn locale_get_display_name(vm: &mut Vm, args: &[JValue]) -> R {
+    let tag = locale_tag(vm, args[0]);
+    let lang = tag
+        .split(['_', '-'])
+        .next()
+        .map(language_display_name)
+        .unwrap_or_default();
+    let country = country_display_name(&locale_country_of(&tag));
+    let name = if lang.is_empty() {
+        country
+    } else if country.is_empty() {
+        lang
+    } else {
+        format!("{lang} ({country})")
+    };
+    Ok(new_str(vm, &name))
 }
 
 pub(crate) fn locale_for_language_tag(vm: &mut Vm, args: &[JValue]) -> R {
@@ -234,24 +522,66 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ),
     ne!(
         "Ljava/util/Locale;",
+        "getScript",
+        "()Ljava/lang/String;",
+        true,
+        locale_get_script
+    ),
+    ne!(
+        "Ljava/util/Locale;",
         "getDisplayLanguage",
         "()Ljava/lang/String;",
         true,
-        locale_get_language
+        locale_get_display_language
     ),
     ne!(
         "Ljava/util/Locale;",
         "getDisplayLanguage",
         "(Ljava/util/Locale;)Ljava/lang/String;",
         true,
-        locale_get_language
+        locale_get_display_language
+    ),
+    ne!(
+        "Ljava/util/Locale;",
+        "getDisplayCountry",
+        "()Ljava/lang/String;",
+        true,
+        locale_get_display_country
+    ),
+    ne!(
+        "Ljava/util/Locale;",
+        "getDisplayCountry",
+        "(Ljava/util/Locale;)Ljava/lang/String;",
+        true,
+        locale_get_display_country
+    ),
+    ne!(
+        "Ljava/util/Locale;",
+        "getDisplayScript",
+        "()Ljava/lang/String;",
+        true,
+        locale_get_display_script
+    ),
+    ne!(
+        "Ljava/util/Locale;",
+        "getDisplayScript",
+        "(Ljava/util/Locale;)Ljava/lang/String;",
+        true,
+        locale_get_display_script
+    ),
+    ne!(
+        "Ljava/util/Locale;",
+        "getDisplayName",
+        "()Ljava/lang/String;",
+        true,
+        locale_get_display_name
     ),
     ne!(
         "Ljava/util/Locale;",
         "getDisplayName",
         "(Ljava/util/Locale;)Ljava/lang/String;",
         true,
-        locale_to_string
+        locale_get_display_name
     ),
     ne!(
         "Ljava/util/Locale;",

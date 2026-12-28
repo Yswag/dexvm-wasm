@@ -38,7 +38,7 @@ pub(crate) fn char_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn char_is_digit(vm: &mut Vm, args: &[JValue]) -> R {
     let c = int_of(vm, args[0]) as u32;
     Ok(JValue::Int(i32::from(
-        char::from_u32(c).is_some_and(|c| c.is_ascii_digit()),
+        char::from_u32(c).is_some_and(|c| c.is_numeric()),
     )))
 }
 
@@ -79,22 +79,32 @@ pub(crate) fn char_is_lower(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn char_to_upper(vm: &mut Vm, args: &[JValue]) -> R {
     let c = int_of(vm, args[0]) as u32;
-    Ok(JValue::Int(i32::from(
-        char::from_u32(c)
-            .and_then(|c| c.to_uppercase().next())
-            .map(|c| c as u32)
-            .unwrap_or(c) as u16,
-    )))
+    let mapped = match char::from_u32(c) {
+        Some(ch) => {
+            let mut it = ch.to_uppercase();
+            match (it.next(), it.next()) {
+                (Some(first), None) => first as u16 as u32,
+                _ => c,
+            }
+        }
+        None => c,
+    };
+    Ok(JValue::Int(i32::from(mapped as u16)))
 }
 
 pub(crate) fn char_to_lower(vm: &mut Vm, args: &[JValue]) -> R {
     let c = int_of(vm, args[0]) as u32;
-    Ok(JValue::Int(i32::from(
-        char::from_u32(c)
-            .and_then(|c| c.to_lowercase().next())
-            .map(|c| c as u32)
-            .unwrap_or(c) as u16,
-    )))
+    let mapped = match char::from_u32(c) {
+        Some(ch) => {
+            let mut it = ch.to_lowercase();
+            match (it.next(), it.next()) {
+                (Some(first), None) => first as u16 as u32,
+                _ => c,
+            }
+        }
+        None => c,
+    };
+    Ok(JValue::Int(i32::from(mapped as u16)))
 }
 
 pub(crate) fn char_is_high_surrogate(vm: &mut Vm, args: &[JValue]) -> R {

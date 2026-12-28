@@ -57,6 +57,41 @@ fn compose(
         + i64::from(milli)
 }
 
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    }
+}
+
+fn compose_year_month(
+    total_months: i64,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    milli: i32,
+) -> i64 {
+    let year = total_months.div_euclid(12);
+    let month0 = total_months.rem_euclid(12);
+    let y = year as i32;
+    let m = month0 as i32 + 1;
+    let clamped = day.min(days_in_month(y, m));
+    compose(y, month0 as i32, clamped, hour, minute, second, milli)
+}
+
 fn calendar_millis(vm: &mut Vm, value: JValue) -> Result<i64, NatErr> {
     match payload(vm, value) {
         Some(Native::Calendar(millis)) => Ok(*millis),
@@ -175,9 +210,24 @@ fn calendar_add(vm: &mut Vm, args: &[JValue]) -> R {
     let field = int_of(vm, args[1]);
     let amount = int_of(vm, args[2]);
     let (year, month, day, hour, minute, second, milli) = components(millis);
+    let base_months = i64::from(year) * 12 + i64::from(month - 1);
     let updated = match field {
-        1 => compose(year + amount, month - 1, day, hour, minute, second, milli),
-        2 => compose(year, month - 1 + amount, day, hour, minute, second, milli),
+        1 => compose_year_month(
+            base_months + i64::from(amount) * 12,
+            day,
+            hour,
+            minute,
+            second,
+            milli,
+        ),
+        2 => compose_year_month(
+            base_months + i64::from(amount),
+            day,
+            hour,
+            minute,
+            second,
+            milli,
+        ),
         3 | 4 => millis + i64::from(amount) * 7 * DAY_MS,
         5..=7 => millis + i64::from(amount) * DAY_MS,
         10 | 11 => millis + i64::from(amount) * 3_600_000,

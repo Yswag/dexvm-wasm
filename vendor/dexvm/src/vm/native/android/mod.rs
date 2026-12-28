@@ -1774,9 +1774,21 @@ fn uri_parts_of(vm: &mut Vm, v: JValue) -> Result<UriParts, NatErr> {
         Some((a, b)) => (a, Some(b.to_string())),
         None => (before_fragment, None),
     };
-    let rest = before_query
-        .split_once(':')
-        .map_or(before_query, |(_, b)| b);
+    let rest = if before_query.starts_with("//") {
+        before_query
+    } else {
+        match before_query.find(':') {
+            Some(idx)
+                if idx > 0
+                    && before_query[..idx].chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+                    }) =>
+            {
+                &before_query[idx + 1..]
+            }
+            _ => before_query,
+        }
+    };
     let (host, path) = match rest.strip_prefix("//") {
         Some(r) => match r.split_once('/') {
             Some((h, p)) => (Some(h.to_string()), format!("/{p}")),
@@ -1787,9 +1799,29 @@ fn uri_parts_of(vm: &mut Vm, v: JValue) -> Result<UriParts, NatErr> {
     Ok(UriParts { host, path, query })
 }
 
+fn authority_host(authority: &str) -> String {
+    // Strip userinfo (if any) and the :port suffix, keeping IPv6 literals
+    // enclosed in brackets intact.
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, _)) => format!("[{inner}]"),
+            None => hostport.to_string(),
+        }
+    } else {
+        hostport
+            .split_once(':')
+            .map_or(hostport, |(h, _)| h)
+            .to_string()
+    };
+    percent_decode(&host)
+}
+
 fn uri_get_host(vm: &mut Vm, args: &[JValue]) -> R {
     match uri_parts_of(vm, args[0])?.host {
-        Some(host) => Ok(new_str(vm, &host)),
+        Some(host) => Ok(new_str(vm, &authority_host(&host))),
         None => Ok(JValue::Null),
     }
 }
