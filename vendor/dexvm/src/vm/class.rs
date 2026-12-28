@@ -4334,7 +4334,28 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Ljava/time/DayOfWeek;",
         Some("Ljava/lang/Enum;"),
         &[],
-        0
+        0,
+        [
+            sdef!("MONDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_monday)),
+            sdef!("TUESDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_tuesday)),
+            sdef!("WEDNESDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_wednesday)),
+            sdef!("THURSDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_thursday)),
+            sdef!("FRIDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_friday)),
+            sdef!("SATURDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_saturday)),
+            sdef!("SUNDAY", "Ljava/time/DayOfWeek;", ShimValue::Lazy(native::lazy_day_of_week_sunday)),
+        ]
+    ),
+    #[cfg(feature = "java")]
+    shim!(
+        "Ljava/time/format/TextStyle;",
+        Some("Ljava/lang/Enum;"),
+        &[],
+        ACC_PUBLIC | ACC_FINAL | ACC_ENUM,
+        [
+            sdef!("FULL", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_full)),
+            sdef!("SHORT", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_short)),
+            sdef!("NARROW", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_narrow)),
+        ]
     ),
     #[cfg(feature = "tachiyomi")]
     shim!(

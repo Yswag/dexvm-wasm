@@ -42,6 +42,11 @@ pub(crate) use r#time::{
 };
 pub(crate) use r#time::lazy_zone_offset_utc;
 pub(crate) use r#time::{
+    lazy_day_of_week_friday, lazy_day_of_week_monday, lazy_day_of_week_saturday,
+    lazy_day_of_week_sunday, lazy_day_of_week_thursday, lazy_day_of_week_tuesday,
+    lazy_day_of_week_wednesday, lazy_text_style_full, lazy_text_style_narrow, lazy_text_style_short,
+};
+pub(crate) use r#time::{
     lazy_chrono_field_day_of_month, lazy_chrono_field_day_of_week, lazy_chrono_field_day_of_year,
     lazy_chrono_field_epoch_day, lazy_chrono_field_hour_of_day,
     lazy_chrono_field_minute_of_hour, lazy_chrono_field_month_of_year,

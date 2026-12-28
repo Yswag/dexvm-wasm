@@ -92,6 +92,172 @@ fn day_of_week_get_value(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
+const DOW_NAMES: [&str; 7] = [
+    "MONDAY",
+    "TUESDAY",
+    "WEDNESDAY",
+    "THURSDAY",
+    "FRIDAY",
+    "SATURDAY",
+    "SUNDAY",
+];
+
+fn lazy_day_of_week(vm: &mut Vm, ordinal: i32) -> JValue {
+    alloc(
+        vm,
+        "Ljava/time/DayOfWeek;",
+        Native::Enum {
+            name: DOW_NAMES[ordinal as usize].into(),
+            ordinal,
+        },
+    )
+    .unwrap_or(JValue::Null)
+}
+pub(crate) fn lazy_day_of_week_monday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 0)
+}
+pub(crate) fn lazy_day_of_week_tuesday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 1)
+}
+pub(crate) fn lazy_day_of_week_wednesday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 2)
+}
+pub(crate) fn lazy_day_of_week_thursday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 3)
+}
+pub(crate) fn lazy_day_of_week_friday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 4)
+}
+pub(crate) fn lazy_day_of_week_saturday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 5)
+}
+pub(crate) fn lazy_day_of_week_sunday(vm: &mut Vm) -> JValue {
+    lazy_day_of_week(vm, 6)
+}
+
+pub(crate) fn lazy_text_style_full(vm: &mut Vm) -> JValue {
+    alloc(
+        vm,
+        "Ljava/time/format/TextStyle;",
+        Native::Enum {
+            name: "FULL".into(),
+            ordinal: 0,
+        },
+    )
+    .unwrap_or(JValue::Null)
+}
+pub(crate) fn lazy_text_style_short(vm: &mut Vm) -> JValue {
+    alloc(
+        vm,
+        "Ljava/time/format/TextStyle;",
+        Native::Enum {
+            name: "SHORT".into(),
+            ordinal: 1,
+        },
+    )
+    .unwrap_or(JValue::Null)
+}
+pub(crate) fn lazy_text_style_narrow(vm: &mut Vm) -> JValue {
+    alloc(
+        vm,
+        "Ljava/time/format/TextStyle;",
+        Native::Enum {
+            name: "NARROW".into(),
+            ordinal: 2,
+        },
+    )
+    .unwrap_or(JValue::Null)
+}
+
+fn day_of_week_values(vm: &mut Vm, _args: &[JValue]) -> R {
+    let mut items = Vec::with_capacity(7);
+    for name in DOW_NAMES {
+        let fr = crate::vm::FieldRef {
+            class_desc: vm.intern("Ljava/time/DayOfWeek;"),
+            name: vm.intern(name),
+            ty: vm.intern("Ljava/time/DayOfWeek;"),
+        };
+        items.push(vm.static_field_get(fr).map_err(nat_fatal)?);
+    }
+    alloc_arr(vm, "Ljava/time/DayOfWeek;", items.len(), move || {
+        ArrayData::Obj(items)
+    })
+}
+
+fn day_of_week_display_name(vm: &mut Vm, args: &[JValue]) -> R {
+    let ordinal = match payload(vm, args[0]) {
+        Some(Native::Enum { ordinal, .. }) => (*ordinal).clamp(0, 6) as usize,
+        _ => return Err(npe(vm)),
+    };
+    let style = match payload(vm, args[1]) {
+        Some(Native::Enum { name, ordinal }) => {
+            if name == "NARROW" || *ordinal == 2 {
+                2
+            } else if name == "SHORT" || *ordinal == 1 {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    let locale = match payload(vm, args[2]) {
+        Some(Native::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let lang = locale
+        .split(['_', '-'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let en_full = [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    ];
+    let en_short = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let en_narrow = ["M", "T", "W", "T", "F", "S", "S"];
+    let text = match lang.as_str() {
+        "zh" => {
+            let traditional = locale.contains("TW") || locale.contains("HK") || locale.contains("Hant");
+            if style == 2 {
+                ["一", "二", "三", "四", "五", "六", "日"][ordinal].to_string()
+            } else if style == 1 {
+                let prefix = if traditional { "週" } else { "周" };
+                format!("{prefix}{}", ["一", "二", "三", "四", "五", "六", "日"][ordinal])
+            } else {
+                format!(
+                    "星期{}",
+                    ["一", "二", "三", "四", "五", "六", "日"][ordinal]
+                )
+            }
+        }
+        "ja" => {
+            if style == 2 {
+                ["月", "火", "水", "木", "金", "土", "日"][ordinal].to_string()
+            } else {
+                let prefix = if style == 1 { "" } else { "" };
+                format!(
+                    "{prefix}{}曜日",
+                    ["月", "火", "水", "木", "金", "土", "日"][ordinal]
+                )
+            }
+        }
+        "ko" => {
+            if style == 2 {
+                ["월", "화", "수", "목", "금", "토", "일"][ordinal].to_string()
+            } else {
+                ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"][ordinal]
+                    .to_string()
+            }
+        }
+        _ => match style {
+            1 => en_short[ordinal].to_string(),
+            2 => en_narrow[ordinal].to_string(),
+            _ => en_full[ordinal].to_string(),
+        },
+    };
+    Ok(new_str(vm, &text))
+}
+
 fn localdate_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     let (year, month, day) = civil_from_days(local_day(vm, args[0])?);
     Ok(new_str(vm, &format!("{year:04}-{month:02}-{day:02}")))
@@ -236,6 +402,8 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Ljava/time/LocalDate;", "getDayOfWeek", "()Ljava/time/DayOfWeek;", true, localdate_get_day_of_week),
     ne!("Ljava/time/LocalDate;", "toString", "()Ljava/lang/String;", true, localdate_to_string),
     ne!("Ljava/time/DayOfWeek;", "getValue", "()I", true, day_of_week_get_value),
+    ne!("Ljava/time/DayOfWeek;", "values", "()[Ljava/time/DayOfWeek;", false, day_of_week_values),
+    ne!("Ljava/time/DayOfWeek;", "getDisplayName", "(Ljava/time/format/TextStyle;Ljava/util/Locale;)Ljava/lang/String;", true, day_of_week_display_name),
     ne!("Ljava/time/LocalTime;", "parse", "(Ljava/lang/CharSequence;Ljava/time/format/DateTimeFormatter;)Ljava/time/LocalTime;", false, localtime_parse),
     ne!(
         "Ljava/time/LocalDate;",
