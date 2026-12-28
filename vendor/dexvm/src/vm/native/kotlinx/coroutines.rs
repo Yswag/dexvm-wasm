@@ -573,6 +573,19 @@ pub(crate) fn deferred_await_all(vm: &mut Vm, args: &[JValue]) -> R {
     list_alloc(vm, values)
 }
 
+/// `awaitAll(vararg deferreds)`.
+fn deferred_await_all_vararg(vm: &mut Vm, args: &[JValue]) -> R {
+    let deferreds = match payload(vm, args[0]) {
+        Some(Native::Array(ArrayData::Obj(items))) => items.clone(),
+        _ => return Err(npe(vm)),
+    };
+    let values = deferreds
+        .into_iter()
+        .map(|v| deferred_await(vm, &[v]))
+        .collect::<Result<Vec<_>, _>>()?;
+    list_alloc(vm, values)
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/CoroutineScopeKt;", "CoroutineScope", "(Lkotlin/coroutines/CoroutineContext;)Lkotlinx/coroutines/CoroutineScope;", false, coroutine_scope_create),
     ne!("Lkotlinx/coroutines/GlobalScope;", "getInstance", "()Lkotlinx/coroutines/GlobalScope;", false, coroutines_global_scope),
@@ -603,6 +616,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/CompletableDeferred;", "completeExceptionally", "(Ljava/lang/Throwable;)Z", true, deferred_complete_exceptionally),
     ne!("Lkotlinx/coroutines/CompletableDeferred;", "isCompleted", "()Z", true, deferred_is_completed),
     ne!("Lkotlinx/coroutines/AwaitKt;", "awaitAll", "(Ljava/util/Collection;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, deferred_await_all),
+    ne!("Lkotlinx/coroutines/AwaitKt;", "awaitAll", "([Lkotlinx/coroutines/Deferred;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, deferred_await_all_vararg),
     ne!("Lkotlinx/coroutines/sync/MutexKt;", "Mutex$default", "(ZILjava/lang/Object;)Lkotlinx/coroutines/sync/Mutex;", false, mutex_default),
     ne!("Lkotlinx/coroutines/sync/Mutex;", "lock", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, mutex_lock),
     // wasm: Kotlin Mutex.lock/tryLock/unlock take an optional `owner: Any?` parameter.

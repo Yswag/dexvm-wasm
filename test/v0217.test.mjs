@@ -1,0 +1,50 @@
+// Offline regression tests for v0.2.17.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createDexvm } from '../dexvm-host.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const WASM = process.env.DEXVM_WASM || path.join(ROOT, 'dist', 'dexvm_bridge.wasm');
+const FIXTURES = path.join(ROOT, 'test', 'fixtures');
+const wasmBytes = fs.readFileSync(WASM);
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+
+async function openSource(apk, respond) {
+  const vm = await createDexvm({
+    wasmBytes,
+    http: (reqJson) => {
+      const req = JSON.parse(reqJson);
+      const res = respond(req);
+      return JSON.stringify({
+        status: 200,
+        headers: { 'content-type': res.type },
+        bodyBase64: Buffer.from(res.body).toString('base64'),
+        finalUrl: req.url,
+      });
+    },
+  });
+  const apkBase64 = fs.readFileSync(path.join(FIXTURES, apk)).toString('base64');
+  const { handle } = vm.call('open', { apkBase64, defaultUserAgent: UA });
+  const [source] = vm.call('sources', { handle });
+  return (op, args = {}) => vm.call(op, { handle, sourceId: source.id, ...args });
+}
+
+const html = (body) => ({ type: 'text/html; charset=utf-8', body });
+
+test('mangasushi: keyword search awaits both queries through awaitAll(vararg)', async () => {
+  const bodies = [];
+  const call = await openSource('tachiyomi-en.mangasushi-v1.6.72.apk', (req) => {
+    bodies.push(Buffer.from(req.bodyBase64 ?? '', 'base64').toString('utf8'));
+    return html('');
+  });
+  const { mangas } = call('search', { page: 1, query: 'love' });
+  assert.deepEqual(mangas, []);
+  // The filter request does not carry the keyword.
+  const searches = bodies.filter((body) => body.includes('love'));
+  assert.equal(searches.length, 2);
+  assert.notEqual(searches[0], searches[1]);
+});
