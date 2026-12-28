@@ -2376,6 +2376,31 @@ fn typeface_create_from_file(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Landroid/graphics/Typeface;", Native::Opaque)
 }
 
+fn typeface_create(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(vm, "Landroid/graphics/Typeface;", Native::Opaque)
+}
+
+pub(crate) fn lazy_typeface_default(vm: &mut Vm) -> JValue {
+    alloc(vm, "Landroid/graphics/Typeface;", Native::Opaque).unwrap_or(JValue::Null)
+}
+
+pub(crate) fn lazy_typeface_default_bold(vm: &mut Vm) -> JValue {
+    alloc(vm, "Landroid/graphics/Typeface;", Native::Opaque).unwrap_or(JValue::Null)
+}
+
+fn spannable_string_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = charseq_of(vm, args[1])?;
+    let Some(n) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    *n = Native::Str(s);
+    Ok(JValue::Null)
+}
+
+fn spannable_string_set_span(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Null)
+}
+
 fn image_decoder_create_source(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Landroid/graphics/ImageDecoder$Source;", Native::Opaque)
 }
@@ -3378,7 +3403,14 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "<init>",
         "(Ljava/lang/CharSequence;)V",
         true,
-        ui_noop
+        spannable_string_init
+    ),
+    ne!(
+        "Landroid/text/SpannableString;",
+        "setSpan",
+        "(Ljava/lang/Object;III)V",
+        true,
+        spannable_string_set_span
     ),
     ne!(
         "Landroid/text/method/LinkMovementMethod;",
@@ -3756,6 +3788,13 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "(Ljava/io/File;)Landroid/graphics/Typeface;",
         false,
         typeface_create_from_file
+    ),
+    ne!(
+        "Landroid/graphics/Typeface;",
+        "create",
+        "(Landroid/graphics/Typeface;I)Landroid/graphics/Typeface;",
+        false,
+        typeface_create
     ),
     ne!(
         "Landroid/graphics/ImageDecoder;",

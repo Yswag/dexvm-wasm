@@ -855,6 +855,39 @@ pub(crate) fn paint_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+pub(crate) fn text_paint_init_copy(vm: &mut Vm, args: &[JValue]) -> R {
+    let source = payload(vm, args[1]).and_then(|n| match n {
+        Native::Paint {
+            color,
+            text_size,
+            stroke_width,
+            style,
+        } => Some((*color, *text_size, *stroke_width, *style)),
+        _ => None,
+    });
+    let (color, text_size, stroke_width, style) = source.unwrap_or((
+        0xFF00_0000u32 as i32,
+        0.0,
+        0.0,
+        0,
+    ));
+    let Some(JValue::Obj(this)) = args.first().copied() else {
+        return Err(npe(vm));
+    };
+    vm.arena.objects[this as usize].native = Some(Native::Paint {
+        color,
+        text_size,
+        stroke_width,
+        style,
+    });
+    Ok(JValue::Null)
+}
+
+pub(crate) fn paint_has_glyph(vm: &mut Vm, args: &[JValue]) -> R {
+    let _ = jstr(vm, args[1])?;
+    Ok(JValue::Int(1))
+}
+
 pub(crate) fn paint_set_color(vm: &mut Vm, args: &[JValue]) -> R {
     let color = int_of(vm, args[1]);
     let Native::Paint {
@@ -1287,6 +1320,13 @@ pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
         true,
         paint_get_font_metrics
     ),
+    ne!(
+        "Landroid/graphics/Paint;",
+        "hasGlyph",
+        "(Ljava/lang/String;)Z",
+        true,
+        paint_has_glyph
+    ),
     ne!("Landroid/graphics/Rect;", "<init>", "()V", true, rect_init),
     ne!(
         "Landroid/graphics/Rect;",
@@ -1331,6 +1371,13 @@ pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
         "()V",
         true,
         paint_init
+    ),
+    ne!(
+        "Landroid/text/TextPaint;",
+        "<init>",
+        "(Landroid/graphics/Paint;)V",
+        true,
+        text_paint_init_copy
     ),
     ne!(
         "Landroid/text/StaticLayout;",

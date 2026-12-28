@@ -3530,7 +3530,11 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Landroid/graphics/Typeface;",
         Some("Ljava/lang/Object;"),
         &[],
-        0
+        0,
+        [
+            sdef!("DEFAULT", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::lazy_typeface_default)),
+            sdef!("DEFAULT_BOLD", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::lazy_typeface_default_bold)),
+        ]
     ),
     #[cfg(feature = "android")]
     shim!(

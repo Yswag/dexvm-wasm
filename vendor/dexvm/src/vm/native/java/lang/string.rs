@@ -675,8 +675,56 @@ pub(crate) fn string_value_of_chars(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &u16str(cs)))
 }
 
+fn string_offset_by_code_points(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = jstr(vm, args[0])?;
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let mut index = int_of(vm, args[1]);
+    let offset = int_of(vm, args[2]);
+    if index < 0 || index as usize > units.len() {
+        return Err(ioobe(vm, index));
+    }
+    let is_low = |u: u16| (0xDC00..=0xDFFF).contains(&u);
+    let is_high = |u: u16| (0xD800..=0xDBFF).contains(&u);
+    if offset > 0 {
+        let mut remaining = offset;
+        while remaining > 0 {
+            if index as usize >= units.len() {
+                return Err(ioobe(vm, index));
+            }
+            let u = units[index as usize];
+            index += if is_high(u)
+                && (index as usize + 1) < units.len()
+                && is_low(units[index as usize + 1])
+            {
+                2
+            } else {
+                1
+            };
+            remaining -= 1;
+        }
+    } else if offset < 0 {
+        let mut remaining = -offset;
+        while remaining > 0 {
+            if index <= 0 {
+                return Err(ioobe(vm, index));
+            }
+            index -= 1;
+            if index > 0 {
+                let prev = units[index as usize - 1];
+                let cur = units[index as usize];
+                if is_high(prev) && is_low(cur) {
+                    index -= 1;
+                }
+            }
+            remaining -= 1;
+        }
+    }
+    Ok(JValue::Int(index))
+}
+
 /// Native methods for Ljava/lang/String;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/lang/String;", "offsetByCodePoints", "(II)I", true, string_offset_by_code_points),
     ne!("Ljava/lang/String;", "<init>", "()V", true, string_init),
     ne!(
         "Ljava/lang/String;",
