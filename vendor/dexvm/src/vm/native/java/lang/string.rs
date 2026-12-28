@@ -101,27 +101,39 @@ pub(crate) fn string_init_chars_range(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn decode_bytes(bs: &[i8], charset: &str) -> String {
-    let up = charset.to_uppercase();
-    if up.contains("8859") || up.contains("LATIN1") {
-        bs.iter()
-            .map(|&b| char::from_u32(u32::from(b as u8)).unwrap_or('\u{fffd}'))
-            .collect()
-    } else {
-        let bytes: Vec<u8> = bs.iter().map(|&b| b as u8).collect();
-        if let Some(e) = legacy_encoding(charset) {
-            return e.decode_without_bom_handling(&bytes).0.into_owned();
-        }
-        String::from_utf8_lossy(&bytes).to_string()
-    }
+    let bytes: Vec<u8> = bs.iter().map(|&b| b as u8).collect();
+    let name = if charset.trim().is_empty() { "UTF-8" } else { charset };
+    decode_labeled(&bytes, name).unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub(crate) fn encode_bytes(s: &str, charset: &str) -> Vec<i8> {
-    let up = charset.to_uppercase();
+    let up = charset.trim().to_uppercase();
+    if matches!(up.as_str(), "UTF-16LE" | "UTF16LE" | "UTF_16LE") {
+        return s.encode_utf16().flat_map(|u| u.to_le_bytes()).map(|b| b as i8).collect();
+    }
+    if matches!(up.as_str(), "UTF-16BE" | "UTF16BE" | "UTF_16BE") {
+        return s.encode_utf16().flat_map(|u| u.to_be_bytes()).map(|b| b as i8).collect();
+    }
+    if matches!(up.as_str(), "US-ASCII" | "ASCII" | "US_ASCII") {
+        return s.chars().map(|c| if c.is_ascii() { c as i8 } else { b'?' as i8 }).collect();
+    }
     if up.contains("8859") || up.contains("LATIN1") {
-        s.chars()
-            .map(|c| ((c as u32).min(0xFF) as u8) as i8)
-            .collect()
-    } else if let Some(e) = legacy_encoding(charset) {
+        return s.chars().map(|c| if (c as u32) <= 0xFF { c as u8 as i8 } else { b'?' as i8 }).collect();
+    }
+    if matches!(up.as_str(), "WINDOWS-1252" | "CP1252") {
+        let mut out = Vec::new();
+        for c in s.chars() {
+            let mut buf = [0u8; 4];
+            let (bytes, _, failed) = encoding_rs::WINDOWS_1252.encode(c.encode_utf8(&mut buf));
+            if failed {
+                out.push(b'?' as i8);
+            } else {
+                out.extend(bytes.iter().map(|&b| b as i8));
+            }
+        }
+        return out;
+    }
+    if let Some(e) = legacy_encoding(charset) {
         // Unmappable characters become '?', as in Java.
         let mut out = Vec::with_capacity(s.len());
         for c in s.chars() {
@@ -305,13 +317,31 @@ pub(crate) fn string_last_index_of_str(vm: &mut Vm, args: &[JValue]) -> R {
     ))
 }
 
+fn locale_is_turkish(vm: &Vm, v: JValue) -> bool {
+    match payload(vm, v) {
+        Some(Native::Str(tag)) => {
+            let tag = tag.to_lowercase();
+            tag == "tr" || tag.starts_with("tr-") || tag.starts_with("tr_") || tag == "az" || tag.starts_with("az-")
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn string_to_lower(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[0])?;
+    if args.len() > 1 && locale_is_turkish(vm, args[1]) {
+        let out: String = s.chars().map(|c| match c { 'I' => 'ı', 'İ' => 'i', _ => c }).collect::<String>().to_lowercase();
+        return Ok(new_str(vm, &out));
+    }
     Ok(new_str(vm, &s.to_lowercase()))
 }
 
 pub(crate) fn string_to_upper(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[0])?;
+    if args.len() > 1 && locale_is_turkish(vm, args[1]) {
+        let out: String = s.chars().map(|c| match c { 'i' => 'İ', 'ı' => 'I', _ => c }).collect::<String>().to_uppercase();
+        return Ok(new_str(vm, &out));
+    }
     Ok(new_str(vm, &s.to_uppercase()))
 }
 
@@ -462,7 +492,8 @@ pub(crate) fn string_compare_to_ignore_case(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn string_matches(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[0])?;
     let re_str = jstr(vm, args[1])?;
-    let re = Regex::new(&re_str).map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
+    let re = Regex::new(&format!("\\A(?:{re_str})\\z"))
+        .map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
     Ok(JValue::Int(i32::from(re.is_match(&s).unwrap_or(false))))
 }
 
@@ -520,7 +551,20 @@ pub(crate) fn string_format(vm: &mut Vm, args: &[JValue]) -> R {
                 i += 1;
             }
             _ => {
+                let mut explicit: Option<usize> = None;
                 let mut j = i;
+                if chars[j].is_ascii_digit() {
+                    let mut k = j;
+                    let mut n = String::new();
+                    while k < chars.len() && chars[k].is_ascii_digit() {
+                        n.push(chars[k]);
+                        k += 1;
+                    }
+                    if chars.get(k) == Some(&'$') {
+                        explicit = n.parse::<usize>().ok().map(|n| n.saturating_sub(1));
+                        j = k + 1;
+                    }
+                }
                 let mut flags = String::new();
                 while j < chars.len() && matches!(chars[j], '-' | '0' | '+' | ' ' | ',' | '(') {
                     flags.push(chars[j]);
@@ -550,8 +594,11 @@ pub(crate) fn string_format(vm: &mut Vm, args: &[JValue]) -> R {
                 let zero = flags.contains('0');
                 let plus = flags.contains('+');
                 let comma = flags.contains(',');
-                let arg = items.get(argi).copied().unwrap_or(JValue::Null);
-                argi += 1;
+                let idx = explicit.unwrap_or(argi);
+                let arg = items.get(idx).copied().unwrap_or(JValue::Null);
+                if explicit.is_none() {
+                    argi += 1;
+                }
                 let s = match conv.to_ascii_lowercase() {
                     's' => to_string_of(vm, arg)?,
                     'd' => {
@@ -571,7 +618,12 @@ pub(crate) fn string_format(vm: &mut Vm, args: &[JValue]) -> R {
                         None => format!("{:.6}", double_of(vm, arg)),
                     },
                     'x' => format!("{:x}", int_of(vm, arg) as u32),
-                    'b' => bool_of(vm, arg).to_string(),
+                    'b' => match payload(vm, arg) {
+                        Some(Native::BoolBox(b)) => b.to_string(),
+                        Some(Native::Str(s)) => s.eq_ignore_ascii_case("true").to_string(),
+                        _ if arg.is_null_ref() => "false".to_string(),
+                        _ => "true".to_string(),
+                    },
                     'c' => char::from_u32(int_of(vm, arg) as u32)
                         .map(String::from)
                         .unwrap_or_default(),

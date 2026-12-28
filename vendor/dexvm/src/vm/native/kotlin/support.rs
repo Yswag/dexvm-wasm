@@ -164,14 +164,35 @@ pub(super) fn threads_kt_thread_default(vm: &mut Vm, args: &[JValue]) -> R {
     }
     alloc(vm, "Ljava/lang/Thread;", Native::Opaque)
 }
+// Math.round: floor(x + 0.5), saturating, NaN -> 0.
 pub(super) fn mathkt_round_to_int_double(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Int(double_of(vm, args[0]).round() as i32))
+    Ok(JValue::Int(java_round_i32(double_of(vm, args[0]))))
 }
 pub(super) fn mathkt_round_to_int_float(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Int(float_of(vm, args[0]).round() as i32))
+    Ok(JValue::Int(java_round_i32(f64::from(float_of(vm, args[0])))))
 }
 pub(super) fn mathkt_round_to_long_double(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Long(double_of(vm, args[0]).round() as i64))
+    let x = double_of(vm, args[0]);
+    Ok(JValue::Long(if x.is_nan() {
+        0
+    } else if x >= i64::MAX as f64 {
+        i64::MAX
+    } else if x <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        (x + 0.5).floor() as i64
+    }))
+}
+fn java_round_i32(x: f64) -> i32 {
+    if x.is_nan() {
+        0
+    } else if x >= i32::MAX as f64 {
+        i32::MAX
+    } else if x <= i32::MIN as f64 {
+        i32::MIN
+    } else {
+        (x + 0.5).floor() as i32
+    }
 }
 pub(super) fn mathkt_truncate(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Double(double_of(vm, args[0]).trunc()))

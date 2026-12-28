@@ -729,7 +729,7 @@ pub(crate) fn paint_set_antialias(_vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(crate) fn paint_set_typeface(_vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(args[2])
+    Ok(args.get(1).copied().unwrap_or(JValue::Null))
 }
 
 pub(crate) fn paint_get_color(vm: &mut Vm, args: &[JValue]) -> R {

@@ -365,8 +365,44 @@ fn select_containing(doc: &Document, root: NodeRef, pseudo: ContainsPseudo) -> V
     ids
 }
 
+/// Splits a selector list on commas that are not inside `[...]`, `(...)` or quotes.
+fn split_top_level_commas(selector: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    for (i, c) in selector.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '[' | '(') => depth += 1,
+            (None, ']' | ')') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                parts.push(&selector[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&selector[start..]);
+    parts
+}
+
 fn select_matches(doc: &Document, root: NodeRef, selector: &str) -> Vec<NodeId> {
-    let rewritten = rewrite_literal_attr_regex(&xml::rewrite_namespaces(doc, selector));
+    let parts = split_top_level_commas(selector);
+    if parts.len() > 1 {
+        let mut out = Vec::new();
+        for part in parts {
+            for id in select_matches(doc, root, part.trim()) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        return out;
+    }
+    let rewritten = rewrite_literal_attr_regex(selector);
     if let Some((left, attr, pat, tail)) = split_attr_regex(&rewritten) {
         let Ok(re) = fancy_regex::Regex::new(&pat) else {
             return Vec::new();
@@ -715,7 +751,13 @@ pub(crate) fn element_data(vm: &mut Vm, args: &[JValue]) -> R {
     let id = payload(vm, args[0])
         .and_then(element_id_of)
         .ok_or_else(|| npe(vm))?;
-    let data = node_ref_of(&doc.doc, id).text().to_string();
+    let node = node_ref_of(&doc.doc, id);
+    let name = node.node_name().unwrap_or_default().to_ascii_lowercase();
+    let data = if matches!(name.as_str(), "script" | "style" | "textarea" | "title") {
+        node.text().to_string()
+    } else {
+        String::new()
+    };
     Ok(vm.alloc_string(&data))
 }
 
@@ -906,41 +948,7 @@ pub(crate) fn element_is_block(vm: &mut Vm, args: &[JValue]) -> R {
     let d = &*doc.doc;
     let node = node_ref_of(d, id);
     let tag = node.node_name().unwrap_or_default().to_lowercase();
-    let block = matches!(
-        tag.as_str(),
-        "address"
-            | "article"
-            | "aside"
-            | "blockquote"
-            | "body"
-            | "dd"
-            | "div"
-            | "dl"
-            | "dt"
-            | "fieldset"
-            | "figcaption"
-            | "figure"
-            | "footer"
-            | "form"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "header"
-            | "hr"
-            | "html"
-            | "li"
-            | "main"
-            | "nav"
-            | "ol"
-            | "p"
-            | "pre"
-            | "section"
-            | "table"
-            | "ul"
-    );
+    let block = BLOCK_TAGS.contains(&tag.as_str());
     Ok(JValue::Int(i32::from(block)))
 }
 
@@ -1026,13 +1034,7 @@ pub(crate) fn elements_text(vm: &mut Vm, args: &[JValue]) -> R {
     for id in &ids {
         parts.push(soup_text(node_ref_of(d, *id)));
     }
-    let s = parts
-        .iter()
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(vm.alloc_string(&s))
+    Ok(vm.alloc_string(&parts.join(" ")))
 }
 
 pub(crate) fn elements_last(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1056,10 +1058,13 @@ pub(crate) fn elements_each_text(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let d = &*doc.doc;
-    let items = ids
-        .iter()
-        .map(|id| vm.alloc_string(&soup_text(node_ref_of(d, *id))))
-        .collect();
+    let mut items = Vec::new();
+    for id in &ids {
+        let text = soup_text(node_ref_of(d, *id));
+        if !text.trim().is_empty() {
+            items.push(vm.alloc_string(&text));
+        }
+    }
     list_alloc(vm, items)
 }
 
@@ -1098,19 +1103,16 @@ pub(crate) fn elements_each_attr(vm: &mut Vm, args: &[JValue]) -> R {
         None => (false, name),
     };
     let d = &*doc.doc;
-    let items = ids
-        .iter()
-        .map(|id| {
-            let mut v = node_ref_of(d, *id)
-                .attr(&name)
-                .unwrap_or_default()
-                .to_string();
-            if abs {
-                v = jsoup_abs_attr(&doc, &v);
-            }
-            vm.alloc_string(&v)
-        })
-        .collect();
+    let mut items = Vec::new();
+    for id in &ids {
+        let Some(mut v) = node_ref_of(d, *id).attr(&name).map(|v| v.to_string()) else {
+            continue;
+        };
+        if abs {
+            v = jsoup_abs_attr(&doc, &v);
+        }
+        items.push(vm.alloc_string(&v));
+    }
     list_alloc(vm, items)
 }
 
@@ -1123,7 +1125,11 @@ pub(crate) fn elements_select(vm: &mut Vm, args: &[JValue]) -> R {
     let d = &*doc.doc;
     let mut out = Vec::new();
     for id in &ids {
-        out.extend(select_matches(d, node_ref_of(d, *id), &selector));
+        for found in select_matches(d, node_ref_of(d, *id), &selector) {
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
     }
     jsoup_elements(vm, doc, out)
 }
@@ -1197,6 +1203,10 @@ fn whole_text_of(node: NodeRef) -> String {
     fn collect(node: NodeRef, out: &mut String) {
         if node.is_text() {
             out.push_str(node.text().as_ref());
+            return;
+        }
+        if node.node_name().is_some_and(|n| n.eq_ignore_ascii_case("br")) {
+            out.push('\n');
             return;
         }
         for child in node.children() {
@@ -1556,7 +1566,28 @@ pub(crate) fn elements_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+/// jsoup `TextNode.text()`: whitespace collapsed to single spaces, not trimmed.
 pub(crate) fn textnode_text(vm: &mut Vm, args: &[JValue]) -> R {
+    let s = match payload(vm, args[0]) {
+        Some(Native::Str(s)) => s.clone(),
+        _ => return Err(npe(vm)),
+    };
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' | '\u{c}' | '\u{a0}' => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            '\u{200b}' | '\u{ad}' => {}
+            _ => out.push(c),
+        }
+    }
+    Ok(new_str(vm, &out))
+}
+
+pub(crate) fn textnode_whole_text(vm: &mut Vm, args: &[JValue]) -> R {
     let s = match payload(vm, args[0]) {
         Some(Native::Str(s)) => s.clone(),
         _ => return Err(npe(vm)),
@@ -1627,10 +1658,18 @@ pub(crate) fn element_whole_own_text(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &text))
 }
 
+fn has_class_ci(node: NodeRef, cls: &str) -> bool {
+    node.attr("class").is_some_and(|classes| {
+        classes
+            .split_ascii_whitespace()
+            .any(|c| c.eq_ignore_ascii_case(cls))
+    })
+}
+
 pub(crate) fn element_has_class(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, id) = element_payload(vm, args[0])?;
     let cls = jstr(vm, args[1])?;
-    let has = node_ref_of(&doc.doc, id).has_class(&cls);
+    let has = has_class_ci(node_ref_of(&doc.doc, id), &cls);
     Ok(JValue::Int(i32::from(has)))
 }
 
@@ -1638,7 +1677,7 @@ pub(crate) fn elements_has_class(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, ids) = elements_payload(vm, args[0])?;
     let cls = jstr(vm, args[1])?;
     let d = &*doc.doc;
-    let has = ids.iter().any(|id| node_ref_of(d, *id).has_class(&cls));
+    let has = ids.iter().any(|id| has_class_ci(node_ref_of(d, *id), &cls));
     Ok(JValue::Int(i32::from(has)))
 }
 
@@ -1800,10 +1839,11 @@ pub(crate) fn elements_set_attr(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn elements_html(vm: &mut Vm, args: &[JValue]) -> R {
     let (doc, ids) = elements_payload(vm, args[0])?;
     let d = &*doc.doc;
-    match ids.first() {
-        Some(id) => Ok(new_str(vm, node_ref_of(d, *id).html().as_ref())),
-        None => Ok(new_str(vm, "")),
-    }
+    let html: Vec<String> = ids
+        .iter()
+        .map(|id| node_ref_of(d, *id).inner_html().to_string())
+        .collect();
+    Ok(new_str(vm, &html.join("\n")))
 }
 
 pub(crate) fn element_text_nodes(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2668,7 +2708,7 @@ pub(crate) const JSOUP_TABLE: &[NativeEntry] = &[
         "getWholeText",
         "()Ljava/lang/String;",
         true,
-        textnode_text
+        textnode_whole_text
     ),
     ne!(
         "Lorg/jsoup/nodes/Attribute;",

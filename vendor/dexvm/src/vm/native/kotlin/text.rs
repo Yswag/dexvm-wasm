@@ -33,21 +33,119 @@ fn regex_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+fn apply_regex_options(src: &str, options: &[String]) -> String {
+    let mut flags = String::new();
+    for option in options {
+        match option.as_str() {
+            "IGNORE_CASE" => flags.push('i'),
+            "MULTILINE" => flags.push('m'),
+            "DOT_MATCHES_ALL" => flags.push('s'),
+            "COMMENTS" => flags.push('x'),
+            "UNIX_LINES" => flags.push('R'),
+            "LITERAL" => return fancy_regex::escape(src).into_owned(),
+            _ => {}
+        }
+    }
+    if flags.is_empty() {
+        src.to_string()
+    } else {
+        format!("(?{flags}:{src})")
+    }
+}
+
 fn regex_init_option(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut src = jstr(vm, args[1])?;
+    let src = jstr(vm, args[1])?;
     let option = match payload(vm, args[2]) {
         Some(Native::Enum { name, .. }) => name.as_str(),
         _ => "",
     };
-    src = match option {
-        "IGNORE_CASE" => format!("(?i:{src})"),
-        "MULTILINE" => format!("(?m:{src})"),
-        "DOT_MATCHES_ALL" => format!("(?s:{src})"),
-        "LITERAL" => fancy_regex::escape(&src).into_owned(),
-        _ => src,
-    };
+    let src = apply_regex_options(&src, &[option.to_string()]);
     let pattern = new_str(vm, &src);
     regex_init(vm, &[args[0], pattern])
+}
+
+fn regex_init_options(vm: &mut Vm, args: &[JValue]) -> R {
+    let src = jstr(vm, args[1])?;
+    let mut options = Vec::new();
+    for value in coll_elems(vm, args[2])? {
+        if let Some(Native::Enum { name, .. }) = payload(vm, value) {
+            options.push(name.clone());
+        }
+    }
+    let src = apply_regex_options(&src, &options);
+    let pattern = new_str(vm, &src);
+    regex_init(vm, &[args[0], pattern])
+}
+
+/// Expands a Java/Kotlin replacement string: `\` quotes the next character,
+/// `$n` is a numbered group (all following digits, so `$1x` is group 1 then
+/// `x`), `${name}` a named group. An unmatched group contributes nothing.
+fn java_replacement(
+    vm: &mut Vm,
+    re: &fancy_regex::Regex,
+    caps: &fancy_regex::Captures<'_, String>,
+    text: &str,
+    repl: &str,
+) -> Result<String, NatErr> {
+    let chars: Vec<char> = repl.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            let Some(&next) = chars.get(i + 1) else {
+                return Err(iae(vm, "character to be escaped is missing"));
+            };
+            out.push(next);
+            i += 2;
+        } else if c == '$' {
+            if chars.get(i + 1) == Some(&'{') {
+                let close = chars[i + 2..]
+                    .iter()
+                    .position(|&c| c == '}')
+                    .ok_or_else(|| iae(vm, "named capturing group is missing trailing '}'"))?;
+                let name: String = chars[i + 2..i + 2 + close].iter().collect();
+                let bounds = caps.name(&name).map(|m| (m.start(), m.end()));
+                match bounds {
+                    Some((s, e)) => out.push_str(&text[s..e]),
+                    None => return Err(iae(vm, format!("No group with name {{{name}}}"))),
+                }
+                i += 3 + close;
+            } else {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && chars[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == start {
+                    return Err(iae(vm, "Illegal group reference"));
+                }
+                let digits: String = chars[start..end].iter().collect();
+                // Like Java, keep eating digits only while the group number exists.
+                let mut index: usize = 0;
+                let mut used = 0;
+                for (k, d) in digits.chars().enumerate() {
+                    let next = index * 10 + d.to_digit(10).unwrap_or(0) as usize;
+                    if next >= re.captures_len() {
+                        if k == 0 {
+                            return Err(iae(vm, format!("No group {next}")));
+                        }
+                        break;
+                    }
+                    index = next;
+                    used = k + 1;
+                }
+                if let Some(m) = caps.get(index) {
+                    out.push_str(&text[m.start()..m.end()]);
+                }
+                i = start + used;
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    Ok(out)
 }
 
 fn regex_replace(vm: &mut Vm, args: &[JValue]) -> R {
@@ -57,7 +155,17 @@ fn regex_replace(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let text = charseq_of(vm, args[1])?;
     let repl = jstr(vm, args[2])?;
-    Ok(new_str(vm, &re.replace_all(&text, repl.as_str())))
+    let captures: Vec<_> = re.captures_iter(&text).flatten().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for caps in captures {
+        let m = caps.get(0).expect("group 0 exists");
+        out.push_str(&text[last..m.start()]);
+        out.push_str(&java_replacement(vm, &re, &caps, &text, &repl)?);
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    Ok(new_str(vm, &out))
 }
 
 fn regex_replace_function(vm: &mut Vm, args: &[JValue]) -> R {
@@ -98,33 +206,30 @@ fn regex_replace_function(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, &out))
 }
 
-fn regex_matches(vm: &mut Vm, args: &[JValue]) -> R {
-    let re = match payload(vm, args[0]) {
-        Some(Native::Pattern { re, .. }) => re.clone(),
+fn anchored_pattern(vm: &mut Vm, args: &[JValue]) -> Result<(fancy_regex::Regex, fancy_regex::Regex), NatErr> {
+    let (re, source) = match payload(vm, args[0]) {
+        Some(Native::Pattern { re, source }) => (re.clone(), source.clone()),
         _ => return Err(npe(vm)),
     };
+    let anchored = ::fancy_regex::Regex::new(&format!("\\A(?:{source})\\z"))
+        .map_err(|e| iae(vm, format!("bad regex {source}: {e}")))?;
+    Ok((re, anchored))
+}
+
+fn regex_matches(vm: &mut Vm, args: &[JValue]) -> R {
+    let (_, anchored) = anchored_pattern(vm, args)?;
     let text = charseq_of(vm, args[1])?;
-    let full = re
-        .find(&text)
-        .ok()
-        .flatten()
-        .is_some_and(|m| m.start() == 0 && m.end() == text.len());
+    let full = anchored.is_match(&text).unwrap_or(false);
     Ok(JValue::Int(i32::from(full)))
 }
 
 fn regex_match_entire(vm: &mut Vm, args: &[JValue]) -> R {
-    let re = match payload(vm, args[0]) {
-        Some(Native::Pattern { re, .. }) => re.clone(),
-        _ => return Err(npe(vm)),
-    };
+    let (re, anchored) = anchored_pattern(vm, args)?;
     let text = charseq_of(vm, args[1])?;
-    let Some(matched) = re.captures(&text).ok().flatten() else {
+    let Some(matched) = anchored.captures(&text).ok().flatten() else {
         return Ok(JValue::Null);
     };
     let m0 = matched.get(0).expect("group 0 exists");
-    if m0.start() != 0 || m0.end() != text.len() {
-        return Ok(JValue::Null);
-    }
     let end = m0.end();
     let groups = match_groups(&matched);
     alloc(
@@ -158,12 +263,16 @@ fn regex_find_default(vm: &mut Vm, args: &[JValue]) -> R {
     let start = if int_of(vm, args[3]) & 2 != 0 {
         0
     } else {
-        int_of(vm, args[2]).max(0) as usize
+        int_of(vm, args[2])
     };
-    let hit = re
-        .captures_iter(&text)
-        .flatten()
-        .find(|c| c.get(0).expect("group 0 exists").start() >= start);
+    if start < 0 || start as usize > u16len(&text) {
+        return Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/lang/IndexOutOfBoundsException;",
+            format!("Start index out of bounds: {start}, input length: {}", u16len(&text)),
+        )));
+    }
+    let start_byte = utf16_index_to_byte(&text, start as usize);
+    let hit = re.captures_from_pos(&text, start_byte).ok().flatten();
     let Some(matched) = hit else {
         return Ok(JValue::Null);
     };
@@ -209,17 +318,23 @@ fn regex_find_all_default(vm: &mut Vm, args: &[JValue]) -> R {
     let start_u16 = if int_of(vm, args[3]) & 2 != 0 {
         0
     } else {
-        int_of(vm, args[2]).max(0) as usize
+        int_of(vm, args[2])
     };
-    let start_byte = utf16_index_to_byte(&text, start_u16);
+    if start_u16 < 0 || start_u16 as usize > u16len(&text) {
+        return Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/lang/IndexOutOfBoundsException;",
+            format!("Start index out of bounds: {start_u16}, input length: {}", u16len(&text)),
+        )));
+    }
+    let mut pos = utf16_index_to_byte(&text, start_u16 as usize);
     let mut matches = Vec::new();
-    for matched in re.captures_iter(&text).flatten() {
-        let Some(m0) = matched.get(0) else {
-            continue;
+    while pos <= text.len() {
+        let Some(matched) = re.captures_from_pos(&text, pos).ok().flatten() else {
+            break;
         };
-        if m0.start() < start_byte {
-            continue;
-        }
+        let Some(m0) = matched.get(0) else {
+            break;
+        };
         let match_start = m0.start();
         let match_end = m0.end();
         let groups = match_groups(&matched);
@@ -235,6 +350,14 @@ fn regex_find_all_default(vm: &mut Vm, args: &[JValue]) -> R {
             }),
         )?;
         matches.push(obj);
+        pos = if match_end == match_start {
+            match text[match_end..].chars().next() {
+                Some(c) => match_end + c.len_utf8(),
+                None => break,
+            }
+        } else {
+            match_end
+        };
     }
     alloc(vm, "Lkotlin/sequences/Sequence;", Native::List(matches))
 }
@@ -262,6 +385,9 @@ fn regex_split(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let text = charseq_of(vm, args[1])?;
     let limit = int_of(vm, args[2]);
+    if limit < 0 {
+        return Err(iae(vm, "Limit must be non-negative"));
+    }
     let raw_parts = if limit > 0 {
         re.splitn(&text, limit as usize)
             .collect::<Result<Vec<_>, _>>()
@@ -336,15 +462,22 @@ fn stringskt_charseq_to_list(vm: &mut Vm, args: &[JValue]) -> R {
 /// `StringsKt.toIntOrNull(String)` — boxed Integer or null.
 fn stringskt_to_int_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let s = charseq_of(vm, args[0])?;
-    match s.trim().parse::<i32>() {
+    match s.parse::<i32>() {
         Ok(n) => boxed(vm, "Ljava/lang/Integer;", Native::IntBox(n)),
         Err(_) => Ok(JValue::Null),
     }
 }
 
+fn kotlin_float_syntax_ok(t: &str) -> bool {
+    matches!(t, "NaN" | "Infinity" | "+Infinity" | "-Infinity")
+        || t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+}
+
 fn stringskt_to_float_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
     match value.trim().parse::<f32>() {
+        Ok(_) if !kotlin_float_syntax_ok(value.trim()) => Ok(JValue::Null),
         Ok(value) => boxed(vm, "Ljava/lang/Float;", Native::FloatBox(value)),
         Err(_) => Ok(JValue::Null),
     }
@@ -356,7 +489,7 @@ fn stringskt_to_int_radix_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     if !(2..=36).contains(&radix) {
         return Err(iae(vm, format!("radix {radix} was not in 2..36")));
     }
-    match i32::from_str_radix(value.trim(), radix as u32) {
+    match i32::from_str_radix(&value, radix as u32) {
         Ok(value) => boxed(vm, "Ljava/lang/Integer;", Native::IntBox(value)),
         Err(_) => Ok(JValue::Null),
     }
@@ -364,7 +497,7 @@ fn stringskt_to_int_radix_or_null(vm: &mut Vm, args: &[JValue]) -> R {
 
 fn stringskt_to_long_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
-    match value.trim().parse::<i64>() {
+    match value.parse::<i64>() {
         Ok(value) => boxed(vm, "Ljava/lang/Long;", Native::LongBox(value)),
         Err(_) => Ok(JValue::Null),
     }
@@ -704,26 +837,23 @@ fn stringskt_last_index_of_default(vm: &mut Vm, args: &[JValue]) -> R {
 
 fn stringskt_trim_indent(vm: &mut Vm, args: &[JValue]) -> R {
     let text = jstr(vm, args[0])?;
-    let lines: Vec<&str> = text.lines().collect();
-    let nonblank: Vec<&str> = lines
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    let indent = lines
         .iter()
-        .copied()
         .filter(|l| !l.trim().is_empty())
-        .collect();
-    let indent = nonblank
-        .iter()
         .map(|l| l.chars().take_while(|c| c.is_whitespace()).count())
         .min()
         .unwrap_or(0);
+    if lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    if lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
     let out = lines
         .into_iter()
-        .map(|l| {
-            l.chars()
-                .skip(indent)
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
+        .map(|l| l.chars().skip(indent).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
     Ok(new_str(vm, &out))
@@ -878,7 +1008,7 @@ fn match_result_destructured_to_list(vm: &mut Vm, args: &[JValue]) -> R {
                 .collect();
             texts.into_iter().map(|t| new_str(vm, &t)).collect()
         }
-        _ => vec![match_result_get_value(vm, args)?],
+        _ => Vec::new(),
     };
     list_alloc(vm, items)
 }
@@ -962,33 +1092,28 @@ fn match_group_get_value(vm: &mut Vm, args: &[JValue]) -> R {
 /// `MatchResult.getGroups()` — a `MatchGroupCollection` whose entries are
 /// `MatchGroup` objects carrying the captured text.
 fn match_result_get_groups(vm: &mut Vm, args: &[JValue]) -> R {
-    let text_values = match payload(vm, args[0]) {
+    let groups: Vec<Option<String>> = match payload(vm, args[0]) {
         Some(Native::Matcher(ms)) => {
             if !ms.groups.is_empty() {
                 ms.groups
                     .iter()
-                    .map(|group| match group {
-                        Some((start, end)) => ms.text.get(*start..*end).unwrap_or("").to_string(),
-                        None => String::new(),
+                    .map(|group| {
+                        group.map(|(start, end)| ms.text.get(start..end).unwrap_or("").to_string())
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             } else {
-                let whole = match ms.last {
-                    Some((start, end)) => ms.text.get(start..end).unwrap_or("").to_string(),
-                    None => String::new(),
-                };
-                vec![whole]
+                let whole = ms.last.and_then(|(start, end)| ms.text.get(start..end));
+                vec![whole.map(str::to_string)]
             }
         }
         _ => Vec::new(),
     };
-    let mut items = Vec::with_capacity(text_values.len());
-    for value in text_values {
-        items.push(alloc(
-            vm,
-            "Lkotlin/text/MatchGroup;",
-            Native::Str(value),
-        )?);
+    let mut items = Vec::with_capacity(groups.len());
+    for value in groups {
+        match value {
+            Some(value) => items.push(alloc(vm, "Lkotlin/text/MatchGroup;", Native::Str(value))?),
+            None => items.push(JValue::Null),
+        }
     }
     alloc(
         vm,
@@ -1022,7 +1147,10 @@ fn match_groups_get(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::List(items)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    items.get(i.max(0) as usize).copied().ok_or_else(|| ioobe(vm, i))
+    if i < 0 {
+        return Err(ioobe(vm, i));
+    }
+    items.get(i as usize).copied().ok_or_else(|| ioobe(vm, i))
 }
 
 /// Kotlin's ISO-8601 parser used by extension date filters.  This accepts the
@@ -1049,9 +1177,8 @@ fn strings_append_array(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let mut s = String::new();
     for item in items {
-        if let Ok(t) = jstr(vm, item) {
-            s.push_str(&t);
-        }
+        let t = charseq_of(vm, item).or_else(|_| to_string_of(vm, item))?;
+        s.push_str(&t);
     }
     let Some(Native::StringBuilder(dst)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -1143,7 +1270,15 @@ fn stringskt_replace_default(vm: &mut Vm, args: &[JValue]) -> R {
     } else {
         ignore
     };
-    let r = if ignore_case {
+    let r = if ignore_case && from.is_empty() {
+        let mut out = String::new();
+        out.push_str(&to);
+        for c in s.chars() {
+            out.push(c);
+            out.push_str(&to);
+        }
+        out
+    } else if ignore_case {
         regex_replace_case_insensitive(&s, &from, &to)
     } else {
         s.replace(&from, &to)
@@ -1157,7 +1292,14 @@ fn stringskt_replace_char_default(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[0])?;
     let old = char::from_u32(int_of(vm, args[1]) as u32).unwrap_or('\u{FFFD}');
     let new = char::from_u32(int_of(vm, args[2]) as u32).unwrap_or('\u{FFFD}');
-    let r = s.replace(old, &new.to_string());
+    let ignore_case = args[3].as_int() != 0 && args.get(4).is_some_and(|m| int_of(vm, *m) & 4 == 0);
+    let r = if ignore_case {
+        s.chars()
+            .map(|c| if c.eq_ignore_ascii_case(&old) { new } else { c })
+            .collect::<String>()
+    } else {
+        s.replace(old, &new.to_string())
+    };
     alloc(vm, "Ljava/lang/String;", Native::Str(r))
 }
 
@@ -1187,8 +1329,14 @@ fn regex_replace_first(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let text = charseq_of(vm, args[1])?;
     let repl = jstr(vm, args[2])?;
-    let out = if let Some(m) = re.find(&text).ok().flatten() {
-        format!("{}{}{}", &text[..m.start()], repl, &text[m.end()..])
+    let out = if let Some(caps) = re.captures(&text).ok().flatten() {
+        let m = caps.get(0).expect("group 0 exists");
+        format!(
+            "{}{}{}",
+            &text[..m.start()],
+            java_replacement(vm, &re, &caps, &text, &repl)?,
+            &text[m.end()..]
+        )
     } else {
         text
     };
@@ -1383,6 +1531,7 @@ fn stringskt_ends_with_char_default(vm: &mut Vm, args: &[JValue]) -> R {
 fn stringskt_to_double_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
     match value.trim().parse::<f64>() {
+        Ok(_) if !kotlin_float_syntax_ok(value.trim()) => Ok(JValue::Null),
         Ok(value) => boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(value)),
         Err(_) => Ok(JValue::Null),
     }
@@ -1460,9 +1609,7 @@ fn stringskt_lines(vm: &mut Vm, args: &[JValue]) -> R {
         }
         i += 1;
     }
-    if start < s.len() {
-        lines.push(new_str(vm, &s[start..]));
-    }
+    lines.push(new_str(vm, &s[start..]));
     list_alloc(vm, lines)
 }
 
@@ -2290,7 +2437,7 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/text/HexFormat$Companion;", "getDefault", "()Lkotlin/text/HexFormat;", true, hex_format_companion_get_default),
     ne!("Lkotlin/text/Regex;", "find", "(Ljava/lang/CharSequence;I)Lkotlin/text/MatchResult;", true, regex_find),
     ne!("Lkotlin/text/Regex;", "getPattern", "()Ljava/lang/String;", true, regex_to_string),
-    ne!("Lkotlin/text/Regex;", "<init>", "(Ljava/lang/String;Ljava/util/Set;)V", true, regex_init),
+    ne!("Lkotlin/text/Regex;", "<init>", "(Ljava/lang/String;Ljava/util/Set;)V", true, regex_init_options),
     ne!("Lkotlin/text/Regex$Companion;", "escape", "(Ljava/lang/String;)Ljava/lang/String;", true, regex_companion_escape),
     ne!("Lkotlin/text/MatchResult$Destructured;", "getMatch", "()Lkotlin/text/MatchResult;", true, match_result_destructured_get_match),
     ne!("Lkotlin/collections/IndexedValue;", "getIndex", "()I", true, indexed_value_get_index),

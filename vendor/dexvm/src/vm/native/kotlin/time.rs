@@ -159,7 +159,15 @@ pub(super) fn kotlin_instant_parse_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     ) else {
         return Ok(JValue::Null);
     };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || sec > 60 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&m)
+        || day < 1
+        || day > month_days[(m - 1) as usize]
+        || h > 23
+        || min > 59
+        || sec > 60
+    {
         return Ok(JValue::Null);
     }
     // Howard Hinnant's civil-date conversion, using Euclidean division so

@@ -8,12 +8,7 @@ pub(super) fn collections_list_of_array(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(super) fn collections_list_of_single(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = if args[0].is_null_ref() {
-        Vec::new()
-    } else {
-        vec![args[0]]
-    };
-    list_alloc(vm, items)
+    list_alloc(vm, vec![args[0]])
 }
 
 pub(super) fn kotlin_empty_list(vm: &mut Vm, _args: &[JValue]) -> R {
@@ -298,7 +293,9 @@ fn join_to_string_with_items(vm: &mut Vm, items: &[JValue], args: &[JValue]) -> 
         out.push_str(&s);
     }
     if cut {
-        out.push_str(&separator);
+        if shown > 0 {
+            out.push_str(&separator);
+        }
         out.push_str(&truncated);
     }
     out.push_str(&postfix);
@@ -474,11 +471,22 @@ pub(super) fn arrayskt_plus_bytes(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(super) fn mapskt_map_of(vm: &mut Vm, args: &[JValue]) -> R {
     let pairs = coll_elems(vm, args[0])?;
-    let mut entries = Vec::with_capacity(pairs.len());
+    let mut entries: Vec<(JValue, JValue)> = Vec::with_capacity(pairs.len());
     for pair in pairs {
-        match payload(vm, pair) {
-            Some(Native::Pair(key, value)) => entries.push((*key, *value)),
+        let (key, value) = match payload(vm, pair) {
+            Some(Native::Pair(key, value)) => (*key, *value),
             _ => return Err(iae(vm, "mapOf element is not a Pair")),
+        };
+        let mut replaced = false;
+        for existing in entries.iter_mut() {
+            if java_equals(vm, existing.0, key)? {
+                existing.1 = value;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            entries.push((key, value));
         }
     }
     alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))
@@ -1403,11 +1411,7 @@ pub(super) fn arrayskt_copy_of_range_ints(vm: &mut Vm, args: &[JValue]) -> R {
 // ---------------------------------------------------------------------------
 
 pub(super) fn setskt_set_of_single(vm: &mut Vm, args: &[JValue]) -> R {
-    if args[0].is_null_ref() {
-        set_alloc(vm, Vec::new())
-    } else {
-        set_alloc(vm, vec![args[0]])
-    }
+    set_alloc(vm, vec![args[0]])
 }
 
 pub(super) fn setskt_plus_iterable(vm: &mut Vm, args: &[JValue]) -> R {

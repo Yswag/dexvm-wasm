@@ -268,6 +268,7 @@ fn wire_to_float(v: &WireValue) -> f32 {
 fn wire_to_double(v: &WireValue) -> f64 {
     match v {
         WireValue::Fixed64(b) => f64::from_bits(*b),
+        WireValue::Fixed32(b) => f64::from(f32::from_bits(*b)),
         WireValue::Varint(i) => *i as f64,
         _ => 0.0,
     }

@@ -163,8 +163,25 @@ impl<'a> Parser<'a> {
                             )
                             .map_err(|_| "bad \\u escape")?;
                             self.i += 4;
+                            let code = if (0xD800..=0xDBFF).contains(&code)
+                                && self.b.get(self.i..self.i + 2) == Some(b"\\u")
+                            {
+                                let lo = self
+                                    .b
+                                    .get(self.i + 2..self.i + 6)
+                                    .and_then(|h| u16::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+                                match lo {
+                                    Some(lo) if (0xDC00..=0xDFFF).contains(&lo) => {
+                                        self.i += 6;
+                                        0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(lo) - 0xDC00)
+                                    }
+                                    _ => u32::from(code),
+                                }
+                            } else {
+                                u32::from(code)
+                            };
                             // encode the code point as UTF-8
-                            let c = char::from_u32(u32::from(code)).unwrap_or('\u{fffd}');
+                            let c = char::from_u32(code).unwrap_or('\u{fffd}');
                             let mut buf = [0u8; 4];
                             out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                         }
@@ -801,6 +818,50 @@ fn descriptor_get_element_index(vm: &mut Vm, args: &[JValue]) -> R {
     };
     Ok(JValue::Int(idx))
 }
+fn json_payload(vm: &Vm, v: JValue) -> Option<JsonVal> {
+    match payload(vm, v) {
+        Some(Native::Json(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn json_node_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(value) = json_payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    Ok(new_str(vm, &jsonval_to_json(&value)))
+}
+
+fn json_node_equals(vm: &mut Vm, args: &[JValue]) -> R {
+    let equal = match (json_payload(vm, args[0]), json_payload(vm, args[1])) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    Ok(JValue::Int(i32::from(equal)))
+}
+
+fn json_node_hash_code(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(value) = json_payload(vm, args[0]) else {
+        return Ok(JValue::Int(0));
+    };
+    let mut hash = 0i32;
+    for byte in jsonval_to_json(&value).bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(i32::from(byte));
+    }
+    Ok(JValue::Int(hash))
+}
+
+fn descriptor_is_element_optional(vm: &mut Vm, args: &[JValue]) -> R {
+    let index = int_of(vm, args[1]);
+    let optional = match payload(vm, args[0]) {
+        Some(Native::SerialDescriptor { optional, .. }) => {
+            optional.get(index.max(0) as usize).copied().unwrap_or(false)
+        }
+        _ => false,
+    };
+    Ok(JValue::Int(i32::from(optional)))
+}
+
 fn descriptor_false(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Int(0))
 }
@@ -1231,7 +1292,10 @@ pub(crate) fn json_decode_from_string(vm: &mut Vm, args: &[JValue]) -> R {
             "json decode failed: {e} :: input={:?}",
             text.chars().take(200).collect::<String>()
         );
-        nat_fatal(JvmError::Resolution(format!("json: {e}")))
+        NatErr::Throw(vm.throwable_of(
+            "Lkotlinx/serialization/SerializationException;",
+            format!("json: {e}"),
+        ))
     })?;
     let module = json_module_of(vm, args[0]);
     let node = alloc_json_node(vm, &val)?;
@@ -1258,8 +1322,12 @@ pub(crate) fn okio_decode_from_buffered_source(vm: &mut Vm, args: &[JValue]) -> 
         _ => return Err(npe(vm)),
     };
     let text = String::from_utf8_lossy(&bytes[pos..]);
-    let val =
-        parse_json(&text).map_err(|e| nat_fatal(JvmError::Resolution(format!("json: {e}"))))?;
+    let val = parse_json(&text).map_err(|e| {
+        NatErr::Throw(vm.throwable_of(
+            "Lkotlinx/serialization/SerializationException;",
+            format!("json: {e}"),
+        ))
+    })?;
     let module = json_module_of(vm, args[0]);
     let node = alloc_json_node(vm, &val)?;
     run_serializer(vm, args[1], node, module)
@@ -2819,9 +2887,10 @@ fn enum_serializer_deserialize(vm: &mut Vm, args: &[JValue]) -> R {
             return Ok(values.get(i).copied().unwrap_or(JValue::Null));
         }
     }
-    Err(nat_fatal(JvmError::Resolution(format!(
-        "enum: no constant for {value}"
-    ))))
+    Err(NatErr::Throw(vm.throwable_of(
+        "Lkotlinx/serialization/SerializationException;",
+        format!("enum: no constant for {value}"),
+    )))
 }
 
 fn decode_map(
@@ -3173,8 +3242,12 @@ fn json_builder_put_null(vm: &mut Vm, args: &[JValue]) -> R {
 fn binary_format_decode_bytes(vm: &mut Vm, args: &[JValue]) -> R {
     let bytes = bytes_of(vm, args[2]).ok_or_else(|| npe(vm))?;
     let text = String::from_utf8_lossy(&bytes);
-    let val =
-        parse_json(&text).map_err(|e| nat_fatal(JvmError::Resolution(format!("json: {e}"))))?;
+    let val = parse_json(&text).map_err(|e| {
+        NatErr::Throw(vm.throwable_of(
+            "Lkotlinx/serialization/SerializationException;",
+            format!("json: {e}"),
+        ))
+    })?;
     let node = alloc_json_node(vm, &val)?;
     run_serializer(vm, args[1], node, None)
 }
@@ -3199,8 +3272,12 @@ fn jvm_streams_decode(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let text = String::from_utf8_lossy(&bytes[pos..]);
-    let val =
-        parse_json(&text).map_err(|e| nat_fatal(JvmError::Resolution(format!("json: {e}"))))?;
+    let val = parse_json(&text).map_err(|e| {
+        NatErr::Throw(vm.throwable_of(
+            "Lkotlinx/serialization/SerializationException;",
+            format!("json: {e}"),
+        ))
+    })?;
     let node = alloc_json_node(vm, &val)?;
     run_serializer(vm, args[1], node, None)
 }
@@ -3819,8 +3896,21 @@ pub(crate) const SERIALIZATION_TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/serialization/descriptors/SerialDescriptor;", "getAnnotations", "()Ljava/util/List;", true, descriptor_get_annotations),
     ne!("Lkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;", "getElementIndex", "(Ljava/lang/String;)I", true, descriptor_get_element_index),
     ne!("Lkotlinx/serialization/descriptors/SerialDescriptor;", "getElementIndex", "(Ljava/lang/String;)I", true, descriptor_get_element_index),
-    ne!("Lkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;", "isElementOptional", "(I)Z", true, descriptor_false),
-    ne!("Lkotlinx/serialization/descriptors/SerialDescriptor;", "isElementOptional", "(I)Z", true, descriptor_false),
+    ne!("Lkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;", "isElementOptional", "(I)Z", true, descriptor_is_element_optional),
+    ne!("Lkotlinx/serialization/descriptors/SerialDescriptor;", "isElementOptional", "(I)Z", true, descriptor_is_element_optional),
+    ne!("Lkotlinx/serialization/json/JsonObject;", "toString", "()Ljava/lang/String;", true, json_node_to_string),
+    ne!("Lkotlinx/serialization/json/JsonObject;", "equals", "(Ljava/lang/Object;)Z", true, json_node_equals),
+    ne!("Lkotlinx/serialization/json/JsonObject;", "hashCode", "()I", true, json_node_hash_code),
+    ne!("Lkotlinx/serialization/json/JsonArray;", "toString", "()Ljava/lang/String;", true, json_node_to_string),
+    ne!("Lkotlinx/serialization/json/JsonArray;", "equals", "(Ljava/lang/Object;)Z", true, json_node_equals),
+    ne!("Lkotlinx/serialization/json/JsonArray;", "hashCode", "()I", true, json_node_hash_code),
+    ne!("Lkotlinx/serialization/json/JsonPrimitive;", "toString", "()Ljava/lang/String;", true, json_node_to_string),
+    ne!("Lkotlinx/serialization/json/JsonPrimitive;", "equals", "(Ljava/lang/Object;)Z", true, json_node_equals),
+    ne!("Lkotlinx/serialization/json/JsonPrimitive;", "hashCode", "()I", true, json_node_hash_code),
+    ne!("Lkotlinx/serialization/json/JsonPrimitive;", "toString", "()Ljava/lang/String;", true, json_node_to_string),
+    ne!("Lkotlinx/serialization/json/JsonNull;", "toString", "()Ljava/lang/String;", true, json_node_to_string),
+    ne!("Lkotlinx/serialization/json/JsonNull;", "equals", "(Ljava/lang/Object;)Z", true, json_node_equals),
+    ne!("Lkotlinx/serialization/json/JsonNull;", "hashCode", "()I", true, json_node_hash_code),
     ne!("Lkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;", "isNullable", "()Z", true, descriptor_false),
     ne!("Lkotlinx/serialization/descriptors/SerialDescriptor;", "isNullable", "()Z", true, descriptor_false),
     ne!("Lkotlinx/serialization/internal/PluginGeneratedSerialDescriptor;", "isInline", "()Z", true, descriptor_false),

@@ -441,6 +441,9 @@ pub(crate) fn editor_put_boolean(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn editor_put_string(vm: &mut Vm, args: &[JValue]) -> R {
+    if args[2].is_null_ref() {
+        return editor_remove(vm, args);
+    }
     let value = jstr(vm, args[2])?;
     editor_put(vm, args, PreferenceValue::String(value))
 }

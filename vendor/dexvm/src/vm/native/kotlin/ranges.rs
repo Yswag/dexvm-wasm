@@ -158,9 +158,14 @@ fn coerce_at_least(_vm: &mut Vm, args: &[JValue]) -> R {
 }
 fn coerce_in(vm: &mut Vm, args: &[JValue]) -> R {
     let value = int_of(vm, args[0]);
-    Ok(JValue::Int(
-        value.max(int_of(vm, args[1])).min(int_of(vm, args[2])),
-    ))
+    let (min, max) = (int_of(vm, args[1]), int_of(vm, args[2]));
+    if min > max {
+        return Err(iae(
+            vm,
+            format!("Cannot coerce value to an empty range: maximum {max} is less than minimum {min}."),
+        ));
+    }
+    Ok(JValue::Int(value.max(min).min(max)))
 }
 pub(super) fn progression_last_element(_vm: &mut Vm, args: &[JValue]) -> R {
     let (first, last, step) = (args[0].as_int(), args[1].as_int(), args[2].as_int());
@@ -547,16 +552,25 @@ fn coerce_in_closed_range(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 fn coerce_at_least_float(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Float(
-        float_of(vm, args[0]).max(float_of(vm, args[1])),
-    ))
+    let (value, min) = (float_of(vm, args[0]), float_of(vm, args[1]));
+    Ok(JValue::Float(if value < min { min } else { value }))
 }
 fn coerce_in_double(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Double(
-        double_of(vm, args[0])
-            .max(double_of(vm, args[1]))
-            .min(double_of(vm, args[2])),
-    ))
+    let (value, min, max) = (
+        double_of(vm, args[0]),
+        double_of(vm, args[1]),
+        double_of(vm, args[2]),
+    );
+    if min > max {
+        return Err(iae(vm, "Cannot coerce value to an empty range."));
+    }
+    Ok(JValue::Double(if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }))
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
