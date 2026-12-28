@@ -1944,15 +1944,61 @@ fn stringskt_equals_default(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(i32::from(equals)))
 }
 
+fn bytes_from_byte_array(vm: &mut Vm, value: JValue) -> Result<Vec<u8>, NatErr> {
+    match payload(vm, value) {
+        Some(Native::Array(ArrayData::Byte(bytes))) => {
+            Ok(bytes.iter().map(|b| *b as u8).collect::<Vec<u8>>())
+        }
+        _ => Err(npe(vm)),
+    }
+}
+
+fn decode_utf8_bytes(vm: &mut Vm, bytes: &[u8], throw_on_invalid: bool) -> R {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(new_str(vm, s)),
+        Err(_) if throw_on_invalid => Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/nio/charset/CharacterCodingException;",
+            "Malformed UTF-8 bytes",
+        ))),
+        Err(_) => Ok(new_str(vm, &String::from_utf8_lossy(bytes))),
+    }
+}
+
 /// `StringsKt.decodeToString(ByteArray)` — UTF-8 decode.
 fn stringskt_decode_to_string(vm: &mut Vm, args: &[JValue]) -> R {
-    let bytes = match payload(vm, args[0]) {
-        Some(Native::Array(ArrayData::Byte(bytes))) => {
-            bytes.iter().map(|b| *b as u8).collect::<Vec<u8>>()
-        }
-        _ => return Err(npe(vm)),
+    let bytes = bytes_from_byte_array(vm, args[0])?;
+    decode_utf8_bytes(vm, &bytes, false)
+}
+
+fn stringskt_decode_to_string_range(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = bytes_from_byte_array(vm, args[0])?;
+    let start = int_of(vm, args[1]);
+    let end = int_of(vm, args[2]);
+    let throw_on_invalid = int_of(vm, args[3]) != 0;
+    if start < 0 || end < start || end as usize > bytes.len() {
+        return Err(ioobe(vm, if start < 0 { start } else { end }));
+    }
+    decode_utf8_bytes(vm, &bytes[start as usize..end as usize], throw_on_invalid)
+}
+
+fn stringskt_decode_to_string_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = bytes_from_byte_array(vm, args[0])?;
+    let mask = int_of(vm, args[4]);
+    let start = if mask & 1 != 0 { 0 } else { int_of(vm, args[1]) };
+    let end = if mask & 2 != 0 {
+        bytes.len() as i32
+    } else {
+        int_of(vm, args[2])
     };
-    Ok(new_str(vm, &String::from_utf8_lossy(&bytes)))
+    let throw_on_invalid = if mask & 4 != 0 {
+        false
+    } else {
+        int_of(vm, args[3]) != 0
+    };
+    if start < 0 || end < start || end as usize > bytes.len() {
+        return Err(ioobe(vm, if start < 0 { start } else { end }));
+    }
+    decode_utf8_bytes(vm, &bytes[start as usize..end as usize], throw_on_invalid)
 }
 
 /// `StringsKt.replaceBefore$default(String, char, String, String, int,
@@ -2499,6 +2545,8 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/text/StringsKt;", "findAnyOf$default", "(Ljava/lang/CharSequence;Ljava/util/Collection;IZILjava/lang/Object;)Lkotlin/Pair;", false, stringskt_find_any_of_default),
     ne!("Lkotlin/text/StringsKt;", "equals$default", "(Ljava/lang/String;Ljava/lang/String;ZILjava/lang/Object;)Z", false, stringskt_equals_default),
     ne!("Lkotlin/text/StringsKt;", "decodeToString", "([B)Ljava/lang/String;", false, stringskt_decode_to_string),
+    ne!("Lkotlin/text/StringsKt;", "decodeToString", "([BIIZ)Ljava/lang/String;", false, stringskt_decode_to_string_range),
+    ne!("Lkotlin/text/StringsKt;", "decodeToString$default", "([BIIZILjava/lang/Object;)Ljava/lang/String;", false, stringskt_decode_to_string_default),
     ne!("Lkotlin/text/StringsKt;", "replaceBefore$default", "(Ljava/lang/String;CLjava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ljava/lang/String;", false, stringskt_replace_before_default),
     ne!("Lkotlin/text/StringsKt;", "replaceAfterLast$default", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Ljava/lang/String;", false, stringskt_replace_after_last_default),
     ne!("Lkotlin/text/StringsKt;", "concatToString", "([C)Ljava/lang/String;", false, stringskt_concat_to_string),
