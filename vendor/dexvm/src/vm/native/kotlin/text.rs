@@ -2159,14 +2159,18 @@ fn hex_state_or_default(vm: &mut Vm, value: JValue) -> HexFormatState {
     }
 }
 
+fn hex_bytes_arg(vm: &mut Vm, value: JValue) -> Result<Vec<u8>, NatErr> {
+    match payload(vm, value) {
+        Some(Native::Array(ArrayData::Byte(bytes))) => {
+            Ok(bytes.iter().map(|b| *b as u8).collect::<Vec<u8>>())
+        }
+        _ => Err(npe(vm)),
+    }
+}
+
 /// `HexExtensionsKt.toHexString$default(ByteArray, HexFormat, int, Object)`.
 fn hex_extensions_to_hex_string_default(vm: &mut Vm, args: &[JValue]) -> R {
-    let bytes = match payload(vm, args[0]) {
-        Some(Native::Array(ArrayData::Byte(bytes))) => {
-            bytes.iter().map(|b| *b as u8).collect::<Vec<u8>>()
-        }
-        _ => return Err(npe(vm)),
-    };
+    let bytes = hex_bytes_arg(vm, args[0])?;
     let state = hex_state_or_default(vm, args[1]);
     Ok(new_str(vm, &hex_format_bytes(&bytes, &state)))
 }
@@ -2175,10 +2179,86 @@ fn hex_extensions_to_hex_string(vm: &mut Vm, args: &[JValue]) -> R {
     hex_extensions_to_hex_string_default(vm, args)
 }
 
+fn hex_extensions_to_hex_string_range(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = hex_bytes_arg(vm, args[0])?;
+    let start = int_of(vm, args[1]);
+    let end = int_of(vm, args[2]);
+    if start < 0 || end < start || end as usize > bytes.len() {
+        return Err(ioobe(vm, if start < 0 { start } else { end }));
+    }
+    let state = hex_state_or_default(vm, args[3]);
+    Ok(new_str(
+        vm,
+        &hex_format_bytes(&bytes[start as usize..end as usize], &state),
+    ))
+}
+
+fn hex_extensions_to_hex_string_range_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = hex_bytes_arg(vm, args[0])?;
+    let mask = int_of(vm, args[5]);
+    let start = if mask & 1 != 0 { 0 } else { int_of(vm, args[1]) };
+    let end = if mask & 2 != 0 {
+        bytes.len() as i32
+    } else {
+        int_of(vm, args[2])
+    };
+    let state = hex_state_or_default(vm, args[3]);
+    if start < 0 || end < start || end as usize > bytes.len() {
+        return Err(ioobe(vm, if start < 0 { start } else { end }));
+    }
+    Ok(new_str(
+        vm,
+        &hex_format_bytes(&bytes[start as usize..end as usize], &state),
+    ))
+}
+
 fn hex_extensions_to_hex_string_byte(vm: &mut Vm, args: &[JValue]) -> R {
     let byte = int_of(vm, args[0]) as u8;
     let state = hex_state_or_default(vm, args[1]);
     Ok(new_str(vm, &hex_format_bytes(&[byte], &state)))
+}
+
+fn hex_extensions_to_hex_string_byte_default(vm: &mut Vm, args: &[JValue]) -> R {
+    hex_extensions_to_hex_string_byte(vm, args)
+}
+
+fn hex_format_number(value: u64, bits: usize, state: &HexFormatState, remove_zeros: bool) -> String {
+    let width = bits / 4;
+    let digits = if state.uppercase {
+        format!("{value:0width$X}")
+    } else {
+        format!("{value:0width$x}")
+    };
+    if remove_zeros {
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        digits
+    }
+}
+
+fn hex_extensions_to_hex_string_int(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = int_of(vm, args[0]) as u32 as u64;
+    let state = hex_state_or_default(vm, args[1]);
+    Ok(new_str(vm, &hex_format_number(value, 32, &state, false)))
+}
+
+fn hex_extensions_to_hex_string_int_default(vm: &mut Vm, args: &[JValue]) -> R {
+    hex_extensions_to_hex_string_int(vm, args)
+}
+
+fn hex_extensions_to_hex_string_long(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = long_of(vm, args[0]) as u64;
+    let state = hex_state_or_default(vm, args[1]);
+    Ok(new_str(vm, &hex_format_number(value, 64, &state, false)))
+}
+
+fn hex_extensions_to_hex_string_long_default(vm: &mut Vm, args: &[JValue]) -> R {
+    hex_extensions_to_hex_string_long(vm, args)
 }
 
 /// `Regex.find(CharSequence, int)` — instance variant of `find$default`.
@@ -2428,7 +2508,14 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/text/CharsKt;", "digitToInt", "(C)I", false, charskt_digit_to_int),
     ne!("Lkotlin/text/HexExtensionsKt;", "toHexString$default", "([BLkotlin/text/HexFormat;ILjava/lang/Object;)Ljava/lang/String;", false, hex_extensions_to_hex_string_default),
     ne!("Lkotlin/text/HexExtensionsKt;", "toHexString", "([BLkotlin/text/HexFormat;)Ljava/lang/String;", false, hex_extensions_to_hex_string),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString$default", "([BIILkotlin/text/HexFormat;ILjava/lang/Object;)Ljava/lang/String;", false, hex_extensions_to_hex_string_range_default),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString", "([BIILkotlin/text/HexFormat;)Ljava/lang/String;", false, hex_extensions_to_hex_string_range),
     ne!("Lkotlin/text/HexExtensionsKt;", "toHexString", "(BLkotlin/text/HexFormat;)Ljava/lang/String;", false, hex_extensions_to_hex_string_byte),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString$default", "(BLkotlin/text/HexFormat;ILjava/lang/Object;)Ljava/lang/String;", false, hex_extensions_to_hex_string_byte_default),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString", "(ILkotlin/text/HexFormat;)Ljava/lang/String;", false, hex_extensions_to_hex_string_int),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString$default", "(ILkotlin/text/HexFormat;ILjava/lang/Object;)Ljava/lang/String;", false, hex_extensions_to_hex_string_int_default),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString", "(JLkotlin/text/HexFormat;)Ljava/lang/String;", false, hex_extensions_to_hex_string_long),
+    ne!("Lkotlin/text/HexExtensionsKt;", "toHexString$default", "(JLkotlin/text/HexFormat;ILjava/lang/Object;)Ljava/lang/String;", false, hex_extensions_to_hex_string_long_default),
     ne!("Lkotlin/text/HexFormat$Builder;", "getBytes", "()Lkotlin/text/HexFormat$BytesHexFormat$Builder;", true, hex_format_builder_get_bytes),
     ne!("Lkotlin/text/HexFormat$Builder;", "build", "()Lkotlin/text/HexFormat;", true, hex_format_builder_build),
     ne!("Lkotlin/text/HexFormat$Builder;", "setUpperCase", "(Z)V", true, hex_format_builder_set_uppercase),
