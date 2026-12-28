@@ -48,3 +48,13 @@ test('mangasushi: keyword search awaits both queries through awaitAll(vararg)', 
   assert.equal(searches.length, 2);
   assert.notEqual(searches[0], searches[1]);
 });
+
+test('mangabz: Evaluator.Class and Evaluator.Id select by class and id', async () => {
+  const call = await openSource('tachiyomi-zh.mangabz-v1.6.3.apk', () =>
+    html(`<ul class="mh-list"><li><a href="/73bz/"><img src="https://img.example/1.jpg"></a>
+      <h2 class="title"><a href="/73bz/">One</a></h2></li></ul>
+      <div class="page-pagination"><a href="#">1</a><a href="#">&gt;</a></div>`));
+  const { mangas, hasNextPage } = call('popular', { page: 1 });
+  assert.deepEqual(mangas.map((m) => [m.title, m.url]), [['One', '/73bz/']]);
+  assert.equal(hasNextPage, true);
+});

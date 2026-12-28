@@ -1168,12 +1168,12 @@ fn eval_selector_of(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
         return Err(iae(vm, "not an Evaluator"));
     };
     let desc = obj_class_desc(vm, v);
-    if desc.as_deref().is_some_and(|d| d.ends_with("$Class")) {
+    if desc.as_deref().is_some_and(|d| d.ends_with("$Class;")) {
         Ok(s.split_whitespace()
             .map(|c| format!(".{c}"))
             .collect::<Vec<_>>()
             .join(""))
-    } else if desc.as_deref().is_some_and(|d| d.ends_with("$Id")) {
+    } else if desc.as_deref().is_some_and(|d| d.ends_with("$Id;")) {
         Ok(format!("#{s}"))
     } else {
         Ok(s.clone())
