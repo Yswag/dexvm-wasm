@@ -231,32 +231,39 @@ fn execute_pending_step(vm: &mut Vm, job: &mut crate::vm::PendingJob, allow_susp
     }
 }
 
-fn resume_continuation_chain(
+pub(crate) fn resume_continuation_chain(
     vm: &mut Vm,
     start: JValue,
 ) -> Result<JValue, crate::vm::error::JvmError> {
     let mut cur = start;
     let mut param = lazy_unit_instance(vm);
     loop {
-        let val = vm.invoke_virtual_args(
+        let result = vm.invoke_virtual_args(
             cur,
             "invokeSuspend",
             "(Ljava/lang/Object;)Ljava/lang/Object;",
             vec![param],
-        )?;
-        if vm.is_coroutine_suspended(val) {
-            return Ok(val);
+        );
+        if matches!(&result, Ok(value) if vm.is_coroutine_suspended(*value)) {
+            return result;
         }
         let parent = match cur {
             JValue::Obj(id) => vm.continuation_completions.get(&id).copied(),
             _ => None,
         };
         match parent {
-            Some(p) if !p.is_null_ref() => {
-                cur = p;
-                param = val;
+            Some(parent) if vm.is_dex_continuation(parent) => {
+                cur = parent;
+                param = match result {
+                    Ok(value) => value,
+                    Err(JvmError::Uncaught(error)) => {
+                        let failure = Native::ResultFailure(JValue::Obj(error));
+                        alloc(vm, "Lkotlin/Result$Failure;", failure)?
+                    }
+                    Err(e) => return Err(e),
+                };
             }
-            _ => return Ok(val),
+            _ => return result,
         }
     }
 }
@@ -424,6 +431,15 @@ pub(crate) fn coroutines_launch_default(vm: &mut Vm, args: &[JValue]) -> R {
     }
     Ok(job)
 }
+/// `CoroutineContext + CoroutineContext`. Only the dispatcher of a context
+/// matters here, so that is what the sum keeps.
+fn context_plus(vm: &mut Vm, args: &[JValue]) -> R {
+    let is_dispatcher = vm
+        .object_class(args[1])
+        .is_some_and(|class| vm.class_desc_str(class).ends_with("CoroutineDispatcher"));
+    Ok(if is_dispatcher { args[1] } else { args[0] })
+}
+
 /// wasm: `CoroutineStart` constants.
 pub(crate) fn lazy_coroutine_start(vm: &mut Vm) -> JValue {
     alloc(vm, "Lkotlinx/coroutines/CoroutineStart;", Native::Opaque).unwrap_or(JValue::Null)
@@ -790,6 +806,9 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/CoroutineScopeKt;", "CoroutineScope", "(Lkotlin/coroutines/CoroutineContext;)Lkotlinx/coroutines/CoroutineScope;", false, coroutine_scope_create),
     ne!("Lkotlinx/coroutines/GlobalScope;", "getInstance", "()Lkotlinx/coroutines/GlobalScope;", false, coroutines_global_scope),
     ne!("Lkotlinx/coroutines/Dispatchers;", "getIO", "()Lkotlinx/coroutines/CoroutineDispatcher;", false, coroutines_dispatchers_io),
+    ne!("Lkotlin/coroutines/CoroutineContext;", "plus", "(Lkotlin/coroutines/CoroutineContext;)Lkotlin/coroutines/CoroutineContext;", true, context_plus),
+    ne!("Lkotlinx/coroutines/Dispatchers;", "getDefault", "()Lkotlinx/coroutines/CoroutineDispatcher;", false, coroutines_dispatchers_io),
+    ne!("Lkotlinx/coroutines/Dispatchers;", "getUnconfined", "()Lkotlinx/coroutines/CoroutineDispatcher;", false, coroutines_dispatchers_io),
     ne!("Lkotlinx/coroutines/Dispatchers;", "getMain", "()Lkotlinx/coroutines/MainCoroutineDispatcher;", false, coroutines_dispatchers_main),
     ne!("Lkotlinx/coroutines/BuildersKt;", "runBlockingK", "(Lkotlin/coroutines/CoroutineContext;Lkotlin/jvm/functions/Function2;)Ljava/lang/Object;", false, coroutines_run_blocking),
     ne!("Lkotlinx/coroutines/BuildersKt;", "runBlockingK$default", "(Lkotlin/coroutines/CoroutineContext;Lkotlin/jvm/functions/Function2;ILjava/lang/Object;)Ljava/lang/Object;", false, coroutines_run_blocking),

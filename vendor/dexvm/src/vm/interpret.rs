@@ -6,7 +6,7 @@ use std::sync::Arc;
 use log::debug;
 
 use crate::dex::insn::{Args, Binop, CmpOp, FillArray, IfOp, Insn, InvokeKind, Unop};
-use crate::dex::TryItem;
+use crate::dex::CodeItem;
 use crate::vm::error::JvmError;
 use crate::vm::object::{ArrayData, Native};
 use crate::vm::value::JValue;
@@ -19,7 +19,7 @@ pub struct Frame {
     /// Dex file (index into `Vm::dexes`) the method's ids refer to.
     dex: u32,
     decoded: Arc<crate::dex::insn::Decoded>,
-    tries: Arc<[TryItem]>,
+    code: Arc<CodeItem>,
     regs: Vec<JValue>,
     pc: usize,
     err_pc: usize,
@@ -32,7 +32,7 @@ enum Flow {
     Next(usize),
     Jump(usize),
     Ret(JValue),
-    Call(InvokeKind, MethodRef, Target, Args, usize),
+    Call(InvokeKind, Arc<MethodRef>, Target, Args, usize),
 }
 
 #[derive(Debug)]
@@ -64,7 +64,7 @@ pub fn run(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<JVal
         let chain = vm
             .trace_ring
             .iter()
-            .cloned()
+            .map(|(class, slot)| vm.method_desc_str(*class, *slot))
             .collect::<Vec<_>>()
             .join("\n  ");
         return Err(JvmError::Fatal(format!(
@@ -76,13 +76,8 @@ pub fn run(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<JVal
     if vm.trace_ring.len() >= 24 {
         vm.trace_ring.pop_front();
     }
-    vm.trace_ring.push_back(format!(
-        "{}.{}{}",
-        vm.class_desc_str(class),
-        vm.str_of(m.name),
-        vm.str_of(m.sig)
-    ));
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    vm.trace_ring.push_back((class, slot));
+    if crate::vm::trace_enabled() {
         eprintln!(
             "DEXVM_TRACE enter {}.{}{}",
             vm.class_desc_str(class),
@@ -103,10 +98,11 @@ pub fn run(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<JVal
             .natives
             .get(&key)
             .ok_or_else(|| JvmError::Fatal(format!("no native for {key:?}")))?;
-        let native_name = format!("{}.{}", vm.class_desc_str(class), vm.str_of(m.name));
+        let name = m.name;
         let r = match f(vm, &args) {
             Ok(v) => Ok(v),
             Err(NatErr::Throw(ex)) => {
+                let native_name = format!("{}.{}", vm.class_desc_str(class), vm.str_of(name));
                 vm.record_uncaught_frames(ex, Some(native_name), Vec::new());
                 Err(JvmError::Uncaught(ex))
             }
@@ -148,7 +144,7 @@ fn push_frame(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<(
             dump.join("\n")
         )));
     }
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let m = &vm.classes[class as usize].methods[slot as usize];
         eprintln!(
             "DEXVM_TRACE push {}.{} argscount={} args={:?}",
@@ -170,9 +166,9 @@ fn push_frame(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<(
                 .join(", ")
         );
     }
-    let (dex, ins_size, registers, decoded, tries) = {
+    let (dex, ins_size, registers, decoded, code) = {
         let m = &vm.classes[class as usize].methods[slot as usize];
-        if std::env::var("DEXVM_TRACE").is_ok() {
+        if crate::vm::trace_enabled() {
             if let Some(code) = &m.code {
                 eprintln!(
                     "DEXVM_TRACE codeitem {}.{} ins={} regs={}",
@@ -196,13 +192,12 @@ fn push_frame(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<(
                 d
             }
         };
-        let tries: Arc<[TryItem]> = Arc::from(code.tries.clone());
         (
             m.dex_idx,
             code.ins_size,
             code.registers_size,
             decoded,
-            tries,
+            code.clone(),
         )
     };
     vm.frames.push(Frame {
@@ -210,7 +205,7 @@ fn push_frame(vm: &mut Vm, class: u32, slot: u32, args: Vec<JValue>) -> Result<(
         slot,
         dex,
         decoded,
-        tries,
+        code,
         regs: Frame::make_regs(&args, ins_size, registers),
         pc: 0,
         err_pc: 0,
@@ -247,6 +242,19 @@ impl Vm {
             let step = match self.step(&mut f) {
                 Ok(s) => s,
                 Err(e) => {
+                    if let JvmError::Resolution(message) = &e {
+                        if let Some(error) = self.linkage_error(message) {
+                            f.pending_exc = Some(JValue::Obj(error));
+                            self.frames.push(f);
+                            if !self.unwind(None)? {
+                                return Err(JvmError::Uncaught(error));
+                            }
+                            f = self.frames.pop().ok_or_else(|| {
+                                JvmError::Fatal("empty frame stack after unwind".into())
+                            })?;
+                            continue;
+                        }
+                    }
                     let idx = f
                         .decoded
                         .units
@@ -282,7 +290,7 @@ impl Vm {
                         } else {
                             Some(f.regs[args.reg_at(0) as usize])
                         };
-                        if std::env::var("DEXVM_TRACE").is_ok() {
+                        if crate::vm::trace_enabled() {
                             let recv = receiver
                                 .and_then(|v| match v {
                                     JValue::Obj(o) => self
@@ -306,7 +314,7 @@ impl Vm {
                                     )
                                 }
                             };
-                            if std::env::var("DEXVM_TRACE").is_ok() {
+                            if crate::vm::trace_enabled() {
                                 if let Target::Bytecode {
                                     class,
                                     slot,
@@ -376,7 +384,15 @@ impl Vm {
                                         self.str_of(key.2)
                                     )));
                                 }
-                                let native_result = nf(self, &call_args);
+                                let native_result = match nf(self, &call_args) {
+                                    Err(NatErr::Fatal(JvmError::Resolution(message))) => {
+                                        Err(match self.linkage_error(&message) {
+                                            Some(error) => NatErr::Throw(error),
+                                            None => NatErr::Fatal(JvmError::Resolution(message)),
+                                        })
+                                    }
+                                    result => result,
+                                };
                                 if native_trace {
                                     crate::vm::set_current_native_pub(None);
                                 }
@@ -418,7 +434,7 @@ impl Vm {
                                                 }
                                             }
                                         }
-                                        f.result = v;
+                                        f.result = self.boxed_for(mref.ret, v);
                                         f.pc = ret_pc;
                                     }
                                     Err(NatErr::Throw(ex)) => {
@@ -442,7 +458,7 @@ impl Vm {
                                                     .get(ex as usize)
                                                     .map(|o| self.class_desc_str(o.class))
                                                     .unwrap_or_default();
-                                                if std::env::var("DEXVM_TRACE").is_ok() {
+                                                if crate::vm::trace_enabled() {
                                                     eprintln!(
                                                         "DEXVM_TRACE uncaught native-throw at {}::{} from native {} exc-class={}",
                                                         self.class_desc_str(dbg_c),
@@ -482,8 +498,9 @@ impl Vm {
                                     call_args.push(r);
                                 }
                                 let mut ri = if kind == InvokeKind::Static { 0 } else { 1 };
-                                for &arg_desc in m_args {
+                                for &arg_desc in m_args.iter() {
                                     let a = f.regs[args.reg_at(ri) as usize];
+                                    let a = typed_literal(self.str_of(arg_desc), a);
                                     ri += 1;
                                     if is_wide_desc(self.str_of(arg_desc)) {
                                         // wide args occupy two registers: duplicate so
@@ -496,7 +513,6 @@ impl Vm {
                                 let code = code.clone().ok_or_else(|| {
                                     JvmError::Resolution("callee has no code item".into())
                                 })?;
-                                let tries: Arc<[TryItem]> = Arc::from(code.tries.clone());
                                 let callee_dex =
                                     self.classes[*class as usize].methods[*slot as usize].dex_idx;
                                 f.pc = ret_pc;
@@ -507,7 +523,7 @@ impl Vm {
                                         slot: *slot,
                                         dex: callee_dex,
                                         decoded: decoded.clone(),
-                                        tries,
+                                        code,
                                         regs: Frame::make_regs(&call_args, *ins_size, *registers),
                                         pc: 0,
                                         err_pc: 0,
@@ -521,123 +537,6 @@ impl Vm {
                     }
                 },
                 StepOutcome::Throw(ex) => {
-                    if let JValue::Obj(o) = ex {
-                        let m = match self.payload_of(JValue::Obj(o)) {
-                            Some(Native::Throwable { message, .. }) => {
-                                message.clone().unwrap_or_default()
-                            }
-                            _ => String::new(),
-                        };
-                        if std::env::var("DEXVM_TRACE").is_ok() {
-                            eprintln!(
-                                "DEXVM_TRACE throw pc={:04x} cls={} m={} msg={:?}",
-                                f.pc,
-                                self.class_desc_str(f.class),
-                                self.method_desc_str(f.class, f.slot),
-                                m
-                            );
-                        }
-                        debug!(
-                            "DBG throw pc={:04x} at {} msg={:?}",
-                            f.pc,
-                            self.method_desc_str(f.class, f.slot),
-                            m
-                        );
-                        if m.is_empty() {
-                            let mut acc = 0usize;
-                            let mut iv: Option<&crate::dex::insn::Insn> = None;
-                            for (i, s) in f.decoded.sizes.iter().enumerate() {
-                                if acc + *s as usize > f.pc {
-                                    iv = Some(&f.decoded.insns[i]);
-                                    break;
-                                }
-                                acc += *s as usize;
-                            }
-                            let r6 = f.regs.get(6).copied().unwrap_or(JValue::Null);
-                            let r6cls = match r6 {
-                                JValue::Obj(o) => Some(self.class_desc_str(
-                                    self.object_class(JValue::Obj(o)).unwrap_or(0),
-                                )),
-                                _ => None,
-                            };
-                            debug!(
-                                "DBG NPE-throw pc={:04x} cls={} insn={:?} v6={:?}",
-                                f.pc,
-                                self.class_desc_str(f.class),
-                                iv,
-                                r6cls
-                            );
-                            for &ninst in &[
-                                f.regs.len().saturating_sub(2),
-                                f.regs.len().saturating_sub(1),
-                                f.regs.len().saturating_sub(3),
-                            ] {
-                                let Some(JValue::Obj(fo)) = f.regs.get(ninst).copied() else {
-                                    continue;
-                                };
-                                let fcls = self.class_desc_str(
-                                    self.object_class(JValue::Obj(fo)).unwrap_or(0),
-                                );
-                                for name in ["a", "b", "c"] {
-                                    let field_value = self.instance_field(fo, name);
-                                    let Some(JValue::Obj(lo)) = field_value else {
-                                        continue;
-                                    };
-                                    if let Native::List(l) =
-                                        self.payload_of(JValue::Obj(lo)).unwrap_or(Native::Opaque)
-                                    {
-                                        debug!("DBG {fcls}#{name} list len={}", l.len());
-                                        for (i, it) in l.iter().enumerate() {
-                                            let c = match *it {
-                                                JValue::Obj(o) => self.class_desc_str(
-                                                    self.object_class(JValue::Obj(o)).unwrap_or(0),
-                                                ),
-                                                _ => format!("{it:?}"),
-                                            };
-                                            debug!("DBG rules[{i}] = {c}");
-                                            if let JValue::Obj(ro) = *it {
-                                                for (n, _) in [("a", ""), ("b", ""), ("c", "")] {
-                                                    let (idx, val) = match self
-                                                        .instance_field_id(ro, n)
-                                                    {
-                                                        Some((i, val)) => (i, format!("{val:?}")),
-                                                        None => (usize::MAX, "none".into()),
-                                                    };
-                                                    debug!("DBG   c1.{n}[{idx}] = {val}");
-                                                }
-                                                let o = self.arena.objects.get(ro as usize);
-                                                match o {
-                                                    Some(o) => {
-                                                        debug!(
-                                                            "DBG   c1-cid={} fields-len={}",
-                                                            o.class,
-                                                            o.fields.len()
-                                                        );
-                                                        for (i, fv) in o.fields.iter().enumerate() {
-                                                            debug!("DBG   c1.F[{i}] = {fv:?}");
-                                                        }
-                                                        let Some(ccls) =
-                                                            self.classes.get(o.class as usize)
-                                                        else {
-                                                            debug!("DBG   c1-class-missing");
-                                                            continue;
-                                                        };
-                                                        let names: Vec<&str> = ccls
-                                                            .instance_fields
-                                                            .iter()
-                                                            .map(|(n, ..)| self.str_of(*n))
-                                                            .collect();
-                                                        debug!("DBG   c1-i-field-names={names:?}");
-                                                    }
-                                                    None => debug!("DBG   c1-not-found"),
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                     let (dbg_c, dbg_s) = (f.class, f.slot);
                     f.pending_exc = Some(ex);
                     self.frames.push(f);
@@ -676,7 +575,7 @@ impl Vm {
         let mut unwound_frames: Vec<String> = Vec::new();
         let mut exc_id: Option<u32> = None;
         loop {
-            let (dex, f_class, f_slot, insn_addr, tries, exc) = {
+            let (dex, f_class, f_slot, insn_addr, code, exc) = {
                 let f = match self.frames.last_mut() {
                     Some(f) => f,
                     None => {
@@ -703,7 +602,7 @@ impl Vm {
                     .binary_search(&(f.err_pc as u32))
                     .unwrap_or_else(|i| i.saturating_sub(1));
                 let insn_addr = f.decoded.units.get(idx).copied().unwrap_or(0);
-                (f.dex, f.class, f.slot, insn_addr, f.tries.clone(), exc)
+                (f.dex, f.class, f.slot, insn_addr, f.code.clone(), exc)
             };
             let frame_label = format!(
                 "{}.{}:0x{:04x}",
@@ -712,7 +611,7 @@ impl Vm {
                 insn_addr
             );
             let catch_addr = {
-                for t in tries.iter() {
+                for t in &code.tries {
                     let end = t.start_addr + u32::from(t.insn_count);
                     debug!(
                         "DBG try [{:04x},{:04x}) handlers={:?} catchall={:?}",
@@ -720,21 +619,23 @@ impl Vm {
                     );
                 }
                 let mut found = None;
-                for t in tries.iter() {
+                for t in &code.tries {
                     let end = t.start_addr + u32::from(t.insn_count);
                     if insn_addr < t.start_addr || insn_addr >= end {
                         continue;
                     }
                     for &(type_idx, addr) in &t.handlers {
                         let matches = {
-                            let catch_class = self.ensure_class_by_type(dex, type_idx)?;
                             let obj_class = match exc {
                                 JValue::Obj(o) => Some(self.arena.objects[o as usize].class),
                                 _ => None,
                             };
-                            match obj_class {
-                                Some(oc) => self.is_assignable(oc, catch_class)?,
-                                None => false,
+                            match (obj_class, self.ensure_class_by_type(dex, type_idx)) {
+                                (Some(oc), Ok(catch_class)) => {
+                                    self.is_assignable(oc, catch_class)?
+                                }
+                                // An unknown class in a catch clause matches nothing.
+                                _ => false,
                             }
                         };
                         if matches {
@@ -754,9 +655,8 @@ impl Vm {
             match catch_addr {
                 Some(addr) => {
                     debug!("DBG unwind catch @ {:04x}", addr);
-                    if self.last_uncaught_exc == exc_id && exc_id.is_some() {
-                        self.last_uncaught_exc = None;
-                        self.last_uncaught_stack.clear();
+                    if let Some(id) = exc_id {
+                        self.record_caught_frames(id, native_origin, unwound_frames);
                     }
                     let Some(f) = self.frames.last_mut() else {
                         return Err(JvmError::Fatal(
@@ -779,6 +679,22 @@ impl Vm {
         }
     }
 
+    /// Objects allocated straight into the arena come without their class's
+    /// instance fields; give them the defaults before a field is touched.
+    fn ensure_object_fields(&mut self, obj: u32) {
+        let class = self.arena.objects[obj as usize].class;
+        let fields = &self.classes[class as usize].instance_fields;
+        let count = self.arena.objects[obj as usize].fields.len();
+        if count >= fields.len() {
+            return;
+        }
+        let missing: Vec<JValue> = fields[count..]
+            .iter()
+            .map(|&(_, ty, _)| crate::vm::value::default_of(self.str_of(ty)))
+            .collect();
+        self.arena.objects[obj as usize].fields.extend(missing);
+    }
+
     fn step(&mut self, f: &mut Frame) -> Result<StepOutcome, JvmError> {
         let decoded = f.decoded.clone();
         let insns = &decoded.insns;
@@ -791,34 +707,9 @@ impl Vm {
             )));
         }
         f.err_pc = pc;
-        let idx = decoded
-            .units
-            .binary_search(&(pc as u32))
-            .unwrap_or_else(|i| i.saturating_sub(1));
+        let idx = decoded.at[pc] as usize;
         let next_pc = pc + decoded.sizes[idx] as usize;
         let insn = &insns[idx];
-        if matches!(
-            self.class_desc_str(f.class).as_str(),
-            "e1" | "a0" | "f1" | "m"
-        ) {
-            let mut rs = String::new();
-            if self.class_desc_str(f.class) == "m" && pc == 0 {
-                for (_i, r) in f.regs.iter().enumerate().take(6) {
-                    if let JValue::Obj(o) = r {
-                        if let Some(obj) = self.arena.objects.get(*o as usize) {
-                            rs.push_str(&format!("\nDBG   o{o} fields={:?}", obj.fields));
-                        }
-                    }
-                }
-            }
-            debug!(
-                "DBG step {} @ {:04x} {:?}{}",
-                self.class_desc_str(f.class),
-                pc,
-                insns[idx],
-                rs
-            );
-        }
         let out = match insn {
             Insn::Nop => Flow::Next(0),
             Insn::Move(d, s) => {
@@ -862,8 +753,7 @@ impl Vm {
                 Flow::Next(0)
             }
             Insn::ConstString(d, str_idx) | Insn::ConstStringJumbo(d, str_idx) => {
-                let s = self.dex_at(f.dex).strings[*str_idx as usize].clone();
-                f.regs[*d as usize] = self.alloc_string(&s);
+                f.regs[*d as usize] = self.dex_string(f.dex, *str_idx)?;
                 Flow::Next(0)
             }
             Insn::ConstClass(d, type_idx) => {
@@ -991,7 +881,7 @@ impl Vm {
                 let count = args.count as usize;
                 let mut data = ArrayData::new(&elem_desc, count);
                 let mut ri = 0u8;
-                if std::env::var("DEXVM_TRACE").is_ok()
+                if crate::vm::trace_enabled()
                     && self
                         .str_of(self.classes[f.class as usize].descriptor)
                         .contains("MangaDex")
@@ -1006,7 +896,8 @@ impl Vm {
                     );
                 }
                 for i in 0..count {
-                    data.set(i, f.regs[args.reg_at(ri) as usize]);
+                    let value = f.regs[args.reg_at(ri) as usize];
+                    data.set(i, typed_literal(&elem_desc, value));
                     ri += 1;
                     if is_wide_desc(&elem_desc) {
                         ri += 1;
@@ -1164,7 +1055,10 @@ impl Vm {
                 Err(ex) => return Ok(StepOutcome::Throw(ex)),
             },
             Insn::APut(_, src, arr, idx) => match self.array_put(f, *src, *arr, *idx) {
-                Ok(()) => Flow::Next(0),
+                Ok(()) => {
+                    self.arena.touched = true;
+                    Flow::Next(0)
+                }
                 Err(ex) => return Ok(StepOutcome::Throw(ex)),
             },
             Insn::SGet(d, field_idx)
@@ -1179,6 +1073,7 @@ impl Vm {
             | Insn::SPutObj(src, field_idx) => {
                 let fr = self.field_ref(f.dex, *field_idx)?;
                 let v = f.regs[*src as usize];
+                self.arena.touched = true;
                 match self.static_field_put(fr, v) {
                     Ok(()) => Flow::Next(0),
                     Err(e) => return Err(e),
@@ -1200,23 +1095,8 @@ impl Vm {
                         self.class_desc_str(oc)
                     ))
                 })?;
+                self.ensure_object_fields(o);
                 let fv = self.arena.objects[o as usize].fields[off as usize];
-                let fcls = self.class_desc_str(oc);
-                if fcls == "g1" || fcls == "c1" {
-                    let ob_cls = match fv {
-                        JValue::Obj(oo) => {
-                            self.class_desc_str(self.object_class(JValue::Obj(oo)).unwrap_or(0))
-                        }
-                        _ => format!("{fv:?}"),
-                    };
-                    debug!(
-                        "DBG IGet {} {} -> d{} = {}",
-                        fcls,
-                        self.str_of(fr.name),
-                        f.regs.len().saturating_sub(2),
-                        ob_cls
-                    );
-                }
                 f.regs[*d as usize] = fv;
                 Flow::Next(0)
             }
@@ -1237,23 +1117,6 @@ impl Vm {
                     ))
                 })?;
                 let v = f.regs[*src as usize];
-                let fcls = self.class_desc_str(oc);
-                if fcls == "g1" || fcls == "c1" {
-                    let s = match v {
-                        JValue::Obj(oo) => {
-                            self.class_desc_str(self.object_class(JValue::Obj(oo)).unwrap_or(0))
-                        }
-                        _ => format!("{v:?}"),
-                    };
-                    debug!(
-                        "DBG IPut {} {} <- src{}({}) = {}",
-                        fcls,
-                        self.str_of(fr.name),
-                        *src,
-                        f.regs.len(),
-                        s
-                    );
-                }
                 let stored = match insn {
                     Insn::IPutObj(..) if v.is_null_ref() => JValue::Null,
                     Insn::IPutObj(..) => {
@@ -1304,6 +1167,8 @@ impl Vm {
                     }
                     _ => v,
                 };
+                self.ensure_object_fields(o);
+                self.arena.touched = true;
                 self.arena.objects[o as usize].fields[off as usize] = stored;
                 Flow::Next(0)
             }
@@ -1313,7 +1178,7 @@ impl Vm {
                     None
                 } else {
                     let r = f.regs[args.reg_at(0) as usize];
-                    if std::env::var("DEXVM_TRACE").is_ok()
+                    if crate::vm::trace_enabled()
                         && !matches!(r, JValue::Obj(_) | JValue::Null)
                     {
                         eprintln!(
@@ -1325,7 +1190,7 @@ impl Vm {
                         );
                     }
                     if r.is_null_ref() {
-                        if std::env::var("DEXVM_TRACE").is_ok() {
+                        if crate::vm::trace_enabled() {
                             eprintln!(
                                 "DEXVM_TRACE nullrecv {}.{} on {} reg0={:?}",
                                 self.class_desc_str(f.class),
@@ -1350,36 +1215,6 @@ impl Vm {
                     }
                 };
                 let target = self.resolve_target(*kind, &mref, receiver, f.class)?;
-                let tcls = match &target {
-                    Target::Bytecode { class, .. } => Some(self.class_desc_str(*class)),
-                    _ => None,
-                };
-                if matches!(tcls.as_deref(), Some("m" | "a0" | "c" | "b" | "y2")) {
-                    debug!("DBG inv {tcls:?} {}", self.str_of(mref.name));
-                }
-                if *kind == InvokeKind::Direct && self.str_of(mref.name) == "<init>" {
-                    let a0 = f.regs[args.reg_at(0) as usize];
-                    if let JValue::Obj(a0) = a0 {
-                        let cdesc =
-                            self.class_desc_str(self.object_class(JValue::Obj(a0)).unwrap_or(0));
-                        debug!("DBG CTOR {cdesc} argc={}", args.count);
-                        if cdesc == "c1" || cdesc == "g1" || cdesc == "f1" {
-                            for ai in 1..7 {
-                                if ai >= args.count as usize {
-                                    break;
-                                }
-                                let av = f.regs[args.reg_at(ai as u8) as usize];
-                                let s = match av {
-                                    JValue::Obj(o) => self.class_desc_str(
-                                        self.object_class(JValue::Obj(o)).unwrap_or(0),
-                                    ),
-                                    _ => format!("{av:?}"),
-                                };
-                                debug!("DBG   {cdesc} arg{ai}: {s}");
-                            }
-                        }
-                    }
-                }
                 if *kind == InvokeKind::Static {
                     if let Target::Bytecode { class, .. } = &target {
                         self.ensure_class_initialized(*class)?;
@@ -1442,7 +1277,9 @@ impl Vm {
                 }
             }
             Insn::Return(v) | Insn::ReturnWide(v) => {
-                return Ok(StepOutcome::Ok(Flow::Ret(f.regs[*v as usize])));
+                let ret = self.classes[f.class as usize].methods[f.slot as usize].ret;
+                let value = typed_literal(self.str_of(ret), f.regs[*v as usize]);
+                return Ok(StepOutcome::Ok(Flow::Ret(value)));
             }
             Insn::ReturnVoid => return Ok(StepOutcome::Ok(Flow::Ret(JValue::Null))),
         };
@@ -1494,11 +1331,14 @@ impl Vm {
         if idx < 0 || idx as usize >= len {
             return Err(JValue::Obj(self.err_aioobe(idx, len as i32)));
         }
-        let v = match &self.arena.objects[arr as usize].native {
-            Some(Native::Array(a)) => a.get(idx as usize),
-            _ => return Err(JValue::Obj(self.err_npe())),
-        };
-        Ok(v)
+        match &self.arena.objects[arr as usize].native {
+            Some(Native::Array(ArrayData::Obj(items))) => {
+                let item = items[idx as usize];
+                Ok(self.boxed_for(self.hot.object, item))
+            }
+            Some(Native::Array(a)) => Ok(a.get(idx as usize)),
+            _ => Err(JValue::Obj(self.err_npe())),
+        }
     }
 
     fn array_put(
@@ -1538,11 +1378,13 @@ fn is_wide_desc(d: &str) -> bool {
 }
 
 /// wasm: registers are untyped, so a float/double literal from const/const-wide
-/// is held as Int/Long bits. Restores its type where `desc` says it is one.
+/// is held as Int/Long bits, and null as `Int(0)`. Restores the value where
+/// `desc` says what it is.
 fn typed_literal(desc: &str, value: JValue) -> JValue {
     match (desc, value) {
         ("F", JValue::Int(bits)) => JValue::Float(f32::from_bits(bits as u32)),
         ("D", JValue::Long(bits)) => JValue::Double(f64::from_bits(bits as u64)),
+        (_, JValue::Int(0)) if desc.starts_with(['L', '[']) => JValue::Null,
         _ => value,
     }
 }

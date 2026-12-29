@@ -228,7 +228,52 @@ pub(crate) fn constructor_new_instance(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Obj(obj))
 }
 
+/// `Class.getFields()`: public fields, inherited ones included.
+fn class_get_fields(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::ClassObj(ClassOrPrim::Class(cid))) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    let mut fields: Vec<(u32, u32)> = Vec::new();
+    for class in class_ancestry(vm, *cid) {
+        let info = &vm.classes[class as usize];
+        let mut statics: Vec<_> = info
+            .static_fields
+            .iter()
+            .filter(|(_, (owner, _))| *owner == class)
+            .map(|((name, _), (_, offset))| (*offset, *name))
+            .collect();
+        statics.sort_unstable();
+        fields.extend(statics.into_iter().map(|(_, name)| (class, name)));
+        let public = info.instance_fields.iter().filter(|(_, _, flags)| flags & 1 != 0);
+        fields.extend(public.map(|(name, _, _)| (class, *name)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    fields.retain(|(_, name)| seen.insert(*name));
+    let mut objects = Vec::with_capacity(fields.len());
+    for (class, name) in fields {
+        let field = Native::Field { class, name };
+        objects.push(alloc(vm, "Ljava/lang/reflect/Field;", field)?);
+    }
+    alloc_arr(vm, "Ljava/lang/reflect/Field;", objects.len(), move || {
+        ArrayData::Obj(objects)
+    })
+}
+
+fn field_get_name(vm: &mut Vm, args: &[JValue]) -> R {
+    let (_, name) = field_targets(vm, args[0]).ok_or_else(|| npe(vm))?;
+    let name = vm.str_of(name).to_string();
+    Ok(new_str(vm, &name))
+}
+
+fn field_get_boolean(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = field_get(vm, args)?;
+    Ok(JValue::Int(i32::from(bool_of(vm, value))))
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/lang/Class;", "getFields", "()[Ljava/lang/reflect/Field;", true, class_get_fields),
+    ne!("Ljava/lang/reflect/Field;", "getName", "()Ljava/lang/String;", true, field_get_name),
+    ne!("Ljava/lang/reflect/Field;", "getBoolean", "(Ljava/lang/Object;)Z", true, field_get_boolean),
     ne!(
         "Ljava/lang/Class;",
         "getDeclaredField",

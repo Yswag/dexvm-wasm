@@ -27,44 +27,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Download keiyoushi APK index and matching APKs
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.json -o /tmp/index.json
-          python - <<'PY'
-          import concurrent.futures
-          import json
-          import os
-          import re
-          import urllib.request
-
-          languages = {p.strip() for p in os.environ.get('SCAN_LANG', 'zh,all').split(',') if p.strip()}
-          all_langs = '*' in languages
-          index = json.load(open('/tmp/index.json'))
-          exts = index['extensionList']['extensions']
-          jobs = []
-          os.makedirs('/tmp/apks', exist_ok=True)
-          for ext in exts:
-              url = ext['resources']['apkUrl']
-              name = url.rsplit('/', 1)[-1]
-              m = re.match(r'^tachiyomi-([^.]+)\.', name)
-              lang = m.group(1) if m else ''
-              if all_langs or lang in languages:
-                  jobs.append((url, os.path.join('/tmp/apks', name)))
-
-          def fetch(item):
-              url, dst = item
-              if not os.path.exists(dst):
-                  req = urllib.request.Request(url, headers={'User-Agent': 'dexvm-gap-scan'})
-                  with urllib.request.urlopen(req, timeout=60) as r, open(dst, 'wb') as f:
-                      f.write(r.read())
-
-          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-              list(pool.map(fetch, jobs))
-          print(f'downloaded {len(jobs)} APK(s) for {os.environ.get("SCAN_LANG")}')
-          PY
-
       - name: Build dexvm source archive and scan
         run: |
+          mkdir -p /tmp/apks
           tar -czf /tmp/dexvm-src.tar.gz vendor/dexvm/src
           python dev/scan-dexvm-gaps.py /tmp/dexvm-src.tar.gz /tmp/apks /tmp/dexvm-gaps.json "$SCAN_LANG"
 

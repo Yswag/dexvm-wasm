@@ -3,6 +3,31 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.22
+
+### OkHttp
+- `response.request.url` now uses the host's `finalUrl` when a redirect changed it; jsoup `document.location()` and `absUrl` follow the new URL as well. A reply without a differing `finalUrl` behaves as before.
+- In-memory HTTP cache (8 MB LRU, VM lifetime): GET 200 only; `max-age` / `Expires`; `no-store` not stored; `no-cache` revalidates; `Vary` keys; HTTP-date; per-client `Cache`; `.cache(null)` disables; `FORCE_CACHE` / `FORCE_NETWORK`; application interceptors stay outside, network interceptors are skipped on a hit (`networkResponse` null, `cacheResponse` set); `CacheControlInterceptor` rewrites count; redirect targets and POST invalidation match OkHttp.
+- OkHttp parity tests added (redirects, interceptors, cache, cookies, multipart, auth, URLs) and run on the JVM in CI.
+
+### VM / library parity
+- Linkage errors are catchable (`NoClassDefFoundError`, `NoSuchMethodError`, `NoSuchFieldError`) plus a warning instead of aborting the operation.
+- Host-shim supertypes are taken from the real JDK/Kotlin/OkHttp/jsoup classes (casts and `instanceof` work); primitive values are boxed at the guest boundary.
+- Kotlin collections, lazy `sequence {}`, comparators (fallible merge sort instead of `sort_by` / insertion sort), `Regex` flags and match groups, structural `equals`/`hashCode`/`toString`, `String.format`, `DecimalFormat`, `BigInteger`, `Locale`, `java.util.Random`, `java.time` parsing/formatting/zone tables, `Charset`/`Cipher`/`Digest` exception types, `UTF-16` encodings; `DES` documented.
+- kotlinx.serialization rewritten: strict plain `Json` (missing required fields throw `MissingFieldException`, unknown keys rejected), Injekt's `JsonConfig::app()` settings, sealed/inline/pretty JSON, protobuf encoder and nullable decoder, `JsonElementSerializer` descriptor.
+- jsoup 1.22 selector engine and pretty-printer: `:root`, `:containsData`, document-order results, `html()`/`outerHtml()` formatting, `<base href>` resolution, selector parse exceptions, XML parser case and self-closing tags, `after`/`before`, `Attributes` iteration, `Jsoup.clean`.
+- Performance: string-keyed maps/sets are fast; per-instruction debug formatting removed; method resolution cached; the interpreter budget is per operation (1e9 instructions) and GC runs only between operations once the heap is large; GC free-list double-reuse fixed.
+- Android shims fixed/added: `ThreadLocal.initialValue`, `Attributes`, `TreeMap` comparator, `Paint.fontMetrics`/`TextPaint`, `SpannableString`, `Color.rgb/parseColor`, `Canvas.drawRoundRect`, ICU `BreakIterator`/`StringSearch`/`Normalizer2` approximations for projectsuki, `MultiSelectListPreference` values, `FilterList` returns its own list class, protobuf root lists, QuickJS state per engine.
+- `android.util.JsonReader` throws `UnsupportedOperationException`; `WebView.addJavascriptInterface` documented unsupported.
+
+### Verification
+- Merged gap scanner (`dev/scan-dexvm-gaps.py`): classes, methods, fields, shim supertypes, mangled names, COMPAT.md documented gaps; reports 0 gaps over `zh,all` (301 APKs).
+- Self-check census (`dev/live-census.mjs`): 301 extensions on the home network; gaps 0, every suspicious explained; attached as `census-v0.2.22.json`.
+- Parity suite (`test/parity.test.mjs`): okhttp, urls, json, html, stdlib, platform, coroutines against the real JVM; only the three differences in `test/parity/known.json` (launch order, cancel, DES).
+- Rust unit tests: 176 pass; fixture-only tests still need external fixtures.
+- Census compared with v0.2.21: 5 rows looked worse; rerunning each 3 times restored all.mangacrazy to image, while the other four stayed site-side timeouts/429 reproduced by curl (see COMPAT.md "v0.2.22 census reruns").
+- Still unsupported (see COMPAT.md): text fonts/Canvas text drawing, WebView UI and `addJavascriptInterface`, `android.util.JsonReader`, Unicode block regex `\p{In...}`, ext-lib 1.7 model members, AVIF images in `tachiyomi.decoder`, `MediaMetadataRetriever` (all.luscious), libarchive (all.jellyfin), SMB/WebDAV/SFTP (all.networkshare), `CharBuffer` tag parser (all.komga), RSA-OAEP keys (all.dlsite), and the silent no-op groups listed in COMPAT.md.
+
 ## Unreleased
 
 ### Fixes

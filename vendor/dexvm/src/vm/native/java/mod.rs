@@ -15,7 +15,7 @@ pub(crate) mod javax_crypto;
 
 pub(crate) use self::io::*;
 pub(crate) use self::nio::*;
-pub(crate) use civil::components as civil_components;
+pub(crate) use civil::{components as civil_components, compose as civil_compose};
 #[cfg(feature = "kotlin")]
 pub(crate) use util::random_uuid_string;
 pub(crate) use math::lazy_rounding_mode;
@@ -35,7 +35,7 @@ pub(crate) use r#time::{
     lazy_chrono_unit_days, lazy_chrono_unit_hours, lazy_chrono_unit_millis,
     lazy_chrono_unit_minutes, lazy_chrono_unit_months, lazy_chrono_unit_seconds,
     lazy_chrono_unit_weeks, lazy_chrono_unit_years,
-    lazy_basic_iso_date, lazy_iso_instant, lazy_iso_local_date, lazy_iso_local_date_time,
+    lazy_basic_iso_date, lazy_iso_date_time, lazy_iso_instant, lazy_iso_local_date, lazy_iso_local_date_time,
     lazy_iso_local_time, lazy_iso_offset_date, lazy_iso_offset_date_time, lazy_iso_offset_time,
     lazy_iso_ordinal_date, lazy_iso_week_date, lazy_iso_zoned_date_time,
     lazy_rfc_1123_date_time,

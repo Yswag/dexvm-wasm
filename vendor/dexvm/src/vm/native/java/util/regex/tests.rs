@@ -173,7 +173,7 @@ fn split_and_quote() {
 
         // quote() escapes regex metacharacters.
         let src = s(vm, "a.b(c)");
-        assert_eq!(s_of!(vm, pattern_quote(vm, &[src])), r"a\.b\(c\)");
+        assert_eq!(s_of!(vm, pattern_quote(vm, &[src])), r"\Qa.b(c)\E");
     });
 }
 

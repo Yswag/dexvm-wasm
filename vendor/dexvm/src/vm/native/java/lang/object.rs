@@ -15,13 +15,14 @@ pub(crate) fn object_get_class(vm: &mut Vm, args: &[JValue]) -> R {
     vm.class_obj(class).map_err(nat_fatal)
 }
 
-pub(crate) fn object_hash_code(_vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Int(args[0].as_obj() as i32))
+pub(crate) fn object_hash_code(vm: &mut Vm, args: &[JValue]) -> R {
+    let hash = super::value::hash(vm, args[0])?;
+    Ok(JValue::Int(hash.unwrap_or(args[0].as_obj() as i32)))
 }
 
-pub(crate) fn object_equals(_vm: &mut Vm, args: &[JValue]) -> R {
+pub(crate) fn object_equals(vm: &mut Vm, args: &[JValue]) -> R {
     let eq = match (args[0], args[1]) {
-        (JValue::Obj(x), JValue::Obj(y)) => x == y,
+        (JValue::Obj(x), JValue::Obj(y)) => x == y || super::value::equals(vm, args[0], args[1])?,
         (JValue::Null, JValue::Null) => true,
         _ => false,
     };
@@ -29,23 +30,47 @@ pub(crate) fn object_equals(_vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn object_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(text) = super::value::text(vm, args[0])? {
+        return Ok(new_str(vm, &text));
+    }
     let recv = args[0].as_obj();
-    let class = obj_class(vm, recv);
-    let name = vm.class_desc_str(class);
-    Ok(new_str(vm, &format!("{name}@{:x}", recv)))
+    let name = vm.class_desc_str(obj_class(vm, recv));
+    let hash = java_hash(vm, args[0]);
+    Ok(new_str(vm, &format!("{name}@{hash:x}")))
 }
 
+fn thread_local_initial(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Null)
+}
+
+/// `ThreadLocal.get()`: without a value yet, the thread's copy is
+/// `initialValue()`, which a subclass may override.
 pub(crate) fn thread_local_get(vm: &mut Vm, args: &[JValue]) -> R {
-    match payload(vm, args[0]) {
-        Some(Native::Lazy(v)) => Ok(*v),
-        _ => Err(npe(vm)),
+    let current = match payload(vm, args[0]) {
+        Some(Native::Lazy(v)) => *v,
+        None => {
+            if let Some(object) = vm.arena.get_mut(args[0].as_obj()) {
+                object.native = Some(Native::Lazy(JValue::Null));
+            }
+            JValue::Null
+        }
+        _ => return Err(npe(vm)),
+    };
+    if !current.is_null_ref() {
+        return Ok(current);
     }
+    let value = inv_virt(vm, args[0], "initialValue", "()Ljava/lang/Object;", &[])?;
+    if !value.is_null_ref() {
+        thread_local_set(vm, &[args[0], value])?;
+    }
+    Ok(value)
 }
 pub(crate) fn thread_local_set(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::Lazy(dst)) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    *dst = args[1];
+    match payload_mut(vm, args[0]) {
+        Some(Native::Lazy(dst)) => *dst = args[1],
+        Some(other) => *other = Native::Lazy(args[1]),
+        None => return Err(npe(vm)),
+    }
     Ok(JValue::Null)
 }
 
@@ -137,6 +162,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Ljava/lang/Object;", "wait", "(JI)V", true, object_wait_timed),
     ne!("Ljava/lang/Object;", "notify", "()V", true, object_wait_noop),
     ne!("Ljava/lang/Object;", "notifyAll", "()V", true, object_wait_noop),
+    ne!("Ljava/lang/ThreadLocal;", "initialValue", "()Ljava/lang/Object;", true, thread_local_initial),
     ne!(
         "Ljava/lang/ThreadLocal;",
         "get",

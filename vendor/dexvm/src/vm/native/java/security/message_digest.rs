@@ -55,14 +55,14 @@ pub(crate) fn byte_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<JValue, NatErr> 
     alloc_arr(vm, "B", data.len(), move || ArrayData::Byte(data))
 }
 
+fn unknown_algorithm(vm: &mut Vm, name: &str) -> NatErr {
+    let class = "Ljava/security/NoSuchAlgorithmException;";
+    NatErr::Throw(vm.throwable_of(class, format!("{name} MessageDigest not available")))
+}
+
 pub(crate) fn md_get_instance(vm: &mut Vm, args: &[JValue]) -> R {
     let name = jstr(vm, args[0])?;
-    let algo = algo_code(&name).ok_or_else(|| {
-        iae(
-            vm,
-            format!("Invalid algorithm {name}, expected MD5, SHA-1, SHA-256, SHA-384 or SHA-512"),
-        )
-    })?;
+    let algo = algo_code(&name).ok_or_else(|| unknown_algorithm(vm, &name))?;
     alloc(
         vm,
         "Ljava/security/MessageDigest;",
@@ -75,12 +75,7 @@ pub(crate) fn md_get_instance(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn md_init(vm: &mut Vm, args: &[JValue]) -> R {
     let name = jstr(vm, args[1])?;
-    let algo = algo_code(&name).ok_or_else(|| {
-        iae(
-            vm,
-            format!("Invalid algorithm {name}, expected MD5, SHA-1, SHA-256, SHA-384 or SHA-512"),
-        )
-    })?;
+    let algo = algo_code(&name).ok_or_else(|| unknown_algorithm(vm, &name))?;
     let JValue::Obj(id) = args[0] else {
         return Err(npe(vm));
     };

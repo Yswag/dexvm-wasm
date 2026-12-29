@@ -299,15 +299,7 @@ fn json_keys(vm: &mut Vm, args: &[JValue]) -> R {
         .collect();
     let keys: Vec<JValue> = names.iter().map(|k| new_str(vm, k)).collect();
     let list = alloc(vm, "Ljava/util/ArrayList;", Native::List(keys))?;
-    let id = match list {
-        JValue::Obj(id) => id,
-        _ => unreachable!("alloc returns Obj"),
-    };
-    alloc(
-        vm,
-        "Ljava/util/Iterator;",
-        Native::Iter(IterKind::List { list: id, idx: 0 }),
-    )
+    list_iterator(vm, &[list])
 }
 
 fn json_put_obj(vm: &mut Vm, args: &[JValue]) -> R {
@@ -400,7 +392,8 @@ fn json_obj_to_string(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 fn json_quote(vm: &mut Vm, args: &[JValue]) -> R {
-    let s = jstr(vm, args[1])?;
+    // `quote(null)` is `""`.
+    let s = opt_jstr(vm, args[0])?.unwrap_or_default();
     Ok(new_str(vm, &quote_string(&s)))
 }
 

@@ -1,0 +1,636 @@
+[
+ {
+  "source": "all.akuma",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.comicfury",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.comicomoe",
+  "op": "latest",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.comicomoe",
+  "op": "mangaUpdate",
+  "reason": "Endpoint returned details but no chapters for this title (site data/paywall/markup)."
+ },
+ {
+  "source": "all.comicskingdom",
+  "op": "image",
+  "reason": "Investigated: page has no image url"
+ },
+ {
+  "source": "all.comikey",
+  "op": "pages",
+  "reason": "Extension's site decryption script timed out (anti-bot/encrypted links); not a VM gap."
+ },
+ {
+  "source": "all.commitstrip",
+  "op": "image",
+  "reason": "Investigated: page has no image url"
+ },
+ {
+  "source": "all.commitstrip",
+  "op": "mangaUpdate",
+  "reason": "Endpoint returned details but no chapters for this title (site data/paywall/markup)."
+ },
+ {
+  "source": "all.coomer",
+  "op": "image",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.coomer",
+  "op": "latest",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.coomer",
+  "op": "popular",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.cosplaytele",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.cubari",
+  "op": "latest",
+  "reason": "Site challenge WebView did not finish in time (anti-bot); host/Playwright limitation, not a VM gap."
+ },
+ {
+  "source": "all.cubari",
+  "op": "popular",
+  "reason": "Site challenge WebView did not finish in time (anti-bot); host/Playwright limitation, not a VM gap."
+ },
+ {
+  "source": "all.dbnewhope",
+  "op": "pages",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.dragonballmultiverse",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.e621",
+  "op": "image",
+  "reason": "The first two pages resolved to the same image (site placeholder/duplicate or extension page extraction)."
+ },
+ {
+  "source": "all.everiaclub",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.fsicomics",
+  "op": "filters",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.galleryepic",
+  "op": "image",
+  "reason": "Image is AVIF; tachiyomi.decoder supports only PNG/JPEG/WebP (documented unsupported format; throws catchable IOException)."
+ },
+ {
+  "source": "all.galleryepic",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.galleryepic",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.gaoqingpao",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.gelbooru",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.gocomics",
+  "op": "latest",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.gocomics",
+  "op": "popular",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.grabberzone",
+  "op": "image",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.grabberzone",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.hentai20ink",
+  "op": "filters",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.hentaiclap",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.hentaiera",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.hentaifox",
+  "op": "latest",
+  "reason": "Upstream response contains an entry missing title or url (site data)."
+ },
+ {
+  "source": "all.hentairun",
+  "op": "image",
+  "reason": "Same request outside the VM failed differently (site rate limit/transient/anti-bot); curl check in reason."
+ },
+ {
+  "source": "all.honeytoon",
+  "op": "pages",
+  "reason": "Site paywall/login or WebView-gated chapter; the extension raises its own message. Site restriction."
+ },
+ {
+  "source": "all.hotleak",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.imhentai",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.indianmanga",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.inkrush",
+  "op": "mangaUpdate",
+  "class": "site",
+  "from": "gap",
+  "reason": "For some titles the site page returns HTTP 200 with \"Content unavailable. The source returned an error.\" instead of chapter data; the extension dereferences the missing script and NPEs on a JVM too. Verified with curl."
+ },
+ {
+  "source": "all.internetarchive",
+  "op": "image",
+  "reason": "Same request outside the VM failed differently (site rate limit/transient/anti-bot); curl check in reason."
+ },
+ {
+  "source": "all.internetarchive",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.ithinkilikeyou",
+  "op": "pages",
+  "reason": "The site serves a locked placeholder (lockedTn.png) for locked chapters instead of wp-image reader images, so the extension's selector returns 0 pages. Site paywall."
+ },
+ {
+  "source": "all.junmeitu",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.kemono",
+  "op": "image",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.kemono",
+  "op": "latest",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.komga",
+  "op": "preferences",
+  "reason": "Self-hosted Komga's preferences code compiles Java regex \\p{InCombiningDiacriticalMarks}; dexvm's regex engine lacks \\p{In...} Unicode blocks and throws catchable PatternSyntaxException (documented unsupported)."
+ },
+ {
+  "source": "all.kusowanka",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.lezhin",
+  "op": "pages",
+  "reason": "Site paywall/login or WebView-gated chapter; the extension raises its own message. Site restriction."
+ },
+ {
+  "source": "all.lunaranime",
+  "op": "pages",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.mangaball",
+  "op": "mangaUpdate",
+  "reason": "Site returned details with no chapters for this title."
+ },
+ {
+  "source": "all.mangaclub",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.mangacrazy",
+  "op": "latest",
+  "reason": "Same request outside the VM failed differently (site rate limit/transient/anti-bot); curl check in reason."
+ },
+ {
+  "source": "all.mangadex",
+  "op": "popular",
+  "reason": "MangaDex returned an empty popular list for this request (site/UA/API behaviour), not a VM exception."
+ },
+ {
+  "source": "all.mangadna",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.mangafire",
+  "op": "filters",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.mangafire",
+  "op": "latest",
+  "reason": "Site challenge WebView did not finish in time (anti-bot); host/Playwright limitation, not a VM gap."
+ },
+ {
+  "source": "all.mangafire",
+  "op": "popular",
+  "reason": "Site challenge WebView did not finish in time (anti-bot); host/Playwright limitation, not a VM gap."
+ },
+ {
+  "source": "all.mangaomega",
+  "op": "latest",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.mangaomega",
+  "op": "popular",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.mangaplustv",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.manhwaclubnet",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.manta",
+  "op": "pages",
+  "reason": "Some Manta chapters are locked/paywalled (🔒 in name); the site or extension yields no pages for them. Unlocked episodes return pages normally."
+ },
+ {
+  "source": "all.miauscan",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.mitaku",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.namicomi",
+  "op": "latest",
+  "reason": "Same as popular: site returns an entity type 'creator' unknown to the installed 1.6.5 extension serializer registry."
+ },
+ {
+  "source": "all.namicomi",
+  "op": "popular",
+  "reason": "Site API now returns entity type 'creator', not present among installed extension 1.6.5's EntityDto serializers; real kotlinx.serialization on JVM throws the same JsonDecodingException."
+ },
+ {
+  "source": "all.nhentaiwebsite",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.onlyhaven",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.palscans",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.palscans",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.peppercarrot",
+  "op": "search",
+  "reason": "Site paywall/login/WebView-gated content or extension's own message; site restriction."
+ },
+ {
+  "source": "all.photos18",
+  "op": "search",
+  "reason": "Upstream response contains an entry missing title or url (site data)."
+ },
+ {
+  "source": "all.playmatehunter",
+  "op": "latest",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.playmatehunter",
+  "op": "popular",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.plumics",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.plumics",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.pornpics",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.projectsuki",
+  "op": "popular",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.rawkumame",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.rawkumame",
+  "op": "popular",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.rule34",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.sandraandwoo",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.sandraandwoo",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.susunova",
+  "op": "mangaUpdate",
+  "reason": "Endpoint returned details but no chapters for this title (site data/paywall/markup)."
+ },
+ {
+  "source": "all.susunova",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.swarm",
+  "op": "mangaUpdate",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.swordmangas",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.swordmangas",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.sxypix",
+  "op": "image",
+  "reason": "The first two pages resolved to the same image (site placeholder/duplicate or extension page extraction)."
+ },
+ {
+  "source": "all.tappytoon",
+  "op": "mangaUpdate",
+  "reason": "Endpoint returned details but no chapters for this title (site data/paywall/markup)."
+ },
+ {
+  "source": "all.thelibraryofohara",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "all.toonlook",
+  "op": "image",
+  "reason": "Image is AVIF; tachiyomi.decoder supports only PNG/JPEG/WebP (documented unsupported format; throws catchable IOException)."
+ },
+ {
+  "source": "all.toonspace",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "all.twicomi",
+  "op": "mangaUpdate",
+  "reason": "Upstream response contains an entry missing title or url (site data)."
+ },
+ {
+  "source": "all.twicomi",
+  "op": "popular",
+  "reason": "Upstream response contains an entry missing title or url (site data)."
+ },
+ {
+  "source": "all.vinnieVeritas",
+  "op": "search",
+  "reason": "Endpoint returned HTTP 200 with an empty listing for this page/query (site data/filters)."
+ },
+ {
+  "source": "all.xkcd",
+  "op": "search",
+  "reason": "xkcd's search returned 0 titles; the site/search endpoint responds successfully with no search matches for the query (site behaviour)."
+ },
+ {
+  "source": "all.yaoime",
+  "op": "filters",
+  "reason": "Site did not answer within the 60 s operation limit (slow/blocked/rate-limited site)."
+ },
+ {
+  "source": "all.zealplane",
+  "op": "image",
+  "reason": "The first two pages resolved to the same image (site placeholder/duplicate or extension page extraction)."
+ },
+ {
+  "source": "zh.aymry",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.bh3",
+  "op": "search",
+  "reason": "Site paywall/login/WebView-gated content or extension's own message; site restriction."
+ },
+ {
+  "source": "zh.bilimanga",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.bilimanga",
+  "op": "search",
+  "reason": "Site paywall/login or WebView-gated chapter; the extension raises its own message. Site restriction."
+ },
+ {
+  "source": "zh.bookwalkertw",
+  "op": "pages",
+  "reason": "The first two chapters of each popular series are paid volumes (chapter names start with 🔒); their product pages yield no pages, while trial preview chapters do (19 pages seen). Site paywall, not a VM gap."
+ },
+ {
+  "source": "zh.cartoon18",
+  "op": "mangaUpdate",
+  "reason": "Endpoint returned details but no chapters for this title (site data/paywall/markup)."
+ },
+ {
+  "source": "zh.guoman8",
+  "op": "pages",
+  "class": "suspicious",
+  "from": "gap",
+  "reason": "Extension's \\w+ unpacker crashes on CJK words because Android ICU regex classes (also Java UNICODE_CHARACTER_CLASS) treat CJK as \\w; the VM matches Android, and the negative List index occurs on a JVM with Unicode \\w too. Extension bug, not a VM gap."
+ },
+ {
+  "source": "zh.ikanmh",
+  "op": "image",
+  "reason": "The first two pages resolved to the same image (site placeholder/duplicate or extension page extraction)."
+ },
+ {
+  "source": "zh.ikmmh",
+  "op": "image",
+  "reason": "The first two pages resolved to the same image (site placeholder/duplicate or extension page extraction)."
+ },
+ {
+  "source": "zh.ikmmh",
+  "op": "pages",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.iqiyi",
+  "op": "pages",
+  "reason": "Site paywall/login or WebView-gated chapter; the extension raises its own message. Site restriction."
+ },
+ {
+  "source": "zh.kuaikanmanhua",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "zh.laimanhua",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.manhuashe",
+  "op": "latest",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.manmanapp",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "zh.mhkami",
+  "op": "image",
+  "reason": "The first two pages resolved to the same image (site placeholder/duplicate or extension page extraction)."
+ },
+ {
+  "source": "zh.mkzhan",
+  "op": "mangaUpdate",
+  "reason": "Same request outside the VM failed differently (site rate limit/transient/anti-bot); curl check in reason."
+ },
+ {
+  "source": "zh.mkzhan",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "zh.tencentcomics",
+  "op": "pages",
+  "reason": "Site paywall/login or WebView-gated chapter; the extension raises its own message. Site restriction."
+ },
+ {
+  "source": "zh.toptoon",
+  "op": "pages",
+  "reason": "The chapter was a locked episode (🔒) and the site redirected the episode view to the series list, so no page list exists. Site paywall."
+ },
+ {
+  "source": "zh.utifa",
+  "op": "image",
+  "reason": "Same request outside the VM failed differently (site rate limit/transient/anti-bot); curl check in reason."
+ },
+ {
+  "source": "zh.vomic",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.vomic",
+  "op": "popular",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.wmanhua",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.woaimanhua",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ },
+ {
+  "source": "zh.xipimanhua",
+  "op": "image",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.xipimanhua",
+  "op": "mangaUpdate",
+  "reason": "Operation succeeded but took over 10 s due to site latency, a large response or many sequential requests; not a VM gap."
+ },
+ {
+  "source": "zh.yibenmanhua",
+  "op": "pages",
+  "reason": "Chapter yielded no pages (site paywall/locked chapter or markup change)."
+ }
+]

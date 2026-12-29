@@ -67,7 +67,7 @@ pub fn http_call(req: &HttpData) -> Result<HttpResp, String> {
     });
     if let Some(b) = &req.body {
         use base64::Engine as _;
-        body["bodyBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(b.as_bytes()));
+        body["bodyBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(b));
     }
     let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let packed = unsafe { http(bytes.as_ptr(), bytes.len()) };
@@ -103,6 +103,11 @@ pub fn http_call(req: &HttpData) -> Result<HttpResp, String> {
         message: "OK".into(),
         headers,
         body,
+        final_url: v
+            .get("finalUrl")
+            .and_then(|u| u.as_str())
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 

@@ -5,7 +5,7 @@
 pub(crate) mod kbase64;
 mod collections;
 mod intrinsics;
-mod io;
+pub(crate) mod io;
 mod jvm;
 mod lazy;
 mod ranges;
@@ -49,7 +49,7 @@ pub(crate) use statics::{
     result_companion as lazy_result_companion,
     time_source_monotonic as lazy_time_source_monotonic, unit_instance as lazy_unit_instance,
 };
-pub(crate) use support::opaque_inst;
+pub(crate) use support::{compare_with, lazy_type_projection_companion, opaque_inst};
 pub(crate) use support::lazy_uuid_companion;
 pub(crate) use support::lazy_random_default;
 pub(crate) use support::{
@@ -58,7 +58,7 @@ pub(crate) use support::{
 };
 pub(crate) use support::TABLE as SUPPORT_TABLE;
 pub(crate) use text::*;
-pub(crate) use time::lazy_instant_companion;
+pub(crate) use time::{instant_iso, lazy_instant_companion, parse_iso_instant};
 pub(crate) use time::TABLE as TIME_TABLE;
 pub(crate) use tuples::TABLE as TUPLES_TABLE;
 pub(crate) use unsigned::TABLE as UNSIGNED_TABLE;

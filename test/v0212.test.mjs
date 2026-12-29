@@ -42,7 +42,7 @@ test('MangaDex zh-Hant latest uses PreferenceManager.getDefaultSharedPreferences
       return JSON.stringify({
         status: 200,
         headers: { 'content-type': 'application/json' },
-        bodyBase64: Buffer.from(JSON.stringify({ data: [], total: 0, limit: 20, offset: 0 })).toString('base64'),
+        bodyBase64: Buffer.from(JSON.stringify({ result: 'ok', response: 'collection', data: [], total: 0, limit: 20, offset: 0 })).toString('base64'),
         finalUrl: req.url,
       });
     },

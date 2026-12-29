@@ -20,7 +20,7 @@ pub(crate) fn iter_previous(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Iter(k)) => k.clone(),
         _ => return Err(npe(vm)),
     };
-    let IterKind::List { list, idx } = k else {
+    let IterKind::List { list, idx, .. } = k else {
         return Err(npe(vm));
     };
     if idx == 0 {

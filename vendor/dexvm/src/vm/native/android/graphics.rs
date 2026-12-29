@@ -974,8 +974,20 @@ pub(crate) fn paint_get_text_size(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-pub(crate) fn paint_get_font_metrics(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Landroid/graphics/Paint$FontMetrics;", Native::Opaque)
+/// The proportions of Roboto, Android's default font.
+pub(crate) fn paint_get_font_metrics(vm: &mut Vm, args: &[JValue]) -> R {
+    let size = match payload(vm, args[0]) {
+        Some(Native::Paint { text_size, .. }) => *text_size,
+        _ => 12.0,
+    };
+    let class = vm
+        .ensure_class_by_desc("Landroid/graphics/Paint$FontMetrics;")
+        .map_err(nat_fatal)?;
+    let metrics = vm.alloc_instance(class).map_err(nat_fatal)?;
+    for (name, ratio) in [("top", -1.056), ("ascent", -0.928), ("descent", 0.244), ("bottom", 0.271)] {
+        vm.instance_field_set(metrics, name, JValue::Float(ratio * size));
+    }
+    Ok(JValue::Obj(metrics))
 }
 
 fn rect_mut(vm: &mut Vm, v: JValue) -> Result<&mut Native, NatErr> {
@@ -1044,8 +1056,72 @@ pub(crate) fn static_layout_init(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
-pub(crate) fn layout_draw(_vm: &mut Vm, _args: &[JValue]) -> R {
+/// There are no fonts: whatever else is drawn on the image stays, the text is
+/// missing.
+fn text_not_drawn(_vm: &mut Vm, _args: &[JValue]) -> R {
+    log::warn!("android.graphics: text is not drawn, dexvm has no fonts");
     Ok(JValue::Null)
+}
+
+/// `Paint.measureText`: half an em per character, a whole one for wide ones.
+fn paint_measure_text(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = charseq_of(vm, args[1])?;
+    let size = match payload(vm, args[0]) {
+        Some(Native::Paint { text_size, .. }) => *text_size,
+        _ => 12.0,
+    };
+    let em = |c: char| if c >= '\u{1100}' { 1.0 } else { 0.5 };
+    Ok(JValue::Float(text.chars().map(em).sum::<f32>() * size))
+}
+
+fn canvas_draw_round_rect(vm: &mut Vm, args: &[JValue]) -> R {
+    canvas_draw_rect_rectf(vm, &[args[0], args[1], args[4]])
+}
+
+fn color_rgb(vm: &mut Vm, args: &[JValue]) -> R {
+    let [r, g, b] = [0, 1, 2].map(|i| int_of(vm, args[i]) & 0xff);
+    Ok(JValue::Int(0xff << 24 | r << 16 | g << 8 | b))
+}
+
+fn color_argb(vm: &mut Vm, args: &[JValue]) -> R {
+    let [a, r, g, b] = [0, 1, 2, 3].map(|i| int_of(vm, args[i]) & 0xff);
+    Ok(JValue::Int(a << 24 | r << 16 | g << 8 | b))
+}
+
+/// `Color.parseColor`: `#RRGGBB`, `#AARRGGBB` or a name.
+fn color_parse(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = jstr(vm, args[0])?;
+    let hex = text.strip_prefix('#').filter(|hex| hex.is_ascii());
+    let value = match hex.map(|hex| (hex.len(), u32::from_str_radix(hex, 16))) {
+        Some((6, Ok(rgb))) => Some(0xff00_0000 | rgb),
+        Some((8, Ok(argb))) => Some(argb),
+        Some(_) => None,
+        None => match text.to_ascii_lowercase().as_str() {
+            "black" => Some(0xff00_0000),
+            "darkgray" | "darkgrey" => Some(0xff44_4444),
+            "gray" | "grey" => Some(0xff88_8888),
+            "lightgray" | "lightgrey" => Some(0xffcc_cccc),
+            "white" => Some(0xffff_ffff),
+            "red" => Some(0xffff_0000),
+            "maroon" => Some(0xff80_0000),
+            "green" => Some(0xff00_8000),
+            "lime" => Some(0xff00_ff00),
+            "blue" => Some(0xff00_00ff),
+            "navy" => Some(0xff00_0080),
+            "yellow" => Some(0xffff_ff00),
+            "olive" => Some(0xff80_8000),
+            "cyan" | "aqua" => Some(0xff00_ffff),
+            "teal" => Some(0xff00_8080),
+            "magenta" | "fuchsia" => Some(0xffff_00ff),
+            "purple" => Some(0xff80_0080),
+            "silver" => Some(0xffc0_c0c0),
+            _ => None,
+        },
+    };
+    match value {
+        Some(value) => Ok(JValue::Int(value as i32)),
+        None => Err(iae(vm, "Unknown color")),
+    }
 }
 
 pub(crate) fn static_layout_builder_obtain(vm: &mut Vm, _args: &[JValue]) -> R {
@@ -1057,6 +1133,82 @@ pub(crate) fn static_layout_builder_build(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(crate) fn pdf_page_render(_vm: &mut Vm, _args: &[JValue]) -> R {
+    Ok(JValue::Null)
+}
+
+/// `ImageDecoder.newInstance(stream, cropBorders, displayProfile)` of
+/// tachiyomi.decoder; null when the format is not supported.
+fn tachi_decoder_new(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = match payload(vm, args[1]) {
+        Some(Native::ByteArrayInputStream { bytes, pos }) => bytes[(*pos).min(bytes.len())..].to_vec(),
+        _ => return Err(npe(vm)),
+    };
+    match decode_image_rgba(&bytes) {
+        Ok((width, height, rgba)) => alloc(
+            vm,
+            "Ltachiyomi/decoder/ImageDecoder;",
+            Native::Bitmap {
+                width: width as i32,
+                height: height as i32,
+                pixels: rgb_to_argb_words(&rgba),
+            },
+        ),
+        Err(e) => {
+            log::warn!("tachiyomi.decoder.ImageDecoder: {e}");
+            Ok(JValue::Null)
+        }
+    }
+}
+
+/// `decode(region = whole image, sampleSize = 1)`.
+fn tachi_decoder_decode(vm: &mut Vm, args: &[JValue]) -> R {
+    let (width, height, pixels) = bitmap_parts(vm, args[0])?;
+    let mask = int_of(vm, args[3]);
+    let region = match payload(vm, args[1]) {
+        Some(Native::Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }) if mask & 1 == 0 => (*left, *top, *right, *bottom),
+        _ => (0, 0, width, height),
+    };
+    let (left, top) = (region.0.clamp(0, width), region.1.clamp(0, height));
+    let (right, bottom) = (region.2.clamp(left, width), region.3.clamp(top, height));
+    let step = if mask & 2 != 0 { 1 } else { int_of(vm, args[2]).max(1) };
+    let (out_w, out_h) = ((right - left) / step, (bottom - top) / step);
+    if out_w <= 0 || out_h <= 0 {
+        return Ok(JValue::Null);
+    }
+    let mut out = Vec::with_capacity((out_w * out_h) as usize);
+    for y in 0..out_h {
+        for x in 0..out_w {
+            out.push(pixels[((top + y * step) * width + left + x * step) as usize]);
+        }
+    }
+    bitmap_alloc(vm, out_w, out_h, out)
+}
+
+fn rect_f_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let edge = |vm: &Vm, index: usize| args.get(index).map_or(0.0, |v| float_of(vm, *v));
+    let rect = Native::RectF {
+        left: edge(vm, 1),
+        top: edge(vm, 2),
+        right: edge(vm, 3),
+        bottom: edge(vm, 4),
+    };
+    vm.arena.objects[args[0].as_obj() as usize].native = Some(rect);
+    Ok(JValue::Null)
+}
+
+fn canvas_scale(vm: &mut Vm, args: &[JValue]) -> R {
+    let (sx, sy) = (float_of(vm, args[1]), float_of(vm, args[2]));
+    let Some(Native::Canvas { transform, .. }) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    for (index, scale) in [sx, sx, sy, sy].into_iter().enumerate() {
+        transform[index] *= scale;
+    }
     Ok(JValue::Null)
 }
 
@@ -1075,6 +1227,24 @@ fn point_init(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
+    ne!("Landroid/graphics/Canvas;", "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", true, text_not_drawn),
+    ne!("Landroid/graphics/Canvas;", "drawRoundRect", "(Landroid/graphics/RectF;FFLandroid/graphics/Paint;)V", true, canvas_draw_round_rect),
+    ne!("Landroid/graphics/Paint;", "measureText", "(Ljava/lang/String;)F", true, paint_measure_text),
+    ne!("Landroid/graphics/Paint;", "setTextScaleX", "(F)V", true, paint_set_antialias),
+    ne!("Landroid/graphics/Paint;", "setStrokeJoin", "(Landroid/graphics/Paint$Join;)V", true, paint_set_antialias),
+    ne!("Landroid/graphics/Color;", "rgb", "(III)I", false, color_rgb),
+    ne!("Landroid/graphics/Color;", "argb", "(IIII)I", false, color_argb),
+    ne!("Landroid/graphics/Color;", "parseColor", "(Ljava/lang/String;)I", false, color_parse),
+    ne!("Ltachiyomi/decoder/ImageDecoder$Companion;", "newInstance$default", "(Ltachiyomi/decoder/ImageDecoder$Companion;Ljava/io/InputStream;Z[BILjava/lang/Object;)Ltachiyomi/decoder/ImageDecoder;", false, tachi_decoder_new),
+    ne!("Ltachiyomi/decoder/ImageDecoder;", "decode$default", "(Ltachiyomi/decoder/ImageDecoder;Landroid/graphics/Rect;IILjava/lang/Object;)Landroid/graphics/Bitmap;", false, tachi_decoder_decode),
+    ne!("Ltachiyomi/decoder/ImageDecoder;", "getWidth", "()I", true, bitmap_get_width),
+    ne!("Ltachiyomi/decoder/ImageDecoder;", "getHeight", "()I", true, bitmap_get_height),
+    ne!("Landroid/graphics/Paint;", "<init>", "(I)V", true, paint_init),
+    ne!("Landroid/graphics/Paint;", "<init>", "(Landroid/graphics/Paint;)V", true, text_paint_init_copy),
+    ne!("Landroid/text/TextPaint;", "<init>", "(I)V", true, paint_init),
+    ne!("Landroid/graphics/RectF;", "<init>", "()V", true, rect_f_init),
+    ne!("Landroid/graphics/RectF;", "<init>", "(FFFF)V", true, rect_f_init),
+    ne!("Landroid/graphics/Canvas;", "scale", "(FF)V", true, canvas_scale),
     ne!("Landroid/graphics/Point;", "<init>", "(II)V", true, point_init),
     ne!(
         "Landroid/graphics/Bitmap;",
@@ -1367,7 +1537,7 @@ pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
         "<init>",
         "()V",
         true,
-        canvas_rotate
+        canvas_noop
     ),
     ne!(
         "Landroid/graphics/pdf/PdfRenderer$Page;",
@@ -1416,7 +1586,7 @@ pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
         "draw",
         "(Landroid/graphics/Canvas;)V",
         true,
-        layout_draw
+        text_not_drawn
     ),
 ];
 

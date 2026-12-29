@@ -1,8 +1,10 @@
 //! The VM: class loading/resolution, the object arena, strings, exceptions.
 
+mod supertypes;
 pub mod class;
 pub mod crypto;
 pub mod error;
+pub mod fast_map;
 pub mod interpret;
 pub mod main_loop;
 pub mod native;
@@ -16,6 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use class::{Class, Method, ShimValue, ACC_NATIVE, ACC_STATIC, SHIM_CLASSES};
 use error::JvmError;
+use fast_map::FastMap;
 use object::{Arena, ClassOrPrim, Native, PreferenceValue};
 use value::{default_of, JValue};
 
@@ -106,7 +109,7 @@ pub enum Target {
         ins_size: u16,
         registers: u16,
         ret: u32,
-        args: Vec<u32>,
+        args: Arc<[u32]>,
         static_method: bool,
     },
 }
@@ -225,6 +228,18 @@ pub struct PendingJob {
     pub due_at_ms: u64,
 }
 
+/// Instructions one operation may run before it counts as an infinite loop.
+pub const OP_BUDGET: i64 = 1_000_000_000;
+
+/// Live objects from which on an operation is followed by a collection.
+const GC_THRESHOLD: usize = 1_000_000;
+
+/// Whether `DEXVM_TRACE` is set; looked up once.
+pub(crate) fn trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DEXVM_TRACE").is_ok())
+}
+
 pub struct Vm {
     /// All dex files of the loaded program. Ids in dex tables (strings,
     /// types, methods, fields) are relative to the file that defines the
@@ -235,38 +250,51 @@ pub struct Vm {
     /// These are package resources, not guest filesystem paths.
     pub resources: HashMap<String, Vec<u8>>,
     pub intern: Vec<Arc<str>>,
-    pub intern_map: HashMap<String, u32>,
+    pub intern_map: FastMap<String, u32>,
     pub classes: Vec<Class>,
-    pub class_by_desc: HashMap<u32, u32>,
+    pub class_by_desc: FastMap<u32, u32>,
     /// (dex index, dex type id) -> loaded class id.
-    pub class_by_type: HashMap<(u32, u32), u32>,
+    pub class_by_type: FastMap<(u32, u32), u32>,
     pub arena: Arena,
     /// (dex index, dex string id) -> String object.
-    pub string_objs: HashMap<(u32, u32), u32>,
+    pub string_objs: FastMap<(u32, u32), u32>,
     pub runtime_strings: HashMap<String, u32>,
-    pub natives: HashMap<(u32, u32, u32), NativeFn>,
+    pub natives: FastMap<(u32, u32, u32), NativeFn>,
     pub monitors: HashMap<u32, usize>,
-    pub method_refs: HashMap<(u32, u32), MethodRef>,
-    pub field_refs: HashMap<(u32, u32), FieldRef>,
+    pub method_refs: FastMap<(u32, u32), Arc<MethodRef>>,
+    /// (receiver class, name, signature) -> (class, slot) of the method found.
+    call_cache: FastMap<(u32, u32, u32), (u32, u32)>,
+    assignable_cache: FastMap<(u32, u32), bool>,
+    pub field_refs: FastMap<(u32, u32), FieldRef>,
     pub out: Box<dyn Write>,
     pub budget: i64,
+    gc_threshold: usize,
     pub depth_limit: usize,
     /// Nested VM-entry depth (each entry = one Rust stack level via [`interpret::run`]).
     pub recursion_depth: usize,
     /// Ring of recently entered guest methods (for overflow diagnostics).
-    pub trace_ring: VecDeque<String>,
+    pub trace_ring: VecDeque<(u32, u32)>,
     // wasm: Java call stack captured when an uncaught exception unwinds.
     pub last_uncaught_exc: Option<u32>,
     pub last_uncaught_stack: Vec<String>,
+    /// Where caught exceptions came from, for when they are thrown again.
+    caught_stacks: std::collections::VecDeque<(u32, Vec<String>)>,
     pub hot: Hot,
     pub frames: Vec<crate::vm::interpret::Frame>,
     /// Host-registered natives (see [`Vm::register_native`]).
     pub host_natives: Vec<NativeEntry>,
     /// Sandbox capability grants checked by host natives.
     pub perms: crate::permission::Permissions,
-    pub array_classes: HashMap<(u32, u32), u32>,
+    pub array_classes: FastMap<(u32, u32), u32>,
     #[cfg(feature = "tachiyomi")]
     pub http: Option<native::keiyoushi::HttpCall>,
+    // wasm: the host's cookie store, the responses kept by `okhttp3.Cache`,
+    // and a redirect target the host has already fetched.
+    #[cfg(feature = "tachiyomi")]
+    pub cookie_store: Option<native::keiyoushi::CookieStore>,
+    pub http_cache: native::http_cache::HttpCache,
+    #[cfg(feature = "tachiyomi")]
+    pub(crate) followed: Option<(String, native::keiyoushi::HttpResp)>,
     /// Host callback resolving per-host request headers (User-Agent and
     /// Cookie) from a host-owned store. Called right before each HTTP
     /// request with the lowercase host of the request URL (the same string
@@ -333,24 +361,28 @@ impl Vm {
             dexes,
             resources: HashMap::new(),
             intern: Vec::new(),
-            intern_map: HashMap::new(),
+            intern_map: FastMap::default(),
             classes: Vec::new(),
-            class_by_desc: HashMap::new(),
-            class_by_type: HashMap::new(),
+            class_by_desc: FastMap::default(),
+            class_by_type: FastMap::default(),
             arena: Arena::default(),
-            string_objs: HashMap::new(),
+            string_objs: FastMap::default(),
             runtime_strings: HashMap::new(),
-            natives: HashMap::new(),
+            natives: FastMap::default(),
             monitors: HashMap::new(),
-            method_refs: HashMap::new(),
-            field_refs: HashMap::new(),
+            method_refs: FastMap::default(),
+            call_cache: FastMap::default(),
+            assignable_cache: FastMap::default(),
+            field_refs: FastMap::default(),
             out,
-            budget: 50_000_000,
+            budget: OP_BUDGET,
+            gc_threshold: GC_THRESHOLD,
             depth_limit: 700,
             recursion_depth: 0,
             trace_ring: VecDeque::with_capacity(24),
             last_uncaught_exc: None,
             last_uncaught_stack: Vec::new(),
+            caught_stacks: Default::default(),
             frames: Vec::new(),
             hot: Hot {
                 clinit: 0,
@@ -370,7 +402,7 @@ impl Vm {
                 class_: 0,
                 default_ctor_marker: 0,
             },
-            array_classes: HashMap::new(),
+            array_classes: FastMap::default(),
             loading: Vec::new(),
             injekt_type_by_subclass: HashMap::new(),
             injekt_scanned_classes: 0,
@@ -387,6 +419,11 @@ impl Vm {
             settings_update: None,
             #[cfg(feature = "tachiyomi")]
             http: None,
+            #[cfg(feature = "tachiyomi")]
+            cookie_store: None,
+            http_cache: Default::default(),
+            #[cfg(feature = "tachiyomi")]
+            followed: None,
             #[cfg(feature = "tachiyomi")]
             host_headers: None,
             // wasm:
@@ -718,21 +755,9 @@ impl Vm {
             return Err(JvmError::Resolution("cyclic class hierarchy".into()));
         }
         self.loading.push((dex_idx, def_idx));
-
-        let is_object = desc_id == self.hot.object;
-        let superclass = if def.superclass_idx == u32::MAX {
-            if is_object {
-                None
-            } else {
-                Some(self.ensure_class_by_desc_id(self.hot.object)?)
-            }
-        } else {
-            Some(self.ensure_class_by_type(dex_idx, def.superclass_idx)?)
-        };
-        let mut interfaces = Vec::new();
-        for &t in &def.interfaces {
-            interfaces.push(self.ensure_class_by_type(dex_idx, t)?);
-        }
+        let hierarchy = self.load_hierarchy(dex_idx, desc_id, &def);
+        self.loading.pop();
+        let (superclass, interfaces) = hierarchy?;
 
         let id = self.classes.len() as u32;
         self.classes.push(Class {
@@ -762,7 +787,7 @@ impl Vm {
         let mut statics: Vec<JValue> = Vec::new();
         let mut statics_lazy: Vec<Option<class::ShimLazy>> = Vec::new();
         let mut methods: Vec<Method> = Vec::new();
-        let mut dispatch: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut dispatch: FastMap<(u32, u32), u32> = FastMap::default();
 
         if let Some(cd) = &def.class_data {
             for ef in &cd.static_fields {
@@ -797,7 +822,7 @@ impl Vm {
                                 dex_idx: u32,
                                 list: &[crate::dex::EncodedMethod],
                                 methods: &mut Vec<Method>,
-                                dispatch: &mut HashMap<(u32, u32), u32>,
+                                dispatch: &mut FastMap<(u32, u32), u32>,
                                 class_id: u32|
              -> Result<(), JvmError> {
                 for em in list {
@@ -826,7 +851,7 @@ impl Vm {
                         name,
                         sig,
                         ret,
-                        args,
+                        args: args.into(),
                         access_flags: em.access_flags,
                         static_method,
                         dex_idx,
@@ -928,12 +953,86 @@ impl Vm {
         cl.statics_lazy = statics_lazy;
         cl.methods = methods;
         cl.dispatch = dispatch;
-        self.loading.pop();
         Ok(id)
     }
 
+    /// The superclass and interfaces of a dex class, loaded.
+    fn load_hierarchy(
+        &mut self,
+        dex_idx: u32,
+        desc_id: u32,
+        def: &crate::dex::ClassDef,
+    ) -> Result<(Option<u32>, Vec<u32>), JvmError> {
+        let superclass = if def.superclass_idx != u32::MAX {
+            Some(self.ensure_class_by_type(dex_idx, def.superclass_idx)?)
+        } else if desc_id == self.hot.object {
+            None
+        } else {
+            Some(self.ensure_class_by_desc_id(self.hot.object)?)
+        };
+        let interfaces = def
+            .interfaces
+            .iter()
+            .map(|&t| self.ensure_class_by_type(dex_idx, t))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((superclass, interfaces))
+    }
+
+    /// Host code may keep the elements of a range or a list as raw primitives.
+    /// Bytecode expects an object wherever `desc` is a reference type.
+    pub(crate) fn boxed_for(&mut self, desc: u32, value: JValue) -> JValue {
+        if matches!(value, JValue::Obj(_) | JValue::Null) {
+            return value;
+        }
+        let desc = self.str_of(desc);
+        if !desc.starts_with(['L', '[']) {
+            return value;
+        }
+        let (class, native) = match value {
+            JValue::Int(i) if desc == "Ljava/lang/Boolean;" => (desc, Native::BoolBox(i != 0)),
+            JValue::Int(i) if desc == "Ljava/lang/Character;" => (desc, Native::CharBox(i as u16)),
+            JValue::Int(i) => ("Ljava/lang/Integer;", Native::IntBox(i)),
+            JValue::Long(l) => ("Ljava/lang/Long;", Native::LongBox(l)),
+            JValue::Float(x) => ("Ljava/lang/Float;", Native::FloatBox(x)),
+            JValue::Double(x) => ("Ljava/lang/Double;", Native::DoubleBox(x)),
+            JValue::Obj(_) | JValue::Null => return value,
+        };
+        let class = class.to_string();
+        match self.ensure_class_by_desc(&class) {
+            Ok(class) => JValue::Obj(self.arena.alloc(class, Vec::new(), Some(native))),
+            Err(_) => value,
+        }
+    }
+
+    /// Whether `value` is a compiled suspend function's state machine.
+    pub(crate) fn is_dex_continuation(&mut self, value: JValue) -> bool {
+        let Some(class) = self.object_class(value) else {
+            return false;
+        };
+        match self.ensure_class_by_desc("Lkotlin/coroutines/jvm/internal/ContinuationImpl;") {
+            Ok(base) => class != base && self.is_assignable(class, base).unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    /// The `LinkageError` a JVM throws when code reaches a class, method or
+    /// field that does not exist, so extensions can catch it.
+    pub(crate) fn linkage_error(&mut self, message: &str) -> Option<u32> {
+        let class = if message.starts_with("no method") {
+            "Ljava/lang/NoSuchMethodError;"
+        } else if message.starts_with("no field") || message.starts_with("no static field") {
+            "Ljava/lang/NoSuchFieldError;"
+        } else if message.starts_with("class not found") {
+            "Ljava/lang/NoClassDefFoundError;"
+        } else {
+            return None;
+        };
+        log::warn!("dexvm: {message}");
+        Some(self.throwable_of(class, message))
+    }
+
     fn shim_or_native(&self, desc: &str) -> bool {
-        if class::SHIM_CLASSES.iter().any(|d| d.desc == desc) {
+        if class::SHIM_CLASSES.iter().any(|d| d.desc == desc) || supertypes::is_named(desc) {
             return true;
         }
         if self.host_natives.iter().any(|e| e.class == desc) {
@@ -965,7 +1064,7 @@ impl Vm {
             None => None,
         };
         let mut interfaces = Vec::new();
-        for &s in def.interfaces {
+        for &s in def.interfaces.iter().chain(supertypes::of(&desc)) {
             interfaces.push(self.ensure_class_by_desc(s)?);
         }
         let id = self.classes.len() as u32;
@@ -983,7 +1082,7 @@ impl Vm {
 
         // methods from the native table (statics + host-registered APIs)
         let mut methods: Vec<Method> = Vec::new();
-        let mut dispatch: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut dispatch: FastMap<(u32, u32), u32> = FastMap::default();
         let mut shim_natives: Vec<&NativeEntry> = native::native_tables()
             .into_iter()
             .flatten()
@@ -1018,7 +1117,7 @@ impl Vm {
         // static fields
         let mut statics = Vec::new();
         let mut statics_lazy: Vec<Option<class::ShimLazy>> = Vec::new();
-        let mut static_fields: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        let mut static_fields: FastMap<(u32, u32), (u32, u32)> = FastMap::default();
         for sd in def.statics {
             let name = self.intern(sd.name);
             let ty = self.intern(sd.ty);
@@ -1153,6 +1252,7 @@ impl Vm {
         self.ensure_class_initialized(owner)?;
         if let Some(lazy) = self.classes[owner as usize].statics_lazy[off as usize] {
             let v = lazy(self);
+            self.arena.touched = true;
             self.classes[owner as usize].statics[off as usize] = v;
             self.classes[owner as usize].statics_lazy[off as usize] = None;
         }
@@ -1218,6 +1318,35 @@ impl Vm {
 
     // ---- garbage collection ----
 
+    /// Collects the garbage of finished operations once there is a lot of it.
+    /// `held` are the objects the host keeps.
+    pub fn gc_if_large(&mut self, held: &[u32]) {
+        if !self.frames.is_empty() || self.arena.live_count() < self.gc_threshold {
+            return;
+        }
+        let mut roots = held.to_vec();
+        roots.extend(self.classes.iter().filter_map(|class| class.class_obj));
+        roots.extend(self.last_uncaught_exc);
+        let mut keep = |value: JValue| {
+            if let JValue::Obj(id) = value {
+                roots.push(id);
+            }
+        };
+        self.coroutine_suspended.into_iter().for_each(&mut keep);
+        self.continuation_completions.values().copied().for_each(&mut keep);
+        if let Some((value, _)) = self.pending_suspend {
+            keep(value);
+        }
+        for job in &self.pending_jobs {
+            keep(JValue::Obj(job.job_obj));
+            keep(job.scope);
+            keep(job.block);
+            job.continuation.into_iter().for_each(&mut keep);
+        }
+        self.gc(&roots);
+        self.gc_threshold = GC_THRESHOLD.max(self.arena.live_count() * 2);
+    }
+
     /// Mark-sweep heap reclamation. Called between top-level calls (see
     /// [`Context::call`](crate::Context::call)); the frame stack must be empty.
     ///
@@ -1244,9 +1373,6 @@ impl Vm {
             }
         };
         for &s in self.string_objs.values() {
-            seed(s, &mut marks, &mut stack);
-        }
-        for &s in self.runtime_strings.values() {
             seed(s, &mut marks, &mut stack);
         }
         for c in &self.classes {
@@ -1279,6 +1405,8 @@ impl Vm {
                 seed(*r, &mut marks, &mut stack);
             }
         }
+        // Slots that were free before are unmarked too and must not be listed twice.
+        self.arena.forget_free();
         let mut freed = 0;
         for (id, &marked) in marks.iter().enumerate().take(n) {
             if !marked {
@@ -1286,7 +1414,13 @@ impl Vm {
                 freed += 1;
             }
         }
+        // The slots get reused, so nothing may remember them.
         self.monitors.retain(|id, _| marks[*id as usize]);
+        self.structured_scopes.retain(|id| marks[*id as usize]);
+        self.job_states.retain(|id, _| marks[*id as usize]);
+        self.continuation_completions.retain(|id, _| marks[*id as usize]);
+        self.caught_stacks.retain(|(id, _)| marks[*id as usize]);
+        self.runtime_strings.retain(|_, id| marks[*id as usize]);
         freed
     }
 
@@ -1510,7 +1644,7 @@ impl Vm {
     pub fn call_target(&mut self, target: Target, args: Vec<JValue>) -> Result<JValue, JvmError> {
         match target {
             Target::Native(key) => {
-                if std::env::var("DEXVM_TRACE").is_ok() {
+                if crate::vm::trace_enabled() {
                     eprintln!(
                         "DEXVM_TRACE native {}.{}{}",
                         crate::vm::value::dotted_name(self.str_of(key.0)),
@@ -1572,8 +1706,22 @@ impl Vm {
                     }
                 }
             }
-            Target::Bytecode { class, slot, .. } => {
-                if std::env::var("DEXVM_TRACE").is_ok() {
+            Target::Bytecode {
+                class,
+                slot,
+                args: types,
+                static_method,
+                ..
+            } => {
+                let mut args = args;
+                let first = usize::from(!static_method);
+                // Wide arguments are not duplicated here, so positions line up.
+                if args.len() == types.len() + first {
+                    for (arg, desc) in args[first..].iter_mut().zip(types.iter()) {
+                        *arg = self.boxed_for(*desc, *arg);
+                    }
+                }
+                if crate::vm::trace_enabled() {
                     let name = self
                         .classes
                         .get(class as usize)
@@ -1610,7 +1758,7 @@ impl Vm {
         s
     }
 
-    pub fn method_ref(&mut self, dex_idx: u32, method_idx: u32) -> Result<MethodRef, JvmError> {
+    pub fn method_ref(&mut self, dex_idx: u32, method_idx: u32) -> Result<Arc<MethodRef>, JvmError> {
         if let Some(mr) = self.method_refs.get(&(dex_idx, method_idx)) {
             return Ok(mr.clone());
         }
@@ -1636,13 +1784,13 @@ impl Vm {
         let args: Vec<u32> = arg_descs.iter().map(|d| self.intern(d)).collect();
         let class_desc_s = self.dex_at(dex_idx).type_descriptor(m.class).to_owned();
         let class_desc = self.intern(&class_desc_s);
-        let mr = MethodRef {
+        let mr = Arc::new(MethodRef {
             name,
             sig,
             ret,
             args,
             class_desc,
-        };
+        });
         self.method_refs.insert((dex_idx, method_idx), mr.clone());
         Ok(mr)
     }
@@ -1683,7 +1831,8 @@ impl Vm {
             }
         };
         let c0 = c;
-        let mut slot: Option<(u32, u32)> = None;
+        let cache_key = (c0, mref.name, mref.sig);
+        let mut slot: Option<(u32, u32)> = self.call_cache.get(&cache_key).copied();
         while slot.is_none() {
             let found = {
                 let class = self
@@ -1752,6 +1901,7 @@ impl Vm {
                 self.str_of(self.classes[c as usize].descriptor)
             ))
         })?;
+        self.call_cache.insert(cache_key, (found_class, slot));
         let (native_key, code, decoded, ins_size, registers, ret, args, static_method) = {
             let m = &self.classes[found_class as usize].methods[slot as usize];
             if m.native_decl {
@@ -1965,14 +2115,11 @@ impl Vm {
             .dex_at(dex_idx)
             .strings
             .get(string_id as usize)
+            .cloned()
             .ok_or_else(|| JvmError::Resolution(format!("bad string idx {string_id}")))?;
-        let o = self.arena.alloc(
-            self.hot.string,
-            Vec::new(),
-            Some(Native::Str(s.to_string())),
-        );
-        self.string_objs.insert((dex_idx, string_id), o);
-        Ok(JValue::Obj(o))
+        let o = self.alloc_string(&s);
+        self.string_objs.insert((dex_idx, string_id), o.as_obj());
+        Ok(o)
     }
 
     pub fn class_obj(&mut self, class_id: u32) -> Result<JValue, JvmError> {
@@ -2382,6 +2529,9 @@ impl Vm {
         } else {
             self.last_uncaught_exc = Some(exc);
             self.last_uncaught_stack.clear();
+            if let Some((_, stack)) = self.caught_stacks.iter().find(|(id, _)| *id == exc) {
+                self.last_uncaught_stack.extend(stack.iter().cloned());
+            }
             if let Some(lbl) = native_origin {
                 if !lbl.is_empty() {
                     self.last_uncaught_stack.push(format!("[native] {lbl}"));
@@ -2389,6 +2539,25 @@ impl Vm {
             }
             self.last_uncaught_stack.extend(frames);
         }
+    }
+
+    /// Keeps the stack of an exception that a handler took.
+    fn record_caught_frames(&mut self, exc: u32, origin: Option<String>, frames: Vec<String>) {
+        let mut stack = if self.last_uncaught_exc == Some(exc) {
+            self.last_uncaught_exc = None;
+            std::mem::take(&mut self.last_uncaught_stack)
+        } else {
+            Vec::new()
+        };
+        stack.extend(origin.map(|name| format!("[native] {name}")));
+        stack.extend(frames);
+        if stack.is_empty() || self.caught_stacks.iter().any(|(id, _)| *id == exc) {
+            return;
+        }
+        if self.caught_stacks.len() == 8 {
+            self.caught_stacks.pop_front();
+        }
+        self.caught_stacks.push_back((exc, stack));
     }
 
     pub fn take_java_stack(&mut self) -> Option<String> {
@@ -2469,7 +2638,15 @@ impl Vm {
     // ---- assignability ----
 
     pub fn is_assignable(&mut self, obj_class: u32, target: u32) -> Result<bool, JvmError> {
-        self.is_assignable_inner(obj_class, target, 0)
+        if obj_class == target {
+            return Ok(true);
+        }
+        if let Some(&known) = self.assignable_cache.get(&(obj_class, target)) {
+            return Ok(known);
+        }
+        let result = self.is_assignable_inner(obj_class, target, 0)?;
+        self.assignable_cache.insert((obj_class, target), result);
+        Ok(result)
     }
 
     fn is_assignable_inner(
@@ -2613,6 +2790,7 @@ impl Vm {
     /// `invoke-static`/`invoke-virtual`. The class is loaded on demand with
     /// this native as its only method.
     pub fn register_native(&mut self, e: NativeEntry) -> Result<(), JvmError> {
+        self.call_cache.clear();
         let (class, name, sig) = (
             self.intern(e.class),
             self.intern(e.name),
@@ -2629,7 +2807,7 @@ impl Vm {
             let (args, ret) = parse_sig(e.sig);
             let static_method = !e.instance;
             let ret_id = self.intern(ret);
-            let args: Vec<u32> = args.iter().map(|a| self.intern(a)).collect();
+            let args: Arc<[u32]> = args.iter().map(|a| self.intern(a)).collect();
             self.classes[cid as usize].methods.push(Method {
                 slot,
                 class: cid,
@@ -3145,7 +3323,7 @@ mod tests {
                 vec![pat],
             )
             .unwrap();
-        assert_eq!(vm.str_of_jvalue(esc).as_deref(), Some(r"a\.b\[0\]\+\?"));
+        assert_eq!(vm.str_of_jvalue(esc).as_deref(), Some(r"\Qa.b[0]+?\E"));
 
         // 4. Function5..Function22 are registered.
         assert!(vm

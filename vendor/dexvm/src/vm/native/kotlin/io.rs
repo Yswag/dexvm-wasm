@@ -44,7 +44,7 @@ fn read_text(vm: &mut Vm, args: &[JValue]) -> R {
 /// Reads every remaining byte from any of our eager, in-memory
 /// `InputStream`-shaped payloads (no real streaming — everything is
 /// already buffered).
-fn stream_bytes_of(vm: &Vm, v: JValue) -> Option<Vec<u8>> {
+pub(crate) fn stream_bytes_of(vm: &Vm, v: JValue) -> Option<Vec<u8>> {
     match payload(vm, v) {
         Some(Native::ByteArrayInputStream { bytes, pos }) => Some(bytes[*pos..].to_vec()),
         Some(Native::Str(s)) => Some(s.as_bytes().to_vec()),

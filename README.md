@@ -67,6 +67,22 @@ if (hex !== EXPECTED_SHA256) throw new Error('dexvm_bridge.wasm checksum mismatc
 If you vendor the two files into a locked build and never fetch them at
 runtime, the hash is only a one-time supply-chain check.
 
+## Redirects, cache and verification tools
+
+- **Redirects**: `host.http` follows redirects and returns `finalUrl`; `response.request.url` and jsoup's `document.location()` / `absUrl` resolve with that URL. When `finalUrl` is absent or unchanged behaviour is unchanged.
+- **HTTP cache**: an in-memory 8 MB LRU cache lives for the VM lifetime. Only GET 200 is stored; `max-age` / `Expires`, `no-store`, `no-cache` revalidation, `Vary`, `CacheControlInterceptor` rewrites, `FORCE_CACHE` / `FORCE_NETWORK` and `.cache(null)` follow OkHttp. A hit bypasses network interceptors: `networkResponse` is null, `cacheResponse` is set. See `test/parity/src/Okhttp.kt` for the offline JVM comparison tests.
+
+Verification before a release:
+
+```sh
+python dev/scan-dexvm-gaps.py <dexvm-src.tar.gz> <apk-cache-dir> <out.json> zh,all
+node test/parity.test.mjs
+node dev/live-census.mjs --apks <apk-cache-dir> --wasm dist/dexvm_bridge.wasm --host dexvm-host.js --out census.json
+node dev/live-census.mjs --compare previous-census.json census.json
+```
+
+The gap scanner reports references the VM cannot resolve; documented exceptions live in the `gaps` block of `COMPAT.md` (the `documented` list in its JSON). The census runs real `zh,all` extensions on the home network, 8 in parallel, 60 s per op and 15 s HTTP; gaps must be zero and every suspicious entry carries its investigation reason (`dev/census/reasons.json`). CI runs the scanner and parity only; the census is not run from data-centre IPs.
+
 ## Build
 
 ```

@@ -1,0 +1,5 @@
+{
+  "coroutines/launch order": "Structured launches run inline, one after the other; only delay() in a detached job suspends.",
+  "coroutines/cancel": "A launched job runs until its first delay() and is not resumed after cancel(), so its finally block does not run.",
+  "platform/DES": "Only all.networkshare uses DES, for SMB shares, which need sockets."
+}

@@ -1,9 +1,8 @@
 //! Bridge-side natives registered on top of the stock dexvm shim tables.
 //!
-//! These cover host APIs that dexvm 0.2.0 either lacks (`Jsoup.parse(InputStream,
-//! String, String)`, used by 1.6-era sources) or implements behind the `quickjs`
-//! C feature (`app.cash.quickjs.QuickJs`, which we replace with the loader's
-//! `host.eval_js` import). Nothing here changes the upstream crate.
+//! These cover host APIs that dexvm 0.2.0 either lacks or implements behind the
+//! `quickjs` C feature (`app.cash.quickjs.QuickJs`, which we replace with the
+//! loader's `host.eval_js` import).
 
 use dexvm::vm::error::JvmError;
 use dexvm::vm::object::{ArrayData, Native};
@@ -13,62 +12,6 @@ use serde_json::Value;
 
 fn fatal(msg: impl Into<String>) -> NatErr {
     NatErr::Fatal(JvmError::Resolution(msg.into()))
-}
-
-fn stream_bytes(vm: &Vm, v: JValue) -> Result<Vec<u8>, NatErr> {
-    let id = v.as_obj();
-    match vm
-        .arena
-        .objects
-        .get(id as usize)
-        .and_then(|o| o.native.clone())
-    {
-        Some(Native::ByteArrayInputStream { bytes, pos }) => {
-            Ok(bytes[pos.min(bytes.len())..].to_vec())
-        }
-        Some(Native::Reader(s)) => Ok(s.into_bytes()),
-        _ => Err(fatal(
-            "Jsoup.parse(InputStream,…): unsupported InputStream kind",
-        )),
-    }
-}
-
-/// `org.jsoup.Jsoup.parse(InputStream, String baseUri, String charset)`.
-/// The stream is drained and handed to the registered `parse(String,String)`
-/// shim, so callers get the same Document object as the string overload.
-fn jsoup_parse_stream(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
-    let bytes = stream_bytes(vm, args[0])?;
-    let charset = args.get(1).and_then(|&v| match vm.payload_of(v) {
-        Some(Native::Str(s)) => Some(s.clone()),
-        _ => None,
-    });
-    let html = dexvm::vm::native::decode_html(&bytes, charset.as_deref());
-    // jsoup's signature is parse(InputStream, String charsetName, String baseUri).
-    // The base URI is the third argument — using the charset here left
-    // Document.location() empty, which some 1.6 sources build Referers from.
-    let base = if args.len() > 2 && vm.payload_of(args[2]).is_some() {
-        args[2]
-    } else {
-        vm.alloc_string("")
-    };
-    let html_obj = vm.alloc_string(&html);
-    if let Some(&parser) = args.get(3) {
-        return vm
-            .invoke_static(
-                "Lorg/jsoup/Jsoup;",
-                "parse",
-                "(Ljava/lang/String;Ljava/lang/String;Lorg/jsoup/parser/Parser;)Lorg/jsoup/nodes/Document;",
-                vec![html_obj, base, parser],
-            )
-            .map_err(NatErr::Fatal);
-    }
-    vm.invoke_static(
-        "Lorg/jsoup/Jsoup;",
-        "parse",
-        "(Ljava/lang/String;Ljava/lang/String;)Lorg/jsoup/nodes/Document;",
-        vec![html_obj, base],
-    )
-    .map_err(NatErr::Fatal)
 }
 
 // --- app.cash.quickjs ------------------------------------------------------
@@ -180,7 +123,9 @@ fn json_object_to_jvalue(
 fn json_to_jvalue(vm: &mut Vm, v: &Value) -> JValue {
     match v {
         Value::Null => JValue::Null,
-        Value::Bool(b) => JValue::Int(i32::from(*b)),
+        Value::Bool(b) => vm
+            .alloc_native("Ljava/lang/Boolean;", Native::BoolBox(*b))
+            .unwrap_or(JValue::Null),
         Value::String(s) => vm.alloc_string(s),
         Value::Number(n) => json_number(n),
         Value::Array(items) => {
@@ -192,12 +137,24 @@ fn json_to_jvalue(vm: &mut Vm, v: &Value) -> JValue {
     }
 }
 
-fn eval_js(vm: &mut Vm, src: &str) -> Result<JValue, NatErr> {
-    match crate::host::host_eval(src) {
-        Ok(v) => Ok(json_to_jvalue(vm, &v)),
+/// Evaluates a script in the engine `this`. The host keeps no state between
+/// calls, so what the engine has run before is run again in front.
+fn eval_js(vm: &mut Vm, this: JValue, src: &str) -> Result<JValue, NatErr> {
+    let history = match vm.payload_of(this) {
+        Some(Native::StringBuilder(history)) => history,
+        _ => String::new(),
+    };
+    let program = format!("{history}{src}");
+    match crate::host::host_eval(&program) {
+        Ok(v) => {
+            if let Some(engine) = vm.arena.get_mut(this.as_obj()) {
+                engine.native = Some(Native::StringBuilder(format!("{program}\n;")));
+            }
+            Ok(json_to_jvalue(vm, &v))
+        }
         Err(e) => {
             log::warn!("quickjs shim: evaluate failed: {e}");
-            Ok(JValue::Null)
+            Err(NatErr::Throw(vm.throwable_of("Lapp/cash/quickjs/QuickJsException;", e.to_string())))
         }
     }
 }
@@ -206,7 +163,13 @@ fn eval_js(vm: &mut Vm, src: &str) -> Result<JValue, NatErr> {
 // args[1] is the script string or compiled bytecode array.
 fn quickjs_evaluate(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
     let src = args.get(1).and_then(|v| vm.str_of_jvalue(*v)).unwrap_or_default();
-    eval_js(vm, &src)
+    eval_js(vm, args[0], &src)
+}
+
+/// `JavaScriptEngine.evaluate(script)` starts from scratch every time.
+fn js_engine_evaluate(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
+    let engine = quickjs_create(vm, &[])?;
+    quickjs_evaluate(vm, &[engine, args[1]])
 }
 
 fn quickjs_compile(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
@@ -223,7 +186,7 @@ fn quickjs_execute(vm: &mut Vm, args: &[JValue]) -> Result<JValue, NatErr> {
         }
         _ => String::new(),
     };
-    eval_js(vm, &src)
+    eval_js(vm, args[0], &src)
 }
 
 fn quickjs_close(_vm: &mut Vm, _args: &[JValue]) -> Result<JValue, NatErr> {
@@ -330,20 +293,6 @@ pub const EXTRA_NATIVES: &[NativeEntry] = &[
         dtf_of_pattern_one,
     ),
     entry!(
-        "Lorg/jsoup/Jsoup;",
-        "parse",
-        "(Ljava/io/InputStream;Ljava/lang/String;Ljava/lang/String;)Lorg/jsoup/nodes/Document;",
-        false,
-        jsoup_parse_stream,
-    ),
-    entry!(
-        "Lorg/jsoup/Jsoup;",
-        "parse",
-        "(Ljava/io/InputStream;Ljava/lang/String;Ljava/lang/String;Lorg/jsoup/parser/Parser;)Lorg/jsoup/nodes/Document;",
-        false,
-        jsoup_parse_stream,
-    ),
-    entry!(
         "Lapp/cash/quickjs/QuickJs;",
         "create",
         "()Lapp/cash/quickjs/QuickJs;",
@@ -447,7 +396,7 @@ pub const EXTRA_NATIVES: &[NativeEntry] = &[
         "evaluate",
         "(Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;",
         true,
-        quickjs_evaluate,
+        js_engine_evaluate,
     ),
     // com.squareup.duktape.Duktape (legacy JS engine)
     entry!(

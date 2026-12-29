@@ -124,8 +124,10 @@ impl ArrayData {
 #[derive(Clone)]
 pub struct JsoupDocRef {
     pub doc: std::rc::Rc<dom_query::Document>,
-    /// Base URI (the response URL) used to resolve `abs:` attributes.
-    pub base: Option<String>,
+    /// The URI the document was parsed with (the response URL).
+    pub location: String,
+    /// What `abs:` attributes resolve against: the location or a `<base href>`.
+    pub base: String,
 }
 
 #[cfg(feature = "jsoup")]
@@ -140,7 +142,8 @@ impl JsoupDocRef {
     pub fn new(doc: dom_query::Document) -> Self {
         JsoupDocRef {
             doc: std::rc::Rc::new(doc),
-            base: None,
+            location: String::new(),
+            base: String::new(),
         }
     }
 }
@@ -153,8 +156,38 @@ pub enum JsonVal {
     Str(String),
     Int(i64),
     Double(f64),
+    /// A number whose text the other two would not reproduce, such as `1.50`.
+    Number(String),
     Bool(bool),
     Null,
+}
+
+impl JsonVal {
+    /// `Int` or `Double` for a `Number`; anything else unchanged.
+    pub(crate) fn plain_number(&self) -> std::borrow::Cow<'_, JsonVal> {
+        use std::borrow::Cow;
+        match self {
+            JsonVal::Number(text) => match text.parse::<i64>() {
+                Ok(i) => Cow::Owned(JsonVal::Int(i)),
+                Err(_) => Cow::Owned(JsonVal::Double(text.parse().unwrap_or(f64::NAN))),
+            },
+            other => Cow::Borrowed(other),
+        }
+    }
+
+    /// The value of a JSON number literal.
+    pub(crate) fn number(text: &str) -> Option<JsonVal> {
+        if let Ok(i) = text.parse::<i64>() {
+            if i.to_string() == text {
+                return Some(JsonVal::Int(i));
+            }
+        }
+        let d = text.parse::<f64>().ok()?;
+        if crate::vm::native::fmt_f64(d) == text {
+            return Some(JsonVal::Double(d));
+        }
+        Some(JsonVal::Number(text.to_string()))
+    }
 }
 
 /// kotlinx.serialization Json configuration captured from `Json { ... }`.
@@ -174,8 +207,7 @@ pub struct JsonConfig {
 impl Default for JsonConfig {
     fn default() -> Self {
         Self {
-            // Historically the VM skipped unknown keys; keep that unless a source sets it false.
-            ignore_unknown_keys: true,
+            ignore_unknown_keys: false,
             encode_defaults: false,
             explicit_nulls: true,
             lenient: false,
@@ -184,6 +216,17 @@ impl Default for JsonConfig {
             pretty_print: false,
             use_array_polymorphism: false,
             coerce_input_values: false,
+        }
+    }
+}
+
+impl JsonConfig {
+    /// The `Json` that Mihon hands out through Injekt.
+    pub(crate) fn app() -> Self {
+        Self {
+            ignore_unknown_keys: true,
+            explicit_nulls: false,
+            ..Self::default()
         }
     }
 }
@@ -215,6 +258,8 @@ pub enum PrimitiveSerializerKind {
     Long,
     Float,
     Double,
+    /// kotlin.time.Instant as ISO-8601 text.
+    Instant,
 }
 
 /// protobuf wire-format value (kotlinx-serialization-protobuf shim).
@@ -247,8 +292,93 @@ pub enum SeqSource {
     Seed { seed: JValue, next: JValue },
     /// `generateSequence(next)`: calls the Function0 until it returns null.
     Generator { next: JValue },
+    /// `sequence { }`: the suspending block, started anew by every iterator.
+    Block { block: JValue },
     /// An operator over another sequence object.
     Upstream { upstream: JValue, op: SeqOp },
+}
+
+/// wasm: the OkHttpClient settings that change what a call does.
+#[derive(Debug, Clone)]
+pub struct HttpClientConfig {
+    /// An `okhttp3.Cache`, or null.
+    pub cache: JValue,
+    /// Null for the app's own jar, which the host owns.
+    pub cookie_jar: JValue,
+    pub authenticator: JValue,
+    pub follow_redirects: bool,
+    pub follow_ssl_redirects: bool,
+}
+
+impl HttpClientConfig {
+    pub fn new(cache: JValue) -> Self {
+        HttpClientConfig {
+            cache,
+            cookie_jar: JValue::Null,
+            authenticator: JValue::Null,
+            follow_redirects: true,
+            follow_ssl_redirects: true,
+        }
+    }
+
+    fn refs(&self) -> [JValue; 3] {
+        [self.cache, self.cookie_jar, self.authenticator]
+    }
+}
+
+/// wasm: `Response.cacheResponse` and `Response.networkResponse`.
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseLinks {
+    pub cache: JValue,
+    pub network: JValue,
+}
+
+impl Default for ResponseLinks {
+    fn default() -> Self {
+        ResponseLinks {
+            cache: JValue::Null,
+            network: JValue::Null,
+        }
+    }
+}
+
+/// wasm: okhttp3.Cookie.
+#[derive(Debug, Clone)]
+pub struct CookieData {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    /// Epoch milliseconds; `None` for a session cookie.
+    pub expires_at: Option<i64>,
+}
+
+impl Default for CookieData {
+    fn default() -> Self {
+        CookieData {
+            name: String::new(),
+            value: String::new(),
+            domain: String::new(),
+            host_only: false,
+            path: "/".into(),
+            secure: false,
+            http_only: false,
+            expires_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ComparatorOp {
+    Natural,
+    Reverse,
+    IgnoreCase,
+    /// The second comparator breaks ties of the first.
+    Then(JValue, JValue),
+    Reversed(JValue),
 }
 
 /// Native (Rust-backed) objects. Objects of shim classes carry one of these
@@ -294,6 +424,16 @@ pub enum Native {
         selectors: Vec<JValue>,
         descending: bool,
     },
+    /// kotlinx.serialization.SealedClassSerializer. `discriminator` is the
+    /// base class's `@JsonClassDiscriminator`.
+    SealedSerializer {
+        name: String,
+        classes: Vec<JValue>,
+        serializers: Vec<JValue>,
+        discriminator: Option<String>,
+    },
+    /// Comparators built from other comparators or a fixed order.
+    ComparatorOp(ComparatorOp),
     /// java.util.concurrent.atomic.AtomicBoolean.
     AtomicBool(bool),
     /// java.util.concurrent.atomic.AtomicInteger.
@@ -329,6 +469,9 @@ pub enum Native {
     MapEntry {
         map: u32,
         idx: usize,
+        /// The entry when it was handed out: it outlives its place in the map.
+        key: JValue,
+        value: JValue,
     },
     /// java.util.regex.Pattern (source kept for `pattern()`/`toString()`).
     Pattern {
@@ -377,19 +520,27 @@ pub enum Native {
     OkHttpClient {
         interceptors: Vec<JValue>,
         network_interceptors: Vec<JValue>,
+        // wasm:
+        config: HttpClientConfig,
     },
     /// okhttp3.Call: request plus the originating client (chain execution).
     Call {
         request: JValue,
         client: JValue,
         canceled: bool,
+        // wasm: ignore the client's cache, as Mihon does for page images.
+        cacheless: bool,
     },
     /// okhttp3.Interceptor$Chain under execution.
     Chain {
+        /// Application interceptors, or the network ones when `network` is set.
         interceptors: Vec<JValue>,
         pos: usize,
         request: JValue,
         call: JValue,
+        // wasm: past the last application interceptor come redirects, cookies
+        // and the cache; past the last network interceptor comes the host.
+        network: bool,
     },
     /// okhttp3.Response$Builder for interceptor rewrites.
     ResponseBuilder {
@@ -399,6 +550,8 @@ pub enum Native {
         body: Option<JValue>,
         request: Option<JValue>,
         prior: Option<JValue>,
+        // wasm:
+        links: ResponseLinks,
     },
     /// java.security.MessageDigest: algorithm code + accumulated input.
     ///
@@ -645,6 +798,8 @@ pub enum Native {
         /// The lists `interceptors()`/`networkInterceptors()` handed out. They
         /// are live in OkHttp, so once handed out they replace the fields above.
         exposed: [JValue; 2],
+        // wasm:
+        config: HttpClientConfig,
     },
     /// wasm: eu.kanade.tachiyomi.network.interceptor.RateLimitInterceptor state.
     RateLimiter {
@@ -687,23 +842,16 @@ pub enum Native {
         body: Option<Vec<u8>>,
         request: JValue,
         prior: JValue,
+        // wasm:
+        links: ResponseLinks,
     },
-    /// okhttp3.CacheControl: parsed `Cache-Control` request header.
-    CacheControl {
-        max_age: i64,
-        no_cache: bool,
-        no_store: bool,
-        max_stale: i64,
-    },
-    /// okhttp3.CacheControl$Builder (chained `maxAge(...)` before `build()`).
-    CacheControlBuilder {
-        max_age: i64,
-        no_cache: bool,
-        no_store: bool,
-        max_stale: i64,
-    },
-    /// okhttp cache lifecycle state (disk cache itself is intentionally host-owned).
+    /// okhttp3.CacheControl and its Builder.
+    CacheControl(Box<crate::vm::native::http_cache::CacheControl>),
+    /// okhttp3.Cache: a name and a size limit; the entries are in
+    /// `Vm::http_cache`.
     Cache {
+        dir: String,
+        max_size: usize,
         closed: bool,
     },
     /// okhttp dispatcher configuration for synchronous host execution.
@@ -723,6 +871,14 @@ pub enum Native {
     },
     /// Lazy kotlin.sequences.Sequence (generateSequence / lazy operators).
     LazySequence(SeqSource),
+    /// kotlin.sequences.SequenceScope: what the block handed over last, and the
+    /// continuation that runs it further (null before the block has suspended).
+    SequenceScope {
+        value: JValue,
+        /// Iterator given to `yieldAll`.
+        nested: JValue,
+        continuation: JValue,
+    },
     /// wasm: kotlinx.coroutines CancellableContinuationImpl. `None` until
     /// resumed, so a `null` success value stays distinct from "not resumed".
     CancellableContinuation(Option<Result<JValue, JValue>>),
@@ -793,12 +949,14 @@ pub enum Native {
     Timeout {
         millis: i64,
     },
-    /// okhttp3.Cookie (name/value only; attributes and persistence are
-    /// handled by the host header resolver).
-    Cookie {
-        name: String,
-        value: String,
+    /// wasm: okhttp3.MultipartBody.Builder: the encoded parts so far.
+    MultipartBuilder {
+        boundary: String,
+        media_type: String,
+        data: Vec<u8>,
     },
+    /// okhttp3.Cookie and its Builder.
+    Cookie(Box<CookieData>),
     /// eu.kanade.tachiyomi.source.online.HttpSource: name from its ctor.
     HttpSource {
         name: String,
@@ -955,6 +1113,8 @@ pub enum Native {
         elements: Vec<(String, JsonVal)>,
         config: JsonConfig,
     },
+    /// kotlinx.serialization.protobuf encoder: the message so far.
+    ProtoEncoder(Vec<u8>),
     /// kotlinx.serialization.protobuf decoder over parsed wire fields.
     ProtoDecoder {
         /// All fields in wire order: (field number, value).
@@ -1044,6 +1204,8 @@ pub enum IterKind {
     List {
         list: u32,
         idx: usize,
+        /// The list's length when it was last looked at.
+        len: usize,
     },
     MapEntries {
         map: u32,
@@ -1144,9 +1306,20 @@ impl Native {
             Native::Array(ArrayData::Obj(v)) => push_all(v, out),
             Native::Base64(_) => {}
             Native::Comparator { selectors, .. } => push_all(selectors, out),
+            Native::SealedSerializer {
+                classes,
+                serializers,
+                ..
+            } => {
+                push_all(classes, out);
+                push_all(serializers, out);
+            }
+            Native::ComparatorOp(ComparatorOp::Then(a, b)) => push_all(&[*a, *b], out),
+            Native::ComparatorOp(ComparatorOp::Reversed(a)) => push(Some(a), out),
+            Native::ComparatorOp(_) => {}
             Native::KotlinxSemaphore { .. } => {}
             // ProtoDecoder holds no JValue references (only wire data).
-            Native::ProtoDecoder { .. } => {}
+            Native::ProtoDecoder { .. } | Native::ProtoEncoder(_) => {}
             Native::Throwable { cause, .. } => push(Some(cause), out),
             Native::ResultFailure(t) => push(Some(t), out),
             Native::Deferred {
@@ -1161,6 +1334,7 @@ impl Native {
                     push(Some(next), out);
                 }
                 SeqSource::Generator { next } => push(Some(next), out),
+                SeqSource::Block { block } => push(Some(block), out),
                 SeqSource::Upstream { upstream, op } => {
                     push(Some(upstream), out);
                     match op {
@@ -1174,6 +1348,11 @@ impl Native {
                     }
                 }
             },
+            Native::SequenceScope {
+                value,
+                nested,
+                continuation,
+            } => push_all(&[*value, *nested, *continuation], out),
             Native::CancellableContinuation(result) => {
                 push(result.as_ref().map(|(Ok(v) | Err(v))| v), out);
             }
@@ -1221,7 +1400,12 @@ impl Native {
                 #[cfg(feature = "jsoup")]
                 IterKind::Jsoup { .. } => {}
             },
-            Native::MapEntry { map, .. } => out.push(*map),
+            Native::MapEntry {
+                map, key, value, ..
+            } => {
+                out.push(*map);
+                push_all(&[*key, *value], out);
+            }
             Native::OkioOutputStream(buffer) => out.push(*buffer),
             Native::Lazy(v) => push(Some(v), out),
             Native::KotlinLazy { f, value, .. } => {
@@ -1253,17 +1437,21 @@ impl Native {
                 interceptors,
                 network_interceptors,
                 exposed,
+                config,
             } => {
                 push_all(interceptors, out);
                 push_all(network_interceptors, out);
                 push_all(exposed, out);
+                push_all(&config.refs(), out);
             }
             Native::OkHttpClient {
                 interceptors,
                 network_interceptors,
+                config,
             } => {
                 push_all(interceptors, out);
                 push_all(network_interceptors, out);
+                push_all(&config.refs(), out);
             }
             Native::Call {
                 request, client, ..
@@ -1281,9 +1469,18 @@ impl Native {
                 push(Some(request), out);
                 push(Some(call), out);
             }
-            Native::ResponseBuilder { body, request, .. } => {
+            Native::ResponseBuilder {
+                body,
+                request,
+                prior,
+                links,
+                ..
+            } => {
                 push(body.as_ref(), out);
                 push(request.as_ref(), out);
+                push(prior.as_ref(), out);
+                push(Some(&links.cache), out);
+                push(Some(&links.network), out);
             }
             Native::Request { body, tags, .. } => {
                 push(body.as_ref(), out);
@@ -1297,7 +1494,17 @@ impl Native {
                     push(Some(v), out);
                 }
             }
-            Native::Response { request, .. } => push(Some(request), out),
+            Native::Response {
+                request,
+                prior,
+                links,
+                ..
+            } => {
+                push(Some(request), out);
+                push(Some(prior), out);
+                push(Some(&links.cache), out);
+                push(Some(&links.network), out);
+            }
             // wasm: trace KeyPair public/private key references.
             Native::KeyPair { public, private } => {
                 push(Some(public), out);
@@ -1339,10 +1546,19 @@ impl Native {
             Native::NullableSerialDescriptor { inner } => push(Some(inner), out),
             Native::NullableSerializer { inner } => push(Some(inner), out),
             Native::EnumSerializer { values, .. } => push_all(values, out),
+            Native::SerialDescriptor {
+                owner,
+                element_annotations,
+                ..
+            } => {
+                push(Some(owner), out);
+                for annotations in element_annotations {
+                    push_all(annotations, out);
+                }
+            }
             Native::Json(_)
             | Native::JsonEncoder { .. }
             | Native::JsonEncoderWithConfig { .. }
-            | Native::SerialDescriptor { .. }
             | Native::JsonElementSerializer
             | Native::PrimitiveSerializer(_) => {}
             Native::JsonDecoder {
@@ -1485,7 +1701,8 @@ impl Native {
             | Native::HttpUrl(_)
             | Native::FormBody(_)
             | Native::Headers(_)
-            | Native::Cookie { .. }
+            | Native::Cookie(_)
+            | Native::MultipartBuilder { .. }
             | Native::Field { .. }
             | Native::AtomicBool(_)
             | Native::AtomicInt(_)
@@ -1507,8 +1724,7 @@ impl Native {
             | Native::Reader(_)
             | Native::ByteArrayOutputStream(_)
             | Native::ResourceBundle(_)
-            | Native::CacheControl { .. }
-            | Native::CacheControlBuilder { .. }
+            | Native::CacheControl(_)
             | Native::Cache { .. }
             | Native::Dispatcher { .. }
             | Native::URI(_)
@@ -1545,6 +1761,8 @@ impl Native {
 pub struct Arena {
     pub objects: Vec<JObject>,
     free: Vec<u32>,
+    /// Set by every write to an existing object, see [`Arena::drop_boxes`].
+    pub(crate) touched: bool,
 }
 
 impl Arena {
@@ -1570,12 +1788,43 @@ impl Arena {
         self.objects.get(id as usize)
     }
 
+    /// Frees what a comparator left behind, objects `start..`, so that sorting a
+    /// long list does not fill the memory: nothing is collected during a call.
+    /// Only boxed primitives are, and only if no object was written to since
+    /// `touched` was reset, as then nobody can refer to them.
+    pub(crate) fn drop_boxes(&mut self, start: usize) {
+        let is_box = |object: &JObject| {
+            matches!(
+                object.native,
+                Some(
+                    Native::IntBox(_)
+                        | Native::LongBox(_)
+                        | Native::FloatBox(_)
+                        | Native::DoubleBox(_)
+                        | Native::BoolBox(_)
+                        | Native::CharBox(_)
+                )
+            )
+        };
+        if !self.touched && self.free.is_empty() && self.objects[start..].iter().all(is_box) {
+            self.objects.truncate(start);
+        }
+    }
+
     pub fn get_mut(&mut self, id: u32) -> Option<&mut JObject> {
+        self.touched = true;
         self.objects.get_mut(id as usize)
+    }
+
+    pub(crate) fn forget_free(&mut self) {
+        self.free.clear();
     }
 
     /// Returns a slot to the free list for reuse by a later [`Arena::alloc`].
     pub(crate) fn reclaim(&mut self, id: u32) {
+        let object = &mut self.objects[id as usize];
+        object.fields = Vec::new();
+        object.native = None;
         self.free.push(id);
     }
 

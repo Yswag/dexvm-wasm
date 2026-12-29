@@ -26,14 +26,23 @@ pub(crate) fn tinit0(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+/// A constructor's `String` argument, which may be null.
+fn message_arg(vm: &mut Vm, message: JValue) -> Result<Option<String>, NatErr> {
+    if message.is_null_ref() {
+        Ok(None)
+    } else {
+        jstr(vm, message).map(Some)
+    }
+}
+
 pub(crate) fn tinit_str(vm: &mut Vm, args: &[JValue]) -> R {
-    let msg = jstr(vm, args[1])?;
+    let msg = message_arg(vm, args[1])?;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     match n {
         Native::Throwable { message, cause } => {
-            *message = Some(msg);
+            *message = msg;
             *cause = JValue::Null;
         }
         _ => return Err(npe(vm)),
@@ -42,14 +51,14 @@ pub(crate) fn tinit_str(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn tinit_str_cause(vm: &mut Vm, args: &[JValue]) -> R {
-    let msg = jstr(vm, args[1])?;
+    let msg = message_arg(vm, args[1])?;
     let cause = args[2];
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     match n {
         Native::Throwable { message, cause: c } => {
-            *message = Some(msg);
+            *message = msg;
             *c = cause;
         }
         _ => return Err(npe(vm)),
@@ -74,12 +83,17 @@ pub(crate) fn tinit_index(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn tinit_cause(vm: &mut Vm, args: &[JValue]) -> R {
     let cause = args[1];
+    let detail = if cause.is_null_ref() {
+        None
+    } else {
+        Some(to_string_of(vm, cause)?)
+    };
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
     match n {
         Native::Throwable { message, cause: c } => {
-            *message = None;
+            *message = detail;
             *c = cause;
         }
         _ => return Err(npe(vm)),
@@ -95,7 +109,7 @@ pub(crate) fn throwable_get_message(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn throwable_get_localized_message(vm: &mut Vm, args: &[JValue]) -> R {
-    throwable_get_message(vm, args)
+    inv_virt(vm, args[0], "getMessage", "()Ljava/lang/String;", &[])
 }
 
 pub(crate) fn throwable_get_cause(vm: &mut Vm, args: &[JValue]) -> R {
@@ -119,25 +133,20 @@ pub(crate) fn throwable_init_cause(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn throwable_to_string(vm: &mut Vm, args: &[JValue]) -> R {
-    let recv = args[0].as_obj();
-    let class = obj_class(vm, recv);
-    let desc = vm.str_of(vm.classes[class as usize].descriptor);
-    let name = simple_name_of(desc);
-    match throwable_message_of(vm, args[0]) {
-        Some(m) if !m.is_empty() => Ok(new_str(vm, &format!("{name}: {m}"))),
-        _ => Ok(new_str(vm, &name)),
+    let name = vm.class_desc_str(obj_class(vm, args[0].as_obj()));
+    // Virtual: Kotlin exceptions may override `message`.
+    let sig = "()Ljava/lang/String;";
+    let message = inv_virt(vm, args[0], "getLocalizedMessage", sig, &[])?;
+    if message.is_null_ref() {
+        return Ok(new_str(vm, &name));
     }
+    let message = jstr(vm, message)?;
+    Ok(new_str(vm, &format!("{name}: {message}")))
 }
 
 pub(crate) fn throwable_print_stack_trace(vm: &mut Vm, args: &[JValue]) -> R {
-    let recv = args[0].as_obj();
-    let class = obj_class(vm, recv);
-    let desc = vm.str_of(vm.classes[class as usize].descriptor);
-    let name = simple_name_of(desc);
-    match throwable_message_of(vm, args[0]) {
-        Some(m) if !m.is_empty() => vm.write_out(&format!("{name}: {m}\n")),
-        _ => vm.write_out(&format!("{name}\n")),
-    }
+    let text = to_string_of(vm, args[0])?;
+    vm.write_out(&format!("{text}\n"));
     Ok(JValue::Null)
 }
 

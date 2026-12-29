@@ -95,7 +95,10 @@ pub(crate) fn charset_for_name(vm: &mut Vm, args: &[JValue]) -> R {
     let name = jstr(vm, args[0])?;
     match normalize_charset(&name) {
         Some(n) => alloc(vm, "Ljava/nio/charset/Charset;", Native::Str(n)),
-        None => Err(iae(vm, format!("Unsupported charset: {name}"))),
+        None => {
+            let class = "Ljava/nio/charset/UnsupportedCharsetException;";
+            Err(NatErr::Throw(vm.throwable_of(class, name)))
+        }
     }
 }
 

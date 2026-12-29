@@ -38,6 +38,18 @@ fn spread_to_array(vm: &mut Vm, args: &[JValue]) -> R {
     }
     Ok(args[1])
 }
+/// Property references only know their name, for delegates that ask for it.
+fn property_reference_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let name = jstr(vm, args[2])?;
+    if let Some(object) = vm.arena.get_mut(args[0].as_obj()) {
+        object.native = Some(Native::Str(name));
+    }
+    Ok(JValue::Null)
+}
+fn property_reference_name(vm: &mut Vm, args: &[JValue]) -> R {
+    let name = jstr(vm, args[0])?;
+    Ok(new_str(vm, &name))
+}
 fn ctor_noop(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
@@ -170,26 +182,27 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         false,
         null_out
     ),
+    ne!("Lkotlin/reflect/KProperty;", "getName", "()Ljava/lang/String;", true, property_reference_name),
     ne!(
         "Lkotlin/jvm/internal/MutablePropertyReference1Impl;",
         "<init>",
         "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
         true,
-        ctor_noop
+        property_reference_init
     ),
     ne!(
         "Lkotlin/jvm/internal/PropertyReference1Impl;",
         "<init>",
         "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
         true,
-        ctor_noop
+        property_reference_init
     ),
     ne!(
         "Lkotlin/jvm/internal/PropertyReference0Impl;",
         "<init>",
         "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;I)V",
         true,
-        ctor_noop
+        property_reference_init
     ),
     ne!(
         "Lkotlin/jvm/internal/FunctionReferenceImpl;",
@@ -217,7 +230,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "<init>",
         "(ILkotlin/coroutines/Continuation;)V",
         true,
-        ctor_noop
+        suspend_lambda_init
     ),
     ne!(
         "Lkotlin/jvm/internal/Intrinsics;",

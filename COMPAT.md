@@ -21,6 +21,19 @@ Update this table on every release. "Passing" means
 | 2026-11-26 | v0.2.9 | 0.2.0 + patch | 1.6.1–1.6.72 | 25 fixtures (`test/fixtures/`, 22 ext-lib 1.6) | 25/25 open; real `FilterList` subclass mutation (`getFilterList()` + all 8 `FilterDef`/`FilterState` kinds, nested `Group`, `Sort.Selection`, `TriState.isExcluded == 2`), `PreferenceValue::StringSet` (`setPreference`/`exportPrefs`/`open.prefs`/`getStringSet`), `Regex.findAll` returning `Sequence<MatchResult>` (**`zh.comicabc` v1.6.2 `pages` live**), RFC 6265 cookie domain-match / port stripping / `Cookie` header merging; **`zh.manhuagui` v1.6.2 filtered `search` live**; 45/45 unit tests pass |
 | 2026-12-01 | v0.2.10 | 0.2.0 + patch | 1.6.1–1.6.72 | 26 fixtures (`test/fixtures/`, 23 ext-lib 1.6) | 26/26 open; WASI-safe in-memory VFS for `Context.getCacheDir()`/`File`/`createTempFile`/`Okio` (fixes `std::env::temp_dir()` wasm trap), `KeiSource` filter fetching (`fetchFilterData` + per-handle cache shared by `filters` and `search`, both R8-minified and direct APIs), `LinkedHashMapSerializer` `encodeToJsonElement`/`serialize`, `unwind()`/`MoveException` fix (preserves `regs[0]`), and idempotent per-screen `preferences` with non-null `kind` (`androidx.preference.PreferenceScreen`/`PreferenceCategory`); **`zh.baozimhorg` (GoDa) v1.6.39 `filters` + genre/keyword `search` live**; 50/50 unit tests pass |
 
+| 2026-12-29 | v0.2.22 | 0.2.0 + patch | keiyoushi 1.6.x `zh,all` (301 APKs) | Live census `census-v0.2.22.json`: 301 open, **0 gaps**, 296 suspicious ops (97 rows) each with a reviewed reason, 72 site rows, 132 ok rows; gap scanner 0 gaps (306 documented); parity 7/7 groups pass with 3 known differences (`known.json`: launch order, cancel, DES) |
+
+### v0.2.22 census reruns
+
+The first full v0.2.22 census had 5 rows below their v0.2.21 reach. Each was rerun
+three times on the same network:
+- `all.mangacrazy`: recovered to `image` in all 3 reruns (first-run `latest` was a site timeout).
+- `all.hentai20ink`: `popular`/`latest` admin-ajax timed out after 15 s in every rerun; curl times out the same way (site-side).
+- `zh.manhuagui`: `popular`/`latest` reset/timeout at the site in every rerun; curl times out identically; offline fixture tests and other sources are unaffected.
+- `zh.hanabimanga`: site image endpoint returns HTTP 429 on every pages call in every rerun (curl gets 429 too); earlier image success was before the site rate limit.
+- `zh.vomic`: API calls take 10-15 s (suspicious slow) and pages return 401/429 in every rerun; curl shows the same site behaviour.
+No VM exception or regression appeared in the reruns.
+
 Raw output: `test/results/all.log` (1.4 baseline); run `node test/run.mjs 1.6`
 for the current 1.6 gate.
 
@@ -34,6 +47,119 @@ for the current 1.6 gate.
 
 The remaining 1.6 failures are source/site-specific rather than VM-generation
 wide; the VM-level gaps found so far are listed under "VM/bridge fixes".
+
+## Not implemented
+
+What current `zh` and `all` extensions refer to and dexvm does not have. Running
+into one throws `NoClassDefFoundError`, `NoSuchMethodError`, `NoSuchFieldError`
+or `UnsupportedOperationException`, which the extension can catch, and logs a
+warning. `dev/scan-dexvm-gaps.py` reads the block below and reports whatever is
+missing beyond it.
+
+```gaps
+# ext-lib 1.7 members. Every extension carries them in library code that checks
+# the app's ext-lib version first; dexvm is an ext-lib 1.6 host.
+Leu/kanade/tachiyomi/source/model/Page;->getMusicKey
+Leu/kanade/tachiyomi/source/model/Page;->setMusicKey
+Leu/kanade/tachiyomi/source/model/SChapter$
+Leu/kanade/tachiyomi/source/model/SChapter;->
+Leu/kanade/tachiyomi/source/model/SManga$
+Leu/kanade/tachiyomi/source/model/SManga;->
+Leu/kanade/tachiyomi/source/model/SMangaUpdate;-><init>(Lkotlin/jvm/functions/
+
+# Windows, dialogs and views for a login or a challenge: there is no screen.
+Landroid/app/
+Landroid/view/
+Landroid/widget/
+Landroid/graphics/drawable/
+Landroid/content/res/
+Landroid/webkit/WebView;->setBackgroundColor
+Landroid/webkit/WebResourceResponse;->setData
+Ljava/lang/ref/WeakReference;
+Ljava/lang/System;->getProperties
+Ljava/util/Properties;
+Lkotlinx/coroutines/channels/Channel
+
+# androidx.webkit's bridge to Chromium's WebView internals.
+Landroid/webkit/ConsoleMessage$MessageLevel;->DEBUG
+Ljava/lang/Class;->getDeclaredMethod(
+Ljava/lang/reflect/Method;
+Ljava/lang/reflect/Proxy;
+# Read from WebView.getCurrentWebViewPackage(), which is null here.
+Landroid/content/pm/PackageInfo;->versionName
+
+# Text on images: there are no fonts. StaticLayout; Canvas.drawText is a documented no-op.
+Landroid/graphics/Canvas;->drawBitmap(Landroid/graphics/Bitmap;Landroid/graphics/Rect;Landroid/graphics/RectF;
+Landroid/graphics/Rect;->
+Landroid/text/
+
+# Tried after tachiyomi.decoder, which is there.
+Lca/mpreg/imagedecoder/
+Landroid/graphics/Bitmap;->copyPixelsFromBuffer
+Landroid/graphics/Bitmap;->getConfig
+
+@all.networkshare  # SMB, WebDAV and SFTP clients: need sockets
+@all.jellyfin      # self-hosted; reads archives with libarchive's native code
+@all.komga         # self-hosted; tag parser on java.nio.CharBuffer
+Landroid/media/    # all.luscious: a frame of a video as cover
+Lokio/Buffer;->writeShortLe  # all.luscious: the video's container
+Ljava/security/spec/MGF1ParameterSpec;  # all.dlsite: RSA-OAEP keys of bought works
+Ljavax/crypto/spec/
+Ljava/util/concurrent/locks/ReentrantReadWriteLock;->getWriteHoldCount  # all.mangafire: never held twice
+```
+### Silent no-ops and approximations
+
+These natives exist so sources run but do not perform the real operation. Each
+group is listed with its reason. Everything else in the native tables either does
+the work or throws a catchable exception (`UnsupportedOperationException` /
+`NoSuchMethodException` / linkage error).
+
+| Group | Methods | Why |
+|---|---|---|
+| `ui_noop` | TextView.addTextChangedListener, TextView.setHorizontallyScrolling, TextView.setError, TextView.setMovementMethod, EditText.selectAll, View.setEnabled, View.layout, View.measure, ViewGroup$LayoutParams.<init>, WebChromeClient.<init>, SslErrorHandler.proceed, ComponentName.<init>, ActivityManager$MemoryInfo.<init>, ActivityManager.getMemoryInfo, ImageDecoder.setAllocator, PdfRenderer.<init>, RuleBasedCollator.setCaseLevel, RuleBasedCollator.setDecomposition, RuleBasedCollator.setStrength, StaticLayout.<init>, View.setPadding, View.setLayoutParams, LinearLayout.setOrientation, Window.setSoftInputMode, Handler.<init>, WebView.setWebChromeClient, WebView.stopLoading, WebView.removeJavascriptInterface, WebView.setLayoutParams, WebView.setLayerType, WebView.onResume, WebView.resumeTimers, WebViewClient.<init>, WebViewClient.onPageStarted, WebViewClient.onPageFinished, WebViewClient.onReceivedError | UI widgets, dialogs and WebView callbacks: dexvm has no screen; the host drives preferences/dialogs separately. |
+| `crate::vm::native::android::prefs_set` | EditTextPreference.setOnPreferenceChangeListener, EditTextPreference.setOnBindEditTextListener, EditTextPreference.setDialogMessage, EditTextPreference.setDialogTitle, EditTextPreference.setText, EditTextPreference.setEnabled, ListPreference.setOnPreferenceChangeListener, MultiSelectListPreference.setOnPreferenceChangeListener, MultiSelectListPreference.setDialogTitle, CheckBoxPreference.setOnPreferenceChangeListener, Preference.setOnPreferenceChangeListener, SwitchPreferenceCompat.setSummaryOff, SwitchPreferenceCompat.setSummaryOn, SwitchPreferenceCompat.setOnPreferenceChangeListener, Preference.setDefaultValue, SwitchPreferenceCompat.setDefaultValue |  |
+| `okhttp_builder_self` | OkHttpClient$Builder.pingInterval-LRDsOJo, OkHttpClient$Builder.readTimeout-LRDsOJo, OkHttpClient$Builder.connectTimeout-LRDsOJo, OkHttpClient$Builder.writeTimeout-LRDsOJo, OkHttpClient$Builder.callTimeout-LRDsOJo, OkHttpClient$Builder.retryOnConnectionFailure, OkHttpClient$Builder.hostnameVerifier, OkHttpClient$Builder.sslSocketFactory, OkHttpClient$Builder.dns, OkHttpClient$Builder.dispatcher, OkHttpClient$Builder.protocols | Client timeouts, ping, retry, dispatcher, protocols, DNS and TLS hooks are ignored: every request is one synchronous host call with a fixed timeout and the host's TLS, so these builder options cannot change a source's result. |
+| `collections_identity` | Collections.unmodifiableCollection, Collections.unmodifiableList, Collections.unmodifiableSet, Collections.unmodifiableMap, Collections.synchronizedList, Collections.synchronizedSet, Collections.synchronizedMap | Unmodifiable/synchronized views are the underlying collection. The VM is single-threaded, so synchronization is unnecessary; callers that mutate a view would mutate the original (only read-only views are used by sources). |
+| `ui_null` | TextView.getError, View.findViewById, View.getParent, ConsoleMessage.messageLevel, WebView.getCurrentWebViewPackage, WebViewClient.shouldInterceptRequest | UI getters: no view tree exists. |
+| `ui_zero` | ConsoleMessage.lineNumber, StaticLayout.getLineCount, Layout.getHeight, PdfRenderer.getPageCount, PdfRenderer$Page.getWidth, PdfRenderer$Page.getHeight | UI/text getters: no layout or PDF page exists. |
+| `static_layout_builder_set` | StaticLayout$Builder.setLineSpacing, StaticLayout$Builder.setBreakStrategy, StaticLayout$Builder.setHyphenationFrequency, StaticLayout$Builder.setAlignment, StaticLayout$Builder.setIncludePad | Text layout is not rendered; the builder keeps its self-returning chain. |
+| `identity` | UInt.constructor-impl, ULong.constructor-impl, UByte.constructor-impl, UByte.unbox-impl, UByteArray.box-impl | Correct pass-through: unsigned inline boxes and no-op constructors. |
+| `boxing_identity` | Boxing.boxFloat, Boxing.boxChar, TypeIntrinsics.asMutableCollection, IntrinsicsKt.intercepted | Correct: primitive boxing helpers and intrinsics pass-through (`intercepted` has no debugger agent to intercept). |
+| `object_noop` | NoWhenBranchMatchedException.<init>, DefaultConstructorMarker.<init>, Lambda.<init>, DebugProbesKt.probeCoroutineSuspended | Correct: marker constructors and `DebugProbesKt.probeCoroutineSuspended` (no debug probes attached). |
+| `paint_set_antialias` | Paint.setTextScaleX, Paint.setStrokeJoin, Paint.setAntiAlias | Paint flags/scale for screen text; drawing keeps only color, size and geometry, so these are accepted and ignored. |
+| `observable_identity` | Observable.subscribeOn, Observable.observeOn, Observable.cache | `Observable`/`Single` `subscribeOn`, `observeOn` and `cache` are identity: there are no Rx threads and streams run eagerly on one thread. |
+| `object_wait_noop` | Object.wait, Object.notify, Object.notifyAll | `Object.wait/notify/notifyAll` do nothing: the VM is single-threaded and has no monitor wait sets. Timed waits used by sources go through Thread/Condition/latch shims. |
+| `json_transforming_identity` | JsonTransformingSerializer.transformDeserialize, JsonTransformingSerializer.transformSerialize | Kotlinx's base `JsonTransformingSerializer.transformDeserialize/transformSerialize` are identity; source subclasses override them in bytecode. |
+| `text_not_drawn` | Canvas.drawText, Layout.draw | No fonts: `Canvas.drawText` and `Layout.draw` log a warning and draw nothing; other drawing (rectangles, bitmaps, colors) still works, so pages are readable but lose text overlays. |
+| `single_identity` | Single.observeOn, Single.subscribeOn | `Single` scheduling operators are identity: streams run eagerly on one thread. |
+| `ui_empty_string` | ConsoleMessage.message, ConsoleMessage.sourceId | WebView console message fields: no console. |
+| `descriptor_false` | PluginGeneratedSerialDescriptor.isInline, SerialDescriptor.isInline | Correct for non-inline descriptors; inline class descriptors are separate objects. |
+| `ui_false` | Linkify.addLinks, WebViewClient.onRenderProcessGone | UI/WebView callbacks: nothing to intercept or link. |
+| `crate::vm::native::serialization::zstd_identity` | OkioZstd.zstdDecompress, OkioZstd.zstdCompress |  |
+| `crate::vm::native::android::prefs_set_enabled` | MultiSelectListPreference.setEnabled, SwitchPreferenceCompat.setEnabled |  |
+| `canvas_noop` | BitmapFactory$Options.<init>, PdfRenderer$Page.<init> | Constructors without host state (options/PDF page holders); object allocation is all that is needed. |
+| `cancellable_continuation_noop` | CancellableContinuationImpl.initCancellability, CancellableContinuationImpl.invokeOnCancellation | `CancellableContinuation.invokeOnCancellation` handlers are not called; cancellation removes pending jobs without resuming, which is listed as a known parity difference. |
+| `sys_identity_hash_code` | System.identityHashCode | Java identity hash code is stable for the object's lifetime; the arena id is the identity. |
+| `spannable_string_set_span` | SpannableString.setSpan | Text spans are only painted on screen; no fonts or screen. |
+| `kotlin_list_identity` | CollectionsKt.build | Correct: `CollectionsKt.build` returns the builder list. |
+| `paint_has_glyph` | Paint.hasGlyph | No font: every glyph counts as present so callers do not split strings differently than needed. |
+| `okio_identity` | Okio.buffer | Correct: `Okio.buffer` wraps the source/sink for the VM's buffered payload. |
+| `null_out` | SpillingKt.nullOutSpilledVariable | Correct: `nullOutSpilledVariable` returns its argument. |
+| `duration_get_zero` | Duration$Companion.getZERO-UwyO8pc | Correct: `Duration.ZERO` is zero. |
+| `ctor_noop` | FunctionReferenceImpl.<init> | Correct: reference constructor only records identity; used by non-capturing lambdas. |
+| `check_not_null_parameter` | Intrinsics.checkNotNullParameter | Correct: non-null assertion is a no-op (null checks happen at use sites). |
+| `alert_dialog_builder_noop_self` | AlertDialog$Builder.setCancelable | Cancelable flag has no dialog to affect. |
+| `paint_set_typeface` | Paint.setTypeface | No fonts; typeface choice cannot change drawing. |
+| `view_self` | View.getRootView | `getRootView()` returns the view itself; there is no parent tree. |
+
+Unsupported features that are not natives above, or where a stub only hides them:
+
+- Text drawing/fonts: `Canvas.drawText`, `Layout.draw`, `StaticLayout` breakdown, `SpannableString` spans, `Paint` metrics/typefaces — pages keep their images and geometric drawing; text overlays are absent.
+- `android.util.JsonReader` throws `UnsupportedOperationException` (the `JsonReader` entries above were removed).
+- Unicode block regex classes `\p{In...}` (e.g. `\p{InCombiningDiacriticalMarks}` used by all.komga preferences) are not supported by the VM regex engine; they throw a catchable `PatternSyntaxException`.
+- `WebView.addJavascriptInterface` / `webMessageBridge`: logs a warning and does not register (host WebView cannot call back); `showToUser` returns false.
+- `android.media.MediaMetadataRetriever` (video cover in all.luscious), libarchive native code (all.jellyfin), SMB/WebDAV/SFTP sockets (all.networkshare), `java.nio.CharBuffer` tag parser (all.komga), ext-lib 1.7 model members, RSA-OAEP keys (all.dlsite), `Rect.left/top/right/bottom` fields, non-English month names, `HashMap` insertion-order iteration, `Landroid/graphics/Canvas.drawBitmap(...RectF...)` — see the `gaps` block for the exact references.
+- `OkioZstd` compression is identity (see table); files written by dexvm are plain, not `zstd` frames.
 
 ## Corpus policy
 

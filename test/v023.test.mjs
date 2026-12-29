@@ -354,7 +354,8 @@ test('#1 & #2: manhuagui v1.6.2 details/chapters/mangaUpdate each make 1 HTTP re
       requests.push(req);
       return JSON.stringify({
         status: 200,
-        headers: [['content-type', 'text/html; charset=utf-8']],
+        // Every operation has to reach the host, so keep the HTTP cache out of it.
+        headers: [['content-type', 'text/html; charset=utf-8'], ['cache-control', 'no-store']],
         bodyBase64: Buffer.from(MANHUAGUI_DETAIL_HTML).toString('base64'),
         finalUrl: req.url,
       });
@@ -368,14 +369,14 @@ test('#1 & #2: manhuagui v1.6.2 details/chapters/mangaUpdate each make 1 HTTP re
   const sources = vm.call('sources', { handle });
   const sourceId = sources[0].id;
 
-  // details: exactly 1 HTTP request (with Cache-Control), 0 sleep calls (GlobalScope.launch dropped)
+  // details: exactly 1 HTTP request, 0 sleep calls (GlobalScope.launch dropped)
   requests.length = 0;
   const det = vm.call('details', { handle, sourceId, manga: { url: '/comic/123/' } });
   assert.equal(det.title, 'Test Comic');
   assert.equal(requests.length, 1, `details should make 1 HTTP request, got ${requests.length}: ${requests.map((r) => r.url)}`);
   assert.ok(
-    requests[0].headers.some(([k]) => k.toLowerCase() === 'cache-control'),
-    'request should come from fetchMangaUpdate (with Cache-Control)'
+    !requests[0].headers.some(([k]) => k.toLowerCase() === 'cache-control'),
+    "keiyoushi's BrowserHeaders drops its own default Cache-Control before the request goes out"
   );
   assert.equal(sleepCalls.length, 0, `GlobalScope.launch should not run delay() synchronously: ${JSON.stringify(sleepCalls)}`);
 

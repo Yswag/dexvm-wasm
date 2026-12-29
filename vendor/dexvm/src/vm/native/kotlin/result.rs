@@ -35,8 +35,29 @@ fn is_success_impl(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::ResultFailure(_))
     ))))
 }
-fn identity(_vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(args[0])
+fn result_box(vm: &mut Vm, args: &[JValue]) -> R {
+    alloc(vm, "Lkotlin/Result;", Native::Lazy(args[0]))
+}
+fn result_unbox(vm: &mut Vm, args: &[JValue]) -> R {
+    match payload(vm, args[0]) {
+        Some(Native::Lazy(value)) => Ok(*value),
+        _ => Err(npe(vm)),
+    }
+}
+fn result_text(vm: &mut Vm, value: JValue) -> R {
+    let (name, value) = match payload(vm, value) {
+        Some(Native::ResultFailure(error)) => ("Failure", *error),
+        _ => ("Success", value),
+    };
+    let text = to_string_of(vm, value)?;
+    Ok(new_str(vm, &format!("{name}({text})")))
+}
+fn result_to_string_impl(vm: &mut Vm, args: &[JValue]) -> R {
+    result_text(vm, args[0])
+}
+fn result_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = result_unbox(vm, args)?;
+    result_text(vm, value)
 }
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!(
@@ -86,13 +107,15 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "box-impl",
         "(Ljava/lang/Object;)Lkotlin/Result;",
         false,
-        identity
+        result_box
     ),
     ne!(
         "Lkotlin/Result;",
         "unbox-impl",
         "()Ljava/lang/Object;",
         true,
-        identity
+        result_unbox
     ),
+    ne!("Lkotlin/Result;", "toString", "()Ljava/lang/String;", true, result_to_string),
+    ne!("Lkotlin/Result;", "toString-impl", "(Ljava/lang/Object;)Ljava/lang/String;", false, result_to_string_impl),
 ];

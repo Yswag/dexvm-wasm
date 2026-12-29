@@ -122,7 +122,7 @@ for (const apk of [KOMIIC, MANHUAGUI, JISUMANHUA]) {
 
   test(`${apk}: a transport failure keeps the host's message`, async () => {
     const call = await openSource(apk, () => ({ error: 'connection refused' }));
-    assert.throws(() => call('popular', { page: 1 }), /HttpException.*network: connection refused/);
+    assert.throws(() => call('popular', { page: 1 }), /java\.io\.IOException: .*network: connection refused/);
   });
 }
 

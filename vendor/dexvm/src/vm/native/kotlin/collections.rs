@@ -58,7 +58,7 @@ pub(super) fn collections_to_list_iterable(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(super) fn collections_sorted(vm: &mut Vm, args: &[JValue]) -> R {
     let mut values = coll_elems(vm, args[0])?;
-    values.sort_by(|a, b| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    sort_natural(vm, &mut values)?;
     list_alloc(vm, values)
 }
 
@@ -82,7 +82,7 @@ pub(super) fn collections_drop(vm: &mut Vm, args: &[JValue]) -> R {
 pub(super) fn collections_plus_iterable(vm: &mut Vm, args: &[JValue]) -> R {
     let mut items = coll_elems(vm, args[0])?;
     items.extend(coll_elems(vm, args[1])?);
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let classes = items
             .iter()
             .map(|v| match v {
@@ -173,7 +173,7 @@ pub(super) fn collections_add_all(vm: &mut Vm, args: &[JValue]) -> R {
     if additions.is_empty() {
         return Ok(JValue::Int(0));
     }
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let classes = additions
             .iter()
             .map(|v| match v {
@@ -247,7 +247,7 @@ fn join_to_string_with_items(vm: &mut Vm, items: &[JValue], args: &[JValue]) -> 
         "...".to_string()
     };
     let transform = if has(5) { args[6] } else { JValue::Null };
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         eprintln!(
             "DEXTRACE join_to_string: n={} mask={} sep_null={} first={:?}",
             items.len(),
@@ -266,16 +266,7 @@ fn join_to_string_with_items(vm: &mut Vm, items: &[JValue], args: &[JValue]) -> 
             out.push_str(&separator);
         }
         let s = if transform.is_null_ref() {
-            match v {
-                // Kotlin renders null elements as "null" (appendElement).
-                JValue::Null => "null".to_string(),
-                JValue::Int(i) => i.to_string(),
-                JValue::Long(l) => l.to_string(),
-                JValue::Float(f) => f.to_string(),
-                // Boxed Char (from `List<Char>`) is not a CharSequence; fall
-                // back to `toString()` so `joinToString("")` builds text.
-                _ => charseq_of(vm, *v).or_else(|_| to_string_of(vm, *v))?,
-            }
+            to_string_of(vm, *v)?
         } else {
             let r = inv_virt(
                 vm,
@@ -284,11 +275,7 @@ fn join_to_string_with_items(vm: &mut Vm, items: &[JValue], args: &[JValue]) -> 
                 "(Ljava/lang/Object;)Ljava/lang/Object;",
                 &[*v],
             )?;
-            if r.is_null_ref() {
-                "null".to_string()
-            } else {
-                charseq_of(vm, r).or_else(|_| to_string_of(vm, r))?
-            }
+            to_string_of(vm, r)?
         };
         out.push_str(&s);
     }
@@ -359,20 +346,9 @@ pub(super) fn setskt_empty_set(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(super) fn collections_distinct(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut unique = Vec::new();
-    for value in coll_elems(vm, args[0])? {
-        let mut found = false;
-        for existing in &unique {
-            if java_equals(vm, *existing, value)? {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            unique.push(value);
-        }
-    }
-    list_alloc(vm, unique)
+    let values = coll_elems(vm, args[0])?;
+    let values = unique(vm, values)?;
+    list_alloc(vm, values)
 }
 
 pub(super) fn collections_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
@@ -384,42 +360,14 @@ pub(super) fn collections_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(super) fn collections_sorted_with(vm: &mut Vm, args: &[JValue]) -> R {
     let mut values = coll_elems(vm, args[0])?;
-    let comparator = args[1];
-    for idx in 1..values.len() {
-        let mut pos = idx;
-        while pos > 0 {
-            let result = inv_virt(
-                vm,
-                comparator,
-                "compare",
-                "(Ljava/lang/Object;Ljava/lang/Object;)I",
-                &[values[pos - 1], values[pos]],
-            )?;
-            if int_of(vm, result) <= 0 {
-                break;
-            }
-            values.swap(pos - 1, pos);
-            pos -= 1;
-        }
-    }
+    sort_with(vm, &mut values, args[1])?;
     list_alloc(vm, values)
 }
 
 pub(super) fn setskt_set_of(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut unique = Vec::new();
-    for value in coll_elems(vm, args[0])? {
-        let mut exists = false;
-        for existing in &unique {
-            if java_equals(vm, *existing, value)? {
-                exists = true;
-                break;
-            }
-        }
-        if !exists {
-            unique.push(value);
-        }
-    }
-    set_alloc(vm, unique)
+    let values = coll_elems(vm, args[0])?;
+    let values = unique(vm, values)?;
+    set_alloc(vm, values)
 }
 
 pub(super) fn collections_list_of_not_null(vm: &mut Vm, args: &[JValue]) -> R {
@@ -428,7 +376,7 @@ pub(super) fn collections_list_of_not_null(vm: &mut Vm, args: &[JValue]) -> R {
     } else {
         vec![args[0]]
     };
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let classes = values
             .iter()
             .map(|v| match v {
@@ -556,35 +504,9 @@ pub(super) fn collections_random_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(items[index as usize])
 }
 
-/// `CollectionsKt.sortWith(List, Comparator)` — in-place insertion sort.
+/// `CollectionsKt.sortWith(List, Comparator)`.
 pub(super) fn collections_sort_with_mut(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut values = match payload(vm, args[0]) {
-        Some(Native::List(items)) => items.clone(),
-        _ => return Err(iae(vm, "not a mutable list")),
-    };
-    let comparator = args[1];
-    for idx in 1..values.len() {
-        let mut pos = idx;
-        while pos > 0 {
-            let result = inv_virt(
-                vm,
-                comparator,
-                "compare",
-                "(Ljava/lang/Object;Ljava/lang/Object;)I",
-                &[values[pos - 1], values[pos]],
-            )?;
-            if int_of(vm, result) <= 0 {
-                break;
-            }
-            values.swap(pos - 1, pos);
-            pos -= 1;
-        }
-    }
-    let Some(Native::List(dst)) = payload_mut(vm, args[0]) else {
-        return Err(iae(vm, "not a mutable list"));
-    };
-    *dst = values;
-    Ok(JValue::Null)
+    list_sort_cmp(vm, args)
 }
 
 pub(super) fn collections_drop_last(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1016,7 +938,7 @@ pub(super) fn collections_with_index(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(super) fn collections_sorted_descending(vm: &mut Vm, args: &[JValue]) -> R {
     let mut values = coll_elems(vm, args[0])?;
-    values.sort_by(|a, b| java_cmp(vm, *b, *a).unwrap_or(Ordering::Equal));
+    sort_descending(vm, &mut values)?;
     list_alloc(vm, values)
 }
 
@@ -1499,75 +1421,46 @@ pub(super) fn mapskt_get_value(vm: &mut Vm, args: &[JValue]) -> R {
             "Key is missing in the map.",
         )));
     }
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
+    let entries = map_pairs(vm, args[0])?;
     for (key, value) in entries {
         if java_equals(vm, key, args[1])? {
             return Ok(value);
         }
     }
+    let default = vm
+        .instance_field(args[0].as_obj(), "default")
+        .filter(|default| !default.is_null_ref());
+    if let Some(default) = default {
+        let sig = "(Ljava/lang/Object;)Ljava/lang/Object;";
+        return inv_virt(vm, default, "invoke", sig, &[args[1]]);
+    }
+    let key = to_string_of(vm, args[1])?;
     Err(NatErr::Throw(vm.throwable_of(
         "Ljava/util/NoSuchElementException;",
-        "Key is missing in the map.",
+        format!("Key {key} is missing in the map."),
     )))
 }
 
-/// `MapsKt.plus(Map, Map)` — merged map.
 pub(super) fn mapskt_plus_maps(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    let extra = match payload(vm, args[1]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    for (key, value) in extra {
-        let mut replaced = false;
-        for (k, v) in entries.iter_mut() {
-            if java_equals(vm, *k, key)? {
-                *v = value;
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
-            entries.push((key, value));
-        }
-    }
-    alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))
+    let entries = map_entries_of(vm, args[0])?;
+    let sum = alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))?;
+    map_put_all(vm, &[sum, args[1]])?;
+    Ok(sum)
 }
 
 pub(super) fn mapskt_plus_pair(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
+    let entries = map_entries_of(vm, args[0])?;
+    let Some(Native::Pair(key, value)) = payload(vm, args[1]) else {
+        return Err(npe(vm));
     };
-    let (key, value) = match payload(vm, args[1]) {
-        Some(Native::Pair(key, value)) => (*key, *value),
-        _ => return Err(iae(vm, "plus element is not a Pair")),
-    };
-    let mut replaced = false;
-    for (k, v) in entries.iter_mut() {
-        if java_equals(vm, *k, key)? {
-            *v = value;
-            replaced = true;
-            break;
-        }
-    }
-    if !replaced {
-        entries.push((key, value));
-    }
-    alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))
+    let (key, value) = (*key, *value);
+    let sum = alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))?;
+    map_put(vm, &[sum, key, value])?;
+    Ok(sum)
 }
 
 pub(super) fn mapskt_to_mutable_map(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
+    let entries = map_entries_of(vm, args[0])?;
     alloc(vm, "Ljava/util/LinkedHashMap;", Native::Map(entries))
 }
 
@@ -1595,7 +1488,7 @@ pub(super) fn mapskt_map_of_single(vm: &mut Vm, args: &[JValue]) -> R {
 fn collections_to_sorted_set(vm: &mut Vm, args: &[JValue]) -> R {
     let set = setskt_to_set(vm, args)?;
     let mut items = coll_elems(vm, set)?;
-    items.sort_by(|a, b| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    sort_natural(vm, &mut items)?;
     if let Some(Native::Set(dst)) = payload_mut(vm, set) {
         *dst = items;
     }
@@ -1608,7 +1501,7 @@ fn mapskt_to_sorted_map(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::Map(entries)) => entries.clone(),
         _ => return Err(npe(vm)),
     };
-    entries.sort_by(|(a, _), (b, _)| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    sort_entries(vm, &mut entries)?;
     alloc(vm, "Ljava/util/TreeMap;", Native::Map(entries))
 }
 
@@ -1621,7 +1514,7 @@ pub(super) fn mapskt_sorted_map_of(vm: &mut Vm, args: &[JValue]) -> R {
             _ => return Err(iae(vm, "mapOf element is not a Pair")),
         }
     }
-    entries.sort_by(|(a, _), (b, _)| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    sort_entries(vm, &mut entries)?;
     alloc(vm, "Ljava/util/TreeMap;", Native::Map(entries))
 }
 
@@ -1757,7 +1650,178 @@ pub(super) fn arraydeque_last_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(items.last().copied().unwrap_or(JValue::Null))
 }
 
+/// The elements of any array, primitives as raw values.
+fn array_items(vm: &mut Vm, array: JValue) -> Result<Vec<JValue>, NatErr> {
+    Ok(match payload(vm, array) {
+        Some(Native::Array(ArrayData::Obj(v))) => v.clone(),
+        Some(Native::Array(ArrayData::Int(v))) => v.iter().map(|x| JValue::Int(*x)).collect(),
+        Some(Native::Array(ArrayData::Byte(v))) => {
+            v.iter().map(|x| JValue::Int(i32::from(*x))).collect()
+        }
+        _ => return Err(npe(vm)),
+    })
+}
+
+fn arrays_index_of(vm: &mut Vm, args: &[JValue]) -> R {
+    for (index, item) in array_items(vm, args[0])?.into_iter().enumerate() {
+        if java_equals(vm, item, args[1])? {
+            return Ok(JValue::Int(index as i32));
+        }
+    }
+    Ok(JValue::Int(-1))
+}
+
+fn arrays_last_index(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Int(array_items(vm, args[0])?.len() as i32 - 1))
+}
+
+fn arrays_indices(vm: &mut Vm, args: &[JValue]) -> R {
+    let last = array_items(vm, args[0])?.len() as i32 - 1;
+    alloc(vm, "Lkotlin/ranges/IntRange;", Native::IntRange(0, last))
+}
+
+fn arrays_last(vm: &mut Vm, args: &[JValue]) -> R {
+    let last = array_items(vm, args[0])?.pop();
+    last.ok_or_else(|| {
+        NatErr::Throw(vm.throwable_of("Ljava/util/NoSuchElementException;", "Array is empty."))
+    })
+}
+
+fn arrays_require_no_nulls(vm: &mut Vm, args: &[JValue]) -> R {
+    if array_items(vm, args[0])?.iter().any(|item| item.is_null_ref()) {
+        return Err(iae(vm, "null element found in array."));
+    }
+    Ok(args[0])
+}
+
+/// The first element that no other one beats: the least, or with
+/// `Ordering::Less` the greatest.
+fn best_with(
+    vm: &mut Vm,
+    items: Vec<JValue>,
+    comparator: JValue,
+    replace_when: Ordering,
+) -> Result<Option<JValue>, NatErr> {
+    let mut best: Option<JValue> = None;
+    for item in items {
+        best = match best {
+            Some(b) if compare_with(vm, comparator, b, item)? != replace_when => Some(b),
+            _ => Some(item),
+        };
+    }
+    Ok(best)
+}
+
+fn collections_min_with_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    Ok(best_with(vm, items, args[1], Ordering::Greater)?.unwrap_or(JValue::Null))
+}
+
+fn collections_max_with_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    Ok(best_with(vm, items, args[1], Ordering::Less)?.unwrap_or(JValue::Null))
+}
+
+fn collections_min_with_or_throw(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    best_with(vm, items, args[1], Ordering::Greater)?.ok_or_else(|| no_such_elem(vm))
+}
+
+fn collections_max_or_throw(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    best_with(vm, items, JValue::Null, Ordering::Less)?.ok_or_else(|| no_such_elem(vm))
+}
+
+fn collections_average_of_int(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    let sum: f64 = items.iter().map(|item| double_of(vm, *item)).sum();
+    // 0.0 / 0 is NaN, which is what an empty average is.
+    Ok(JValue::Double(sum / items.len() as f64))
+}
+
+fn collections_sum_of_long(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    let sum = items
+        .iter()
+        .fold(0i64, |sum, item| sum.wrapping_add(long_of(vm, *item)));
+    Ok(JValue::Long(sum))
+}
+
+fn collections_zip_with_next(vm: &mut Vm, args: &[JValue]) -> R {
+    let items = coll_elems(vm, args[0])?;
+    let mut pairs = Vec::with_capacity(items.len());
+    for pair in items.windows(2) {
+        pairs.push(alloc(vm, "Lkotlin/Pair;", Native::Pair(pair[0], pair[1]))?);
+    }
+    list_alloc(vm, pairs)
+}
+
+fn collections_add_all_sequence(vm: &mut Vm, args: &[JValue]) -> R {
+    let list = super::sequences::sequence_to_list(vm, &args[1..])?;
+    let sig = "(Ljava/util/Collection;)Z";
+    inv_virt(vm, args[0], "addAll", sig, &[list])
+}
+
+fn collections_chunked_transform(vm: &mut Vm, args: &[JValue]) -> R {
+    let chunks = collections_chunked(vm, &args[..2])?;
+    let mut out = Vec::new();
+    for chunk in coll_elems(vm, chunks)? {
+        let sig = "(Ljava/lang/Object;)Ljava/lang/Object;";
+        out.push(inv_virt(vm, args[2], "invoke", sig, &[chunk])?);
+    }
+    list_alloc(vm, out)
+}
+
+/// `Map.putAll(Iterable<Pair>)`.
+fn mapskt_put_all_pairs(vm: &mut Vm, args: &[JValue]) -> R {
+    for pair in coll_elems(vm, args[1])? {
+        let Some(Native::Pair(key, value)) = payload(vm, pair) else {
+            return Err(npe(vm));
+        };
+        let (key, value) = (*key, *value);
+        let sig = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+        inv_virt(vm, args[0], "put", sig, &[key, value])?;
+    }
+    Ok(JValue::Null)
+}
+
+fn mapskt_with_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let entries = map_pairs(vm, args[0])?;
+    let map = alloc(
+        vm,
+        "Lkotlin/collections/MapWithDefaultImpl;",
+        Native::Map(entries),
+    )?;
+    vm.instance_field_set(map.as_obj(), "default", args[1]);
+    Ok(map)
+}
+
+fn mapskt_as_sequence(vm: &mut Vm, args: &[JValue]) -> R {
+    let entries = inv_virt(vm, args[0], "entrySet", "()Ljava/util/Set;", &[])?;
+    sequence_as_sequence(vm, &[entries])
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/collections/ArraysKt;", "requireNoNulls", "([Ljava/lang/Object;)[Ljava/lang/Object;", false, arrays_require_no_nulls),
+    ne!("Lkotlin/collections/ArraysKt;", "indexOf", "([Ljava/lang/Object;Ljava/lang/Object;)I", false, arrays_index_of),
+    ne!("Lkotlin/collections/ArraysKt;", "sortedWith", "([Ljava/lang/Object;Ljava/util/Comparator;)Ljava/util/List;", false, collections_sorted_with),
+    ne!("Lkotlin/collections/ArraysKt;", "getLastIndex", "([B)I", false, arrays_last_index),
+    ne!("Lkotlin/collections/ArraysKt;", "last", "([I)I", false, arrays_last),
+    ne!("Lkotlin/collections/ArraysKt;", "getIndices", "([Ljava/lang/Object;)Lkotlin/ranges/IntRange;", false, arrays_indices),
+    ne!("Lkotlin/collections/ArraysKt;", "getIndices", "([I)Lkotlin/ranges/IntRange;", false, arrays_indices),
+    ne!("Lkotlin/collections/CollectionsKt;", "minWithOrNull", "(Ljava/lang/Iterable;Ljava/util/Comparator;)Ljava/lang/Object;", false, collections_min_with_or_null),
+    ne!("Lkotlin/collections/CollectionsKt;", "maxWithOrNull", "(Ljava/lang/Iterable;Ljava/util/Comparator;)Ljava/lang/Object;", false, collections_max_with_or_null),
+    ne!("Lkotlin/collections/CollectionsKt;", "minWithOrThrow", "(Ljava/lang/Iterable;Ljava/util/Comparator;)Ljava/lang/Object;", false, collections_min_with_or_throw),
+    ne!("Lkotlin/collections/CollectionsKt;", "maxOrThrow", "(Ljava/lang/Iterable;)Ljava/lang/Comparable;", false, collections_max_or_throw),
+    ne!("Lkotlin/collections/CollectionsKt;", "last", "(Ljava/lang/Iterable;)Ljava/lang/Object;", false, collections_last),
+    ne!("Lkotlin/collections/CollectionsKt;", "averageOfInt", "(Ljava/lang/Iterable;)D", false, collections_average_of_int),
+    ne!("Lkotlin/collections/CollectionsKt;", "sumOfLong", "(Ljava/lang/Iterable;)J", false, collections_sum_of_long),
+    ne!("Lkotlin/collections/CollectionsKt;", "zipWithNext", "(Ljava/lang/Iterable;)Ljava/util/List;", false, collections_zip_with_next),
+    ne!("Lkotlin/collections/CollectionsKt;", "addAll", "(Ljava/util/Collection;Lkotlin/sequences/Sequence;)Z", false, collections_add_all_sequence),
+    ne!("Lkotlin/collections/CollectionsKt;", "chunked", "(Ljava/lang/Iterable;ILkotlin/jvm/functions/Function1;)Ljava/util/List;", false, collections_chunked_transform),
+    ne!("Lkotlin/collections/MapsKt;", "putAll", "(Ljava/util/Map;Ljava/lang/Iterable;)V", false, mapskt_put_all_pairs),
+    ne!("Lkotlin/collections/MapsKt;", "withDefault", "(Ljava/util/Map;Lkotlin/jvm/functions/Function1;)Ljava/util/Map;", false, mapskt_with_default),
+    ne!("Lkotlin/collections/MapsKt;", "asSequence", "(Ljava/util/Map;)Lkotlin/sequences/Sequence;", false, mapskt_as_sequence),
     ne!("Lkotlin/collections/CollectionsKt;", "removeAll", "(Ljava/lang/Iterable;Lkotlin/jvm/functions/Function1;)Z", false, collections_remove_all_matching),
     ne!("Lkotlin/collections/CollectionsKt;", "minus", "(Ljava/lang/Iterable;Ljava/lang/Iterable;)Ljava/util/List;", false, collections_minus_iterable),
     ne!("Lkotlin/collections/CollectionsKt;", "minus", "(Ljava/lang/Iterable;Ljava/lang/Object;)Ljava/util/List;", false, collections_minus_elem),

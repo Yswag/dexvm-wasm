@@ -4,6 +4,24 @@ use crate::vm::native::*;
 fn identity(_vm: &mut Vm, args: &[JValue]) -> R {
     Ok(args[0])
 }
+fn uint_box(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = int_of(vm, args[0]);
+    alloc(vm, "Lkotlin/UInt;", Native::IntBox(value))
+}
+fn uint_unbox(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Int(int_of(vm, args[0])))
+}
+fn uint_equals(vm: &mut Vm, args: &[JValue]) -> R {
+    let equal = matches!(
+        (payload(vm, args[0]), payload(vm, args[1])),
+        (Some(Native::IntBox(a)), Some(Native::IntBox(b))) if a == b
+    );
+    Ok(JValue::Int(i32::from(equal)))
+}
+fn uint_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
+    let [a, b] = [0, 1].map(|i| int_of(vm, args[i]) as u32);
+    Ok(JValue::Int(a.cmp(&b) as i32))
+}
 fn uint_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     let v = int_of(vm, args[0]) as u32;
     Ok(new_str(vm, &v.to_string()))
@@ -59,9 +77,13 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "box-impl",
         "(I)Lkotlin/UInt;",
         false,
-        identity
+        uint_box
     ),
-    ne!("Lkotlin/UInt;", "unbox-impl", "()I", true, identity),
+    ne!("Lkotlin/UInt;", "unbox-impl", "()I", true, uint_unbox),
+    ne!("Lkotlin/UInt;", "compareTo", "(Ljava/lang/Object;)I", true, uint_compare_to),
+    ne!("Lkotlin/UInt;", "toString", "()Ljava/lang/String;", true, uint_to_string),
+    ne!("Lkotlin/UInt;", "hashCode", "()I", true, uint_hash_code),
+    ne!("Lkotlin/UInt;", "equals", "(Ljava/lang/Object;)Z", true, uint_equals),
     ne!(
         "Lkotlin/UInt;",
         "toString-impl",

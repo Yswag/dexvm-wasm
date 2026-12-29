@@ -15,7 +15,7 @@ pub(crate) use ::fancy_regex::Regex;
 pub(crate) use crate::dex::insn::InvokeKind;
 pub(crate) use crate::vm::error::JvmError;
 pub(crate) use crate::vm::object::{
-    ArrayData, ClassOrPrim, HexFormatState, IterKind, MatcherState, Native,
+    ArrayData, ClassOrPrim, ComparatorOp, HexFormatState, IterKind, MatcherState, Native,
 };
 #[cfg(feature = "tachiyomi")]
 pub(crate) use crate::vm::object::{JsonVal, PrimitiveSerializerKind};
@@ -88,10 +88,12 @@ pub const THROWABLE_CTORS: &[NativeEntry] = throwable_ctors_table![
     "Ljava/lang/NegativeArraySizeException;",
     "Ljava/util/NoSuchElementException;",
     "Ljava/lang/NoSuchMethodError;",
+    "Ljava/lang/NoSuchFieldError;",
     "Ljava/lang/NoClassDefFoundError;",
     "Ljava/lang/ClassNotFoundException;",
     "Ljava/io/IOException;",
     "Ljava/net/MalformedURLException;",
+    "Ljava/net/URISyntaxException;",
     "Ljava/lang/InterruptedException;",
     "Ljava/lang/SecurityException;",
     "Lorg/json/JSONException;",
@@ -101,6 +103,7 @@ pub const THROWABLE_CTORS: &[NativeEntry] = throwable_ctors_table![
 pub(crate) mod android;
 #[cfg(feature = "android")]
 mod androidx;
+pub mod http_cache;
 mod injekt;
 mod java;
 mod json;
@@ -139,28 +142,12 @@ pub(crate) use self::{java::*, kotlin::*};
 
 #[cfg(any(feature = "okhttp", feature = "tachiyomi"))]
 #[cfg_attr(not(feature = "tachiyomi"), allow(dead_code))]
-pub(crate) fn form_body_to_string(vm: &mut Vm, body: &Option<JValue>) -> Option<String> {
-    let Some(JValue::Obj(id)) = body.as_ref() else {
-        return None;
-    };
-    let o = vm.arena.get(*id)?;
-    match o.native.as_ref()? {
-        Native::FormBody(fields) => Some(
-            fields
-                .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}={}",
-                        okhttp::form_encode_component(k),
-                        okhttp::form_encode_component(v)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("&"),
-        ),
-        Native::Str(s) => Some(s.clone()),
-        Native::RespBody { bytes, .. } => Some(String::from_utf8_lossy(bytes).into_owned()),
-        Native::RequestBody { data, .. } => Some(String::from_utf8_lossy(data).into_owned()),
+pub(crate) fn request_body_bytes(vm: &Vm, body: &Option<JValue>) -> Option<Vec<u8>> {
+    match payload(vm, (*body)?)? {
+        Native::FormBody(fields) => Some(okhttp::form_encode(fields).into_bytes()),
+        Native::Str(s) => Some(s.clone().into_bytes()),
+        Native::RespBody { bytes, .. } => Some(bytes.clone()),
+        Native::RequestBody { data, .. } => Some(data.clone()),
         _ => None,
     }
 }
@@ -413,6 +400,10 @@ pub(crate) fn native_tables() -> Vec<&'static [NativeEntry]> {
     out.push(injekt::INJEKT_TABLE);
     #[cfg(feature = "okhttp")]
     out.push(okhttp::OKHTTP_TABLE);
+    out.push(okhttp::CACHE_CONTROL_TABLE);
+    out.push(okhttp::CALL_TABLE);
+    out.push(okhttp::COOKIE_TABLE);
+    out.push(okhttp::MULTIPART_TABLE);
     #[cfg(feature = "okhttp")]
     out.push(okio::OKIO_TABLE);
     #[cfg(feature = "jsoup")]
@@ -465,7 +456,7 @@ pub(crate) fn check_native_permission(
 }
 
 pub(crate) fn npe(vm: &mut Vm) -> NatErr {
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         eprintln!("NPE@native");
     }
     NatErr::Throw(vm.err_npe())
@@ -689,12 +680,7 @@ pub(crate) fn default_native_for(vm: &mut Vm, id: u32) -> Option<Native> {
                 }))
             }
             "Lokhttp3/FormBody$Builder;" => Some(Native::FormBody(Vec::new())),
-            "Lokhttp3/CacheControl$Builder;" => Some(Native::CacheControlBuilder {
-                max_age: 0,
-                no_cache: false,
-                no_store: false,
-                max_stale: 0,
-            }),
+            "Lokhttp3/CacheControl$Builder;" => Some(Native::CacheControl(Default::default())),
             "Lokhttp3/Request$Builder;" => Some(Native::RequestBuilder {
                 url: String::new(),
                 method: String::new(),
@@ -758,7 +744,12 @@ pub(crate) fn default_native_for(vm: &mut Vm, id: u32) -> Option<Native> {
                 started: false,
                 runnable: JValue::Null,
             }),
-            "Ljava/util/Map$Entry;" => Some(Native::MapEntry { map: 0, idx: 0 }),
+            "Ljava/util/Map$Entry;" => Some(Native::MapEntry {
+                map: 0,
+                idx: 0,
+                key: JValue::Null,
+                value: JValue::Null,
+            }),
             "Ljava/util/concurrent/locks/ReentrantLock;" => {
                 Some(Native::ReentrantLock { locked: false })
             }
@@ -851,12 +842,15 @@ pub(crate) fn peek_str(vm: &Vm, v: JValue) -> Option<&str> {
 
 /// String or StringBuilder payload (CharSequence positions).
 pub(crate) fn charseq_of(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
-    let Some(n) = payload(vm, v) else {
+    if v.is_null_ref() {
         return Err(npe(vm));
+    }
+    let Some(n) = payload(vm, v) else {
+        return to_string_of(vm, v);
     };
     match n {
         Native::Str(s) | Native::StringBuilder(s) => Ok(s.clone()),
-        _ => Err(npe(vm)),
+        _ => to_string_of(vm, v),
     }
 }
 
@@ -1005,41 +999,54 @@ pub(crate) fn bool_of(vm: &Vm, v: JValue) -> bool {
     }
 }
 
-/// Java-style string rendering (Float.toString / Double.toString rules).
+/// `Float.toString`.
 pub(crate) fn fmt_f32(v: f32) -> String {
-    if v.is_nan() {
-        return "NaN".to_string();
-    }
-    if v.is_infinite() {
-        return if v.is_sign_positive() {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        };
-    }
-    let mut s = v.to_string();
-    if !s.contains(['.', 'e', 'E']) {
-        s.push_str(".0");
-    }
-    s
+    fmt_float(f64::from(v), format!("{v:e}"))
 }
 
+/// `Double.toString`.
 pub(crate) fn fmt_f64(v: f64) -> String {
+    fmt_float(v, format!("{v:e}"))
+}
+
+/// Lays out the shortest digits, given as `d.ddde±n`, the way Java does:
+/// plainly from 10^-3 up to 10^7, otherwise in scientific notation.
+fn fmt_float(v: f64, scientific: String) -> String {
     if v.is_nan() {
         return "NaN".to_string();
     }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
     if v.is_infinite() {
-        return if v.is_sign_positive() {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        };
+        return format!("{sign}Infinity");
     }
-    let mut s = v.to_string();
-    if !s.contains(['.', 'e', 'E']) {
-        s.push_str(".0");
+    if v == 0.0 {
+        return format!("{sign}0.0");
     }
-    s
+    let scientific = match scientific.trim_start_matches('-') {
+        // The smallest values have two digits in Java.
+        "1e-45" => "1.4e-45",
+        "5e-324" => "4.9e-324",
+        other => other,
+    };
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let digits = mantissa.replace('.', "");
+    let (whole, fraction) = if !(-3..7).contains(&exponent) {
+        (digits[..1].to_string(), digits[1..].to_string())
+    } else if exponent < 0 {
+        let zeros = "0".repeat((-exponent - 1) as usize);
+        ("0".to_string(), format!("{zeros}{digits}"))
+    } else {
+        let point = exponent as usize + 1;
+        let digits = format!("{digits:0<point$}");
+        (digits[..point].to_string(), digits[point..].to_string())
+    };
+    let fraction = if fraction.is_empty() { "0" } else { &fraction };
+    if (-3..7).contains(&exponent) {
+        format!("{sign}{whole}.{fraction}")
+    } else {
+        format!("{sign}{whole}.{fraction}E{exponent}")
+    }
 }
 
 /// Virtual call helper for natives (extra args appended after the receiver).
@@ -1074,8 +1081,13 @@ pub(crate) fn to_string_of(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
         JValue::Long(l) => Ok(l.to_string()),
         JValue::Float(f) => Ok(fmt_f32(f)),
         JValue::Double(d) => Ok(fmt_f64(d)),
-        JValue::Obj(_) => {
-            if let Some(s) = peek_str(vm, v) {
+        JValue::Obj(id) => {
+            // Locales and DOM text nodes hold a string too but print differently.
+            let own = matches!(
+                vm.class_desc_str(obj_class(vm, id)).as_str(),
+                "java.util.Locale" | "org.jsoup.nodes.TextNode"
+            );
+            if let Some(s) = peek_str(vm, v).filter(|_| !own) {
                 return Ok(s.to_string());
             }
             match inv_virt(vm, v, "toString", "()Ljava/lang/String;", &[]) {
@@ -1083,14 +1095,75 @@ pub(crate) fn to_string_of(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
                     Some(Native::Str(s)) => Ok(s.clone()),
                     _ => Ok("<object>".to_string()),
                 },
-                _ => Ok("<error>".to_string()),
+                Ok(_) => Ok("null".to_string()),
+                Err(e) => Err(e),
             }
         }
     }
 }
 
+/// A value whose `equals` needs no call.
+enum Plain<'a> {
+    /// A primitive without its box, as raw `char`s and `int`s look the same.
+    Raw(i32),
+    Str(&'a str),
+    Int(i32),
+    Char(u16),
+    Long(i64),
+    Bool(bool),
+}
+
+fn plain(vm: &Vm, v: JValue) -> Option<Plain<'_>> {
+    match v {
+        JValue::Int(i) => Some(Plain::Raw(i)),
+        JValue::Long(l) => Some(Plain::Long(l)),
+        JValue::Obj(id) => match payload(vm, v)? {
+            Native::Str(s) if obj_class(vm, id) == vm.hot.string => Some(Plain::Str(s)),
+            Native::IntBox(i) => Some(Plain::Int(*i)),
+            Native::CharBox(c) => Some(Plain::Char(*c)),
+            Native::LongBox(l) => Some(Plain::Long(*l)),
+            Native::BoolBox(b) => Some(Plain::Bool(*b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn plain_equals(a: &Plain<'_>, b: &Plain<'_>) -> bool {
+    match (a, b) {
+        (Plain::Str(a), Plain::Str(b)) => a == b,
+        (Plain::Raw(a) | Plain::Int(a), Plain::Raw(b))
+        | (Plain::Raw(a), Plain::Int(b))
+        | (Plain::Int(a), Plain::Int(b)) => a == b,
+        (Plain::Raw(a), Plain::Char(b)) | (Plain::Char(b), Plain::Raw(a)) => *a == i32::from(*b),
+        (Plain::Char(a), Plain::Char(b)) => a == b,
+        (Plain::Long(a), Plain::Long(b)) => a == b,
+        (Plain::Bool(a), Plain::Bool(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The position of `key` among `keys`, or `None` if finding it takes calls of
+/// `equals`.
+pub(crate) fn plain_position(
+    vm: &Vm,
+    keys: impl Iterator<Item = JValue>,
+    key: JValue,
+) -> Option<Option<usize>> {
+    let key = plain(vm, key)?;
+    for (index, other) in keys.enumerate() {
+        if plain_equals(&plain(vm, other)?, &key) {
+            return Some(Some(index));
+        }
+    }
+    Some(None)
+}
+
 /// java.util.Objects.equals semantics.
 pub(crate) fn java_equals(vm: &mut Vm, a: JValue, b: JValue) -> Result<bool, NatErr> {
+    if let (Some(a), Some(b)) = (plain(vm, a), plain(vm, b)) {
+        return Ok(plain_equals(&a, &b));
+    }
     let r = match (a, b) {
         (JValue::Null, JValue::Null) => true,
         (JValue::Null, _) | (_, JValue::Null) => false,
@@ -1098,12 +1171,23 @@ pub(crate) fn java_equals(vm: &mut Vm, a: JValue, b: JValue) -> Result<bool, Nat
         (JValue::Long(x), JValue::Long(y)) => x == y,
         (JValue::Float(x), JValue::Float(y)) => x.to_bits() == y.to_bits(),
         (JValue::Double(x), JValue::Double(y)) => x.to_bits() == y.to_bits(),
-        // wasm: primitives have no receiver to dispatch `equals` on.
-        (a, b) if !matches!(a, JValue::Obj(_)) || !matches!(b, JValue::Obj(_)) => false,
-        (a, b) => match inv_virt(vm, a, "equals", "(Ljava/lang/Object;)Z", &[b]) {
-            Ok(JValue::Int(i)) => i != 0,
-            _ => false,
-        },
+        // Raw primitives equal their boxes; they have no receiver for `equals`.
+        (JValue::Obj(_), JValue::Obj(_)) => {
+            let result = inv_virt(vm, a, "equals", "(Ljava/lang/Object;)Z", &[b])?;
+            int_of(vm, result) != 0
+        }
+        (raw, JValue::Obj(_)) | (JValue::Obj(_), raw) => {
+            let boxed = if matches!(a, JValue::Obj(_)) { a } else { b };
+            match (raw, payload(vm, boxed)) {
+                (JValue::Int(x), Some(Native::IntBox(y))) => x == *y,
+                (JValue::Int(x), Some(Native::CharBox(y))) => x == i32::from(*y),
+                (JValue::Long(x), Some(Native::LongBox(y))) => x == *y,
+                (JValue::Float(x), Some(Native::FloatBox(y))) => x.to_bits() == y.to_bits(),
+                (JValue::Double(x), Some(Native::DoubleBox(y))) => x.to_bits() == y.to_bits(),
+                _ => false,
+            }
+        }
+        _ => false,
     };
     Ok(r)
 }
@@ -1127,10 +1211,136 @@ pub(crate) fn java_hash(vm: &mut Vm, v: JValue) -> i32 {
 }
 
 pub(crate) fn java_cmp(vm: &mut Vm, a: JValue, b: JValue) -> Result<Ordering, NatErr> {
-    match inv_virt(vm, a, "compareTo", "(Ljava/lang/Object;)I", &[b]) {
-        Ok(JValue::Int(i)) => Ok(i.cmp(&0)),
-        _ => Err(npe(vm)),
+    if a.is_null() || b.is_null() {
+        return Err(npe(vm));
     }
+    let object = vm.intern("Ljava/lang/Object;");
+    let (a, b) = (vm.boxed_for(object, a), vm.boxed_for(object, b));
+    let order = inv_virt(vm, a, "compareTo", "(Ljava/lang/Object;)I", &[b])?;
+    Ok(int_of(vm, order).cmp(&0))
+}
+
+type Order<'a> = dyn FnMut(&mut Vm, JValue, JValue) -> Result<Ordering, NatErr> + 'a;
+
+/// Stable merge sort for orders that run guest code: they can throw, and unlike
+/// `slice::sort_by` this does not panic when they contradict themselves.
+pub(crate) fn merge_sort<T: Copy>(
+    vm: &mut Vm,
+    items: &mut Vec<T>,
+    key: impl Fn(&T) -> JValue,
+    order: &mut Order<'_>,
+) -> Result<(), NatErr> {
+    let mut width = 1;
+    while width < items.len() {
+        let mut merged = Vec::with_capacity(items.len());
+        for pair in items.chunks(2 * width) {
+            let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+            while let (Some(l), Some(r)) = (left.first(), right.first()) {
+                if order(vm, key(l), key(r))? == Ordering::Greater {
+                    merged.push(*r);
+                    right = &right[1..];
+                } else {
+                    merged.push(*l);
+                    left = &left[1..];
+                }
+            }
+            merged.extend_from_slice(left);
+            merged.extend_from_slice(right);
+        }
+        *items = merged;
+        width *= 2;
+    }
+    Ok(())
+}
+
+/// Sorts by `Comparable.compareTo`.
+pub(crate) fn sort_natural(vm: &mut Vm, items: &mut Vec<JValue>) -> Result<(), NatErr> {
+    merge_sort(vm, items, |v| *v, &mut java_cmp)
+}
+
+pub(crate) fn sort_descending(vm: &mut Vm, items: &mut Vec<JValue>) -> Result<(), NatErr> {
+    merge_sort(vm, items, |v| *v, &mut |vm, a, b| java_cmp(vm, b, a))
+}
+
+/// Sorts map entries with a comparator; `null` stands for the natural order.
+pub(crate) fn sort_entries_with(
+    vm: &mut Vm,
+    items: &mut Vec<(JValue, JValue)>,
+    comparator: JValue,
+) -> Result<(), NatErr> {
+    if comparator.is_null_ref() {
+        return sort_entries(vm, items);
+    }
+    merge_sort(vm, items, |(key, _)| *key, &mut |vm, a, b| {
+        let signature = "(Ljava/lang/Object;Ljava/lang/Object;)I";
+        let order = inv_virt(vm, comparator, "compare", signature, &[a, b])?;
+        Ok(int_of(vm, order).cmp(&0))
+    })
+}
+
+/// Sorts map entries by key.
+pub(crate) fn sort_entries(vm: &mut Vm, items: &mut Vec<(JValue, JValue)>) -> Result<(), NatErr> {
+    merge_sort(vm, items, |(key, _)| *key, &mut java_cmp)
+}
+
+/// Sorts with a `java.util.Comparator`; `null` stands for the natural order.
+pub(crate) fn sort_with(
+    vm: &mut Vm,
+    items: &mut Vec<JValue>,
+    comparator: JValue,
+) -> Result<(), NatErr> {
+    if comparator.is_null_ref() {
+        return sort_natural(vm, items);
+    }
+    merge_sort(vm, items, |v| *v, &mut |vm, a, b| {
+        let signature = "(Ljava/lang/Object;Ljava/lang/Object;)I";
+        let start = vm.arena.objects.len();
+        vm.arena.touched = false;
+        let order = inv_virt(vm, comparator, "compare", signature, &[a, b])?;
+        let order = int_of(vm, order).cmp(&0);
+        vm.arena.drop_boxes(start);
+        Ok(order)
+    })
+}
+
+/// `values` without repetitions, in order.
+pub(crate) fn unique(vm: &mut Vm, values: Vec<JValue>) -> Result<Vec<JValue>, NatErr> {
+    let mut out: Vec<JValue> = Vec::with_capacity(values.len());
+    let strings: Option<Vec<&str>> = values
+        .iter()
+        .map(|v| match plain(vm, *v) {
+            Some(Plain::Str(s)) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if let Some(strings) = strings {
+        let mut seen = std::collections::HashSet::new();
+        for (value, string) in values.iter().zip(strings) {
+            if seen.insert(string) {
+                out.push(*value);
+            }
+        }
+        return Ok(out);
+    }
+    for value in values {
+        let known = match plain_position(vm, out.iter().copied(), value) {
+            Some(position) => position.is_some(),
+            None => {
+                let mut known = false;
+                for other in &out {
+                    if java_equals(vm, *other, value)? {
+                        known = true;
+                        break;
+                    }
+                }
+                known
+            }
+        };
+        if !known {
+            out.push(value);
+        }
+    }
+    Ok(out)
 }
 
 // utf16-based string helpers (Java indexes strings by code units)
@@ -1288,41 +1498,30 @@ pub(crate) fn parse_long_radix(vm: &mut Vm, s: &str, radix: u32) -> Result<i64, 
     i64::from_str_radix(s, radix).map_err(|_| nfe(vm, format!("For input string: \"{s}\"")))
 }
 
+/// The text of a Java floating-point literal in the form Rust parses.
+pub(crate) fn float_literal(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let unsigned = text.trim_start_matches(['+', '-']);
+    if matches!(unsigned, "NaN" | "Infinity") {
+        return Some(text.to_string());
+    }
+    let digits = text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text);
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        .then(|| digits.to_string())
+}
+
 pub(crate) fn parse_float(vm: &mut Vm, raw: &str) -> Result<f32, NatErr> {
-    let s: String = raw.chars().filter(|&c| c != '_').collect();
-    let s = s.trim().to_ascii_lowercase();
-    let s = if let Some(stripped) = s.strip_suffix('f') {
-        stripped.to_string()
-    } else {
-        s
-    };
-    if s == "infinity" || s == "+infinity" {
-        return Ok(f32::INFINITY);
-    }
-    if s == "-infinity" {
-        return Ok(f32::NEG_INFINITY);
-    }
-    if s == "nan" {
-        return Ok(f32::NAN);
-    }
-    s.parse::<f32>()
-        .map_err(|_| nfe(vm, format!("For input string: \"{raw}\"")))
+    float_literal(raw)
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| nfe(vm, format!("For input string: \"{raw}\"")))
 }
 
 pub(crate) fn parse_double(vm: &mut Vm, raw: &str) -> Result<f64, NatErr> {
-    let s: String = raw.chars().filter(|&c| c != '_').collect();
-    let s = s.trim().to_ascii_lowercase();
-    if s == "infinity" || s == "+infinity" {
-        return Ok(f64::INFINITY);
-    }
-    if s == "-infinity" {
-        return Ok(f64::NEG_INFINITY);
-    }
-    if s == "nan" {
-        return Ok(f64::NAN);
-    }
-    s.parse::<f64>()
-        .map_err(|_| nfe(vm, format!("For input string: \"{raw}\"")))
+    float_literal(raw)
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| nfe(vm, format!("For input string: \"{raw}\"")))
 }
 
 pub(crate) fn now_millis() -> i64 {

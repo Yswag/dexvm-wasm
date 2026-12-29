@@ -4,10 +4,55 @@ use crate::vm::native::*;
 
 // ---- java.util.HashMap ----
 
+fn tree_map_init_cmp(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(Native::Map(entries)) = payload_mut(vm, args[0]) {
+        entries.clear();
+    } else if let Some(object) = vm.arena.get_mut(args[0].as_obj()) {
+        object.native = Some(Native::Map(Vec::new()));
+    }
+    vm.instance_field_set(args[0].as_obj(), "cmp", args[1]);
+    Ok(JValue::Null)
+}
+
+fn tree_map_put(vm: &mut Vm, args: &[JValue]) -> R {
+    let old = map_put(vm, args)?;
+    let cmp = vm.instance_field(args[0].as_obj(), "cmp").unwrap_or(JValue::Null);
+    if !cmp.is_null_ref() {
+        if let Some(Native::Map(entries)) = payload_mut(vm, args[0]) {
+            let mut items = std::mem::take(entries);
+            crate::vm::native::sort_entries_with(vm, &mut items, cmp)?;
+            if let Some(Native::Map(entries)) = payload_mut(vm, args[0]) {
+                *entries = items;
+            }
+        }
+    }
+    Ok(old)
+}
+
+fn tree_map_first_key(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::Map(entries)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    match entries.first() {
+        Some((key, _)) => Ok(*key),
+        None => Err(NatErr::Throw(vm.throwable_of("Ljava/util/NoSuchElementException;", ""))),
+    }
+}
+
+fn tree_map_last_key(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::Map(entries)) = payload(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    match entries.last() {
+        Some((key, _)) => Ok(*key),
+        None => Err(NatErr::Throw(vm.throwable_of("Ljava/util/NoSuchElementException;", ""))),
+    }
+}
+
 pub(crate) fn map_init(vm: &mut Vm, args: &[JValue]) -> R {
     let entries = if args.len() > 1 && !args[1].is_null() {
-        match payload(vm, args[1]) {
-            Some(Native::Map(src)) => src.clone(),
+        match args[1] {
+            JValue::Obj(_) => map_entries_of(vm, args[1])?,
             _ => Vec::new(),
         }
     } else {
@@ -30,6 +75,36 @@ pub(crate) fn map_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+/// The entries of a `Map` argument, a `JsonObject` included.
+pub(crate) fn map_entries_of(vm: &mut Vm, map: JValue) -> Result<Vec<(JValue, JValue)>, NatErr> {
+    match payload(vm, map) {
+        Some(Native::Map(entries)) => return Ok(entries.clone()),
+        #[cfg(feature = "tachiyomi")]
+        Some(Native::Json(crate::vm::object::JsonVal::Object(entries))) => {
+            let entries = entries.clone();
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, value) in &entries {
+                let key = new_str(vm, key);
+                out.push((key, crate::vm::native::serialization::alloc_json_node(vm, value)?));
+            }
+            return Ok(out);
+        }
+        _ => {}
+    }
+    if map.is_null_ref() {
+        return Err(npe(vm));
+    }
+    // A map class of the extension.
+    let entries = inv_virt(vm, map, "entrySet", "()Ljava/util/Set;", &[])?;
+    let mut out = Vec::new();
+    for entry in coll_elems(vm, entries)? {
+        let key = inv_virt(vm, entry, "getKey", "()Ljava/lang/Object;", &[])?;
+        let value = inv_virt(vm, entry, "getValue", "()Ljava/lang/Object;", &[])?;
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
 pub(crate) fn map_size(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::Map(entries)) = payload(vm, args[0]) else {
         return Err(npe(vm));
@@ -49,6 +124,9 @@ pub(crate) fn map_find(
     entries: &[(JValue, JValue)],
     key: JValue,
 ) -> Result<Option<usize>, NatErr> {
+    if let Some(position) = plain_position(vm, entries.iter().map(|(k, _)| *k), key) {
+        return Ok(position);
+    }
     let kh = java_hash(vm, key);
     for (i, (ek, _)) in entries.iter().enumerate() {
         if java_hash(vm, *ek) == kh && java_equals(vm, *ek, key)? {
@@ -58,164 +136,89 @@ pub(crate) fn map_find(
     Ok(None)
 }
 
-pub(crate) fn map_get(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
+/// The position of `key` in the map object `map`.
+pub(crate) fn map_position(vm: &mut Vm, map: JValue, key: JValue) -> Result<Option<usize>, NatErr> {
+    let Some(Native::Map(entries)) = payload(vm, map) else {
+        return Err(npe(vm));
     };
-    if std::env::var("DEXVM_TRACE").is_ok() && matches!(args[1], JValue::Int(0)) {
-        eprintln!(
-            "DEXVM_TRACE map_get query=Int(0) n={} keys={:?}",
-            entries.len(),
-            entries
-                .iter()
-                .map(|(k, _)| format!("{k:?}"))
-                .collect::<Vec<_>>()
-        );
+    if let Some(position) = plain_position(vm, entries.iter().map(|(k, _)| *k), key) {
+        return Ok(position);
     }
-    match map_find(vm, &entries, args[1])? {
-        Some(i) => Ok(entries[i].1),
-        None => Ok(JValue::Null),
+    let entries = entries.clone();
+    map_find(vm, &entries, key)
+}
+
+pub(crate) fn map_entries_mut(vm: &mut Vm, map: JValue) -> Result<&mut Vec<(JValue, JValue)>, NatErr> {
+    if !matches!(payload(vm, map), Some(Native::Map(_))) {
+        return Err(npe(vm));
     }
+    match payload_mut(vm, map) {
+        Some(Native::Map(entries)) => Ok(entries),
+        _ => unreachable!("payload checked"),
+    }
+}
+
+pub(crate) fn map_get(vm: &mut Vm, args: &[JValue]) -> R {
+    map_get_default(vm, &[args[0], args[1], JValue::Null])
 }
 
 pub(crate) fn map_get_default(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    match map_find(vm, &entries, args[1])? {
-        Some(i) => Ok(entries[i].1),
-        None => Ok(args[2]),
-    }
+    let position = map_position(vm, args[0], args[1])?;
+    let entries = map_entries_mut(vm, args[0])?;
+    Ok(position.map_or(args[2], |i| entries[i].1))
 }
 
 pub(crate) fn map_put(vm: &mut Vm, args: &[JValue]) -> R {
-    let key = args[1];
-    let val = args[2];
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    let kh = java_hash(vm, key);
-    let mut out = Vec::with_capacity(entries.len() + 1);
-    let mut replaced = JValue::Null;
-    let mut found = false;
-    for (ek, ev) in entries {
-        if java_hash(vm, ek) == kh && java_equals(vm, ek, key)? {
-            replaced = ev;
-            out.push((ek, val));
-            found = true;
-        } else {
-            out.push((ek, ev));
+    let position = map_position(vm, args[0], args[1])?;
+    let entries = map_entries_mut(vm, args[0])?;
+    Ok(match position {
+        Some(i) => std::mem::replace(&mut entries[i].1, args[2]),
+        None => {
+            entries.push((args[1], args[2]));
+            JValue::Null
         }
-    }
-    if !found {
-        out.push((key, val));
-    }
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Map(dst) => *dst = out,
-        _ => return Err(npe(vm)),
-    }
-    Ok(replaced)
+    })
 }
 
 pub(crate) fn map_put_all(vm: &mut Vm, args: &[JValue]) -> R {
-    let src = match payload(vm, args[1]) {
-        Some(Native::Map(src)) => src.clone(),
-        _ => return Err(iae(vm, "not a map")),
-    };
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    let mut out = entries.clone();
-    for (k, v) in src {
-        if let Some(i) = map_find(vm, &out, k)? {
-            out[i] = (k, v);
-        } else {
-            out.push((k, v));
-        }
-    }
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Map(dst) => *dst = out,
-        _ => return Err(npe(vm)),
+    for (key, value) in map_entries_of(vm, args[1])? {
+        map_put(vm, &[args[0], key, value])?;
     }
     Ok(JValue::Null)
 }
 
 pub(crate) fn map_put_if_absent(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    match map_find(vm, &entries, args[1])? {
-        Some(i) => Ok(entries[i].1),
-        None => {
-            let val = args[2];
-            let mut out = entries;
-            out.push((args[1], val));
-            let Some(n) = payload_mut(vm, args[0]) else {
-                return Err(npe(vm));
-            };
-            match n {
-                Native::Map(dst) => *dst = out,
-                _ => return Err(npe(vm)),
-            }
-            Ok(JValue::Null)
-        }
+    let position = map_position(vm, args[0], args[1])?;
+    let entries = map_entries_mut(vm, args[0])?;
+    match position {
+        Some(i) if !entries[i].1.is_null_ref() => return Ok(entries[i].1),
+        Some(i) => entries[i].1 = args[2],
+        None => entries.push((args[1], args[2])),
     }
+    Ok(JValue::Null)
 }
 
-// wasm: Map.computeIfAbsent(K, Function<K, V>) (used by MANGA Plus / Java 8+ stdlib).
 pub(crate) fn map_compute_if_absent(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    if let Some(i) = map_find(vm, &entries, args[1])? {
-        if !entries[i].1.is_null_ref() {
-            return Ok(entries[i].1);
-        }
+    let known = map_get(vm, args)?;
+    if !known.is_null_ref() {
+        return Ok(known);
     }
-    let val = inv_virt(
+    let value = inv_virt(
         vm,
         args[2],
         "apply",
         "(Ljava/lang/Object;)Ljava/lang/Object;",
         &[args[1]],
     )?;
-    if !val.is_null_ref() {
-        let mut cur = match payload(vm, args[0]) {
-            Some(Native::Map(e)) => e.clone(),
-            _ => return Err(npe(vm)),
-        };
-        if let Some(i) = map_find(vm, &cur, args[1])? {
-            cur[i].1 = val;
-        } else {
-            cur.push((args[1], val));
-        }
-        if let Some(Native::Map(dst)) = payload_mut(vm, args[0]) {
-            *dst = cur;
-        }
+    if !value.is_null_ref() {
+        map_put(vm, &[args[0], args[1], value])?;
     }
-    Ok(val)
+    Ok(value)
 }
 
 pub(crate) fn map_contains_key(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
-    };
-    Ok(JValue::Int(i32::from(
-        map_find(vm, &entries, args[1])?.is_some(),
-    )))
+    let position = map_position(vm, args[0], args[1])?;
+    Ok(JValue::Int(i32::from(position.is_some())))
 }
 
 pub(crate) fn map_contains_value(vm: &mut Vm, args: &[JValue]) -> R {
@@ -233,41 +236,21 @@ pub(crate) fn map_contains_value(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn map_remove(vm: &mut Vm, args: &[JValue]) -> R {
-    let entries = match payload(vm, args[0]) {
-        Some(Native::Map(entries)) => entries.clone(),
-        _ => return Err(npe(vm)),
+    let position = map_position(vm, args[0], args[1])?;
+    let Some(wanted) = args.get(2) else {
+        let entries = map_entries_mut(vm, args[0])?;
+        return Ok(position.map_or(JValue::Null, |i| entries.remove(i).1));
     };
-    let key = args[1];
-    let must_value = if args.len() > 2 { Some(args[2]) } else { None };
-    let mut out = Vec::new();
-    let mut removed = JValue::Null;
-    let mut did_remove = false;
-    for (ek, ev) in entries {
-        if !did_remove && java_hash(vm, ek) == java_hash(vm, key) && java_equals(vm, ek, key)? {
-            if let Some(mv) = must_value {
-                if !java_equals(vm, ev, mv)? {
-                    out.push((ek, ev));
-                    continue;
-                }
-            }
-            removed = ev;
-            did_remove = true;
-        } else {
-            out.push((ek, ev));
-        }
-    }
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
+    // `remove(key, value)`
+    let Some(i) = position else {
+        return Ok(JValue::Int(0));
     };
-    match n {
-        Native::Map(dst) => *dst = out,
-        _ => return Err(npe(vm)),
+    let value = map_entries_mut(vm, args[0])?[i].1;
+    if !java_equals(vm, value, *wanted)? {
+        return Ok(JValue::Int(0));
     }
-    if must_value.is_some() {
-        Ok(JValue::Int(i32::from(did_remove)))
-    } else {
-        Ok(removed)
-    }
+    map_entries_mut(vm, args[0])?.remove(i);
+    Ok(JValue::Int(1))
 }
 
 pub(crate) fn map_clear(vm: &mut Vm, args: &[JValue]) -> R {
@@ -307,15 +290,7 @@ pub(crate) fn map_entries(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let mut out = Vec::with_capacity(entries);
     for i in 0..entries {
-        let entry = alloc(
-            vm,
-            "Ljava/util/Map$Entry;",
-            Native::MapEntry {
-                map: map_id,
-                idx: i,
-            },
-        )?;
-        out.push(entry);
+        out.push(entry_alloc(vm, map_id, i)?);
     }
     set_alloc(vm, out)
 }
@@ -349,6 +324,11 @@ fn concurrent_new_key_set(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/util/TreeMap;", "<init>", "(Ljava/util/Comparator;)V", true, tree_map_init_cmp),
+    ne!("Ljava/util/TreeMap;", "<init>", "()V", true, map_init),
+    ne!("Ljava/util/TreeMap;", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true, tree_map_put),
+    ne!("Ljava/util/TreeMap;", "firstKey", "()Ljava/lang/Object;", true, tree_map_first_key),
+    ne!("Ljava/util/TreeMap;", "lastKey", "()Ljava/lang/Object;", true, tree_map_last_key),
     ne!("Ljava/util/HashMap;", "<init>", "()V", true, map_init),
     ne!("Ljava/util/HashMap;", "<init>", "(I)V", true, map_init),
     ne!("Ljava/util/HashMap;", "<init>", "(IF)V", true, map_init),

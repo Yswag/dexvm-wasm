@@ -38,7 +38,12 @@ pub(crate) fn iter_has_next(vm: &mut Vm, args: &[JValue]) -> R {
         #[cfg(feature = "jsoup")]
         IterKind::Jsoup { ids, .. } => ids.len(),
     };
-    Ok(JValue::Int(i32::from(idx < len)))
+    // `cursor != size`, so a list that shrank is noticed by `next()`.
+    let more = match &k {
+        IterKind::List { .. } => idx != len,
+        _ => idx < len,
+    };
+    Ok(JValue::Int(i32::from(more)))
 }
 
 pub(crate) fn iter_next(vm: &mut Vm, args: &[JValue]) -> R {
@@ -50,7 +55,11 @@ pub(crate) fn iter_next(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let item = match &k {
-        IterKind::List { list, idx } => match payload(vm, JValue::Obj(*list)) {
+        IterKind::List { list, idx, len } => match payload(vm, JValue::Obj(*list)) {
+            Some(Native::List(items)) if items.len() != *len => {
+                let error = "Ljava/util/ConcurrentModificationException;";
+                Err(NatErr::Throw(vm.throwable_of(error, "")))
+            }
             Some(Native::List(items)) => items.get(*idx).copied().ok_or_else(|| no_such_elem(vm)),
             #[cfg(feature = "jsoup")]
             Some(Native::SFilterList(items)) => {
@@ -62,14 +71,7 @@ pub(crate) fn iter_next(vm: &mut Vm, args: &[JValue]) -> R {
             Some(Native::Set(items)) => items.get(*idx).copied().ok_or_else(|| no_such_elem(vm)),
             _ => Err(npe(vm)),
         },
-        IterKind::MapEntries { map, idx } => alloc(
-            vm,
-            "Ljava/util/Map$Entry;",
-            Native::MapEntry {
-                map: *map,
-                idx: *idx,
-            },
-        ),
+        IterKind::MapEntries { map, idx } => entry_alloc(vm, *map, *idx),
         IterKind::MapKeys { map, idx } => match payload(vm, JValue::Obj(*map)) {
             Some(Native::Map(entries)) => entries
                 .get(*idx)
@@ -86,14 +88,7 @@ pub(crate) fn iter_next(vm: &mut Vm, args: &[JValue]) -> R {
         },
         #[cfg(feature = "jsoup")]
         IterKind::Jsoup { doc, ids, idx } => match ids.get(*idx) {
-            Some(id) => alloc(
-                vm,
-                "Lorg/jsoup/nodes/Element;",
-                Native::JsoupElement {
-                    doc: doc.clone(),
-                    id: *id,
-                },
-            ),
+            Some(id) => crate::vm::native::jsoup::node_value(vm, doc, *id),
             None => Err(no_such_elem(vm)),
         },
     }?;
@@ -124,8 +119,47 @@ pub(crate) fn iter_next(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(item)
 }
 
-pub(crate) fn iter_remove(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Err(uoe(_vm, "Iterator.remove"))
+/// Removes the element `next()` returned last.
+pub(crate) fn iter_remove(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(Native::Iter(kind)) = payload(vm, args[0]) else {
+        return Err(uoe(vm, "remove"));
+    };
+    let (owner, idx) = match kind {
+        IterKind::List { list, idx, .. } => (*list, *idx),
+        IterKind::Set { set, idx } => (*set, *idx),
+        IterKind::MapEntries { map, idx }
+        | IterKind::MapKeys { map, idx }
+        | IterKind::MapValues { map, idx } => (*map, *idx),
+        #[cfg(feature = "jsoup")]
+        IterKind::Jsoup { .. } => return Err(uoe(vm, "remove")),
+    };
+    let last = idx
+        .checked_sub(1)
+        .ok_or_else(|| NatErr::Throw(vm.err_ise("")))?;
+    match payload_mut(vm, JValue::Obj(owner)) {
+        Some(Native::List(items) | Native::Set(items)) if last < items.len() => {
+            items.remove(last);
+        }
+        Some(Native::Map(entries)) if last < entries.len() => {
+            entries.remove(last);
+        }
+        _ => return Err(uoe(vm, "remove")),
+    }
+    if let Some(Native::Iter(kind)) = payload_mut(vm, args[0]) {
+        match kind {
+            IterKind::List { idx, len, .. } => {
+                *idx = last;
+                *len -= 1;
+            }
+            IterKind::Set { idx, .. }
+            | IterKind::MapEntries { idx, .. }
+            | IterKind::MapKeys { idx, .. }
+            | IterKind::MapValues { idx, .. } => *idx = last,
+            #[cfg(feature = "jsoup")]
+            IterKind::Jsoup { .. } => {}
+        }
+    }
+    Ok(JValue::Null)
 }
 
 #[cfg(feature = "jsoup")]

@@ -17,8 +17,27 @@ pub(crate) fn rand_next(seed: &mut u64) -> u64 {
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
+const MULTIPLIER: u64 = 0x5_DEEC_E66D;
+const MASK: u64 = (1 << 48) - 1;
+
+/// `Random.next(bits)`.
+fn next_bits(state: &mut u64, bits: u32) -> i32 {
+    *state = state.wrapping_mul(MULTIPLIER).wrapping_add(0xB) & MASK;
+    (*state >> (48 - bits)) as i32
+}
+
+fn random_state(vm: &mut Vm, random: JValue) -> Result<&mut u64, NatErr> {
+    if !matches!(payload(vm, random), Some(Native::Random(_))) {
+        return Err(npe(vm));
+    }
+    match payload_mut(vm, random) {
+        Some(Native::Random(state)) => Ok(state),
+        _ => unreachable!("payload checked"),
+    }
+}
+
 pub(crate) fn random_init(vm: &mut Vm, args: &[JValue]) -> R {
-    let seed = (now_millis() as u64) ^ next_random_u64();
+    let seed = ((now_millis() as u64) ^ next_random_u64()) & MASK;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -30,7 +49,7 @@ pub(crate) fn random_init(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn random_init_seed(vm: &mut Vm, args: &[JValue]) -> R {
-    let seed = long_of(vm, args[1]) as u64;
+    let seed = (long_of(vm, args[1]) as u64 ^ MULTIPLIER) & MASK;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -42,13 +61,7 @@ pub(crate) fn random_init_seed(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn random_next_int(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Random(seed) => Ok(JValue::Int((rand_next(seed) >> 32) as i32)),
-        _ => Err(npe(vm)),
-    }
+    Ok(JValue::Int(next_bits(random_state(vm, args[0])?, 32)))
 }
 
 pub(crate) fn random_next_int_bound(vm: &mut Vm, args: &[JValue]) -> R {
@@ -56,86 +69,59 @@ pub(crate) fn random_next_int_bound(vm: &mut Vm, args: &[JValue]) -> R {
     if bound <= 0 {
         return Err(iae(vm, "bound must be positive"));
     }
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Random(seed) => {
-            let v = (rand_next(seed) >> 32) as u32;
-            Ok(JValue::Int((v % bound as u32) as i32))
+    let state = random_state(vm, args[0])?;
+    if bound & (bound - 1) == 0 {
+        let bits = i64::from(next_bits(state, 31));
+        return Ok(JValue::Int((i64::from(bound) * bits >> 31) as i32));
+    }
+    loop {
+        let bits = next_bits(state, 31);
+        let value = bits % bound;
+        // Rejects the incomplete last interval.
+        if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+            return Ok(JValue::Int(value));
         }
-        _ => Err(npe(vm)),
     }
 }
 
 pub(crate) fn random_next_long(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Random(seed) => Ok(JValue::Long(rand_next(seed) as i64)),
-        _ => Err(npe(vm)),
-    }
+    let state = random_state(vm, args[0])?;
+    let high = i64::from(next_bits(state, 32)) << 32;
+    Ok(JValue::Long(high.wrapping_add(i64::from(next_bits(state, 32)))))
 }
 
 pub(crate) fn random_next_double(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Random(seed) => {
-            let v = (rand_next(seed) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
-            Ok(JValue::Double(v))
-        }
-        _ => Err(npe(vm)),
-    }
+    let state = random_state(vm, args[0])?;
+    let high = i64::from(next_bits(state, 26)) << 27;
+    let bits = high + i64::from(next_bits(state, 27));
+    Ok(JValue::Double(bits as f64 / (1u64 << 53) as f64))
 }
 
 pub(crate) fn random_next_float(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Random(seed) => {
-            let v = ((rand_next(seed) >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
-            Ok(JValue::Float(v))
-        }
-        _ => Err(npe(vm)),
-    }
+    let bits = next_bits(random_state(vm, args[0])?, 24);
+    Ok(JValue::Float(bits as f32 / (1u32 << 24) as f32))
 }
 
 pub(crate) fn random_next_boolean(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Random(seed) => Ok(JValue::Int(i32::from((rand_next(seed) >> 63) != 0))),
-        _ => Err(npe(vm)),
-    }
+    Ok(JValue::Int(next_bits(random_state(vm, args[0])?, 1)))
 }
 
 pub(crate) fn random_next_bytes(vm: &mut Vm, args: &[JValue]) -> R {
-    let mut seed = match payload_mut(vm, args[0]) {
-        Some(Native::Random(seed)) => *seed,
-        _ => return Err(npe(vm)),
-    };
-    let Some(Native::Array(ArrayData::Byte(bs))) = payload_mut(vm, args[1]) else {
-        return Err(npe(vm));
-    };
-    let mut w = rand_next(&mut seed);
-    let n_bytes = bs.len();
-    for (i, b) in bs.iter_mut().enumerate() {
-        *b = (w & 0xff) as i8;
-        w >>= 8;
-        if w == 0 && i + 1 < n_bytes {
-            w = rand_next(&mut seed);
-        }
+    let len = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?.len();
+    let state = random_state(vm, args[0])?;
+    let mut bytes = Vec::with_capacity(len + 3);
+    while bytes.len() < len {
+        bytes.extend(next_bits(state, 32).to_le_bytes().map(|b| b as i8));
+    }
+    bytes.truncate(len);
+    if let Some(Native::Array(ArrayData::Byte(target))) = payload_mut(vm, args[1]) {
+        *target = bytes;
     }
     Ok(JValue::Null)
 }
 
 pub(crate) fn random_set_seed(vm: &mut Vm, args: &[JValue]) -> R {
-    let seed = long_of(vm, args[1]) as u64;
+    let seed = (long_of(vm, args[1]) as u64 ^ MULTIPLIER) & MASK;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };

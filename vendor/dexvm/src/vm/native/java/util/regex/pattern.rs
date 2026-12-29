@@ -5,9 +5,75 @@ use crate::vm::native::*;
 // java.util.regex.Pattern / Matcher
 // ---------------------------------------------------------------------------
 
+const COMMENTS: i32 = 4;
+const CASE_INSENSITIVE: i32 = 2;
+const MULTILINE: i32 = 8;
+const LITERAL: i32 = 16;
+const DOTALL: i32 = 32;
+
+/// Compiles Java pattern syntax: `\\Q...\\E` quotes, and `Pattern` flags.
+pub(crate) fn compile(vm: &mut Vm, source: &str, flags: i32) -> Result<Regex, NatErr> {
+    let mut pattern = String::new();
+    for (flag, letter) in [
+        (CASE_INSENSITIVE, 'i'),
+        (MULTILINE, 'm'),
+        (DOTALL, 's'),
+        (COMMENTS, 'x'),
+    ] {
+        if flags & flag != 0 {
+            pattern.push(letter);
+        }
+    }
+    if !pattern.is_empty() {
+        pattern = format!("(?{pattern})");
+    }
+    if flags & LITERAL != 0 {
+        pattern.push_str(&fancy_regex::escape(source));
+    } else {
+        push_unquoted(&mut pattern, source);
+    }
+    Regex::new(&pattern).map_err(|e| {
+        let message = format!("{e} near index 0\n{source}");
+        let error = "Ljava/util/regex/PatternSyntaxException;";
+        NatErr::Throw(vm.throwable_of(error, message))
+    })
+}
+
+/// `compile` without flags; `None` for a pattern with a syntax error.
+#[cfg(feature = "jsoup")]
+pub(crate) fn compile_plain(source: &str) -> Option<Regex> {
+    let mut pattern = String::new();
+    push_unquoted(&mut pattern, source);
+    Regex::new(&pattern).ok()
+}
+
+fn push_unquoted(out: &mut String, source: &str) {
+    let mut rest = source;
+    while let Some(at) = rest.find('\\') {
+        let end = at + 1 + rest[at + 1..].chars().next().map_or(0, char::len_utf8);
+        out.push_str(&rest[..at]);
+        if &rest[at..end] == "\\Q" {
+            let quoted = &rest[end..];
+            let close = quoted.find("\\E").unwrap_or(quoted.len());
+            out.push_str(&fancy_regex::escape(&quoted[..close]));
+            rest = quoted.get(close + 2..).unwrap_or("");
+        } else {
+            out.push_str(&rest[at..end]);
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+}
+
+/// `Pattern.quote` / `Regex.escape`.
+pub(crate) fn quote(text: &str) -> String {
+    format!("\\Q{}\\E", text.replace("\\E", "\\E\\\\E\\Q"))
+}
+
 pub(crate) fn pattern_init(vm: &mut Vm, args: &[JValue]) -> R {
     let src = jstr(vm, args[1])?;
-    let re = Regex::new(&src).map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
+    let flags = args.get(2).map_or(0, |flags| int_of(vm, *flags));
+    let re = compile(vm, &src, flags)?;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -50,7 +116,7 @@ pub(crate) fn pattern_matcher(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn pattern_matches_static(vm: &mut Vm, args: &[JValue]) -> R {
     let re_str = jstr(vm, args[0])?;
     let input = charseq_of(vm, args[1])?;
-    let re = Regex::new(&re_str).map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
+    let re = compile(vm, &re_str, 0)?;
     let full = re
         .find(&input)
         .ok()
@@ -61,7 +127,8 @@ pub(crate) fn pattern_matches_static(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn pattern_compile(vm: &mut Vm, args: &[JValue]) -> R {
     let src = jstr(vm, args[0])?;
-    let re = Regex::new(&src).map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
+    let flags = args.get(1).map_or(0, |flags| int_of(vm, *flags));
+    let re = compile(vm, &src, flags)?;
     alloc(
         vm,
         "Ljava/util/regex/Pattern;",
@@ -106,7 +173,7 @@ pub(crate) fn pattern_split_seq_limit(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn pattern_quote(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[0])?;
-    Ok(new_str(vm, &fancy_regex::escape(&s)))
+    Ok(new_str(vm, &quote(&s)))
 }
 
 /// Native methods for Ljava/util/regex/Pattern;

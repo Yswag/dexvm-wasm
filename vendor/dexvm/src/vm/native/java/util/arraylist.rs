@@ -69,7 +69,7 @@ pub(crate) fn list_set(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn list_add(vm: &mut Vm, args: &[JValue]) -> R {
     let v = args[1];
-    if std::env::var("DEXVM_TRACE").is_ok() && matches!(v, crate::vm::value::JValue::Int(_)) {
+    if crate::vm::trace_enabled() && matches!(v, crate::vm::value::JValue::Int(_)) {
         let len = match payload(vm, args[0]) {
             Some(Native::List(items)) => items.len(),
             _ => 0,
@@ -207,22 +207,37 @@ pub(crate) fn list_last_index_of(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(-1))
 }
 
+fn list_len(vm: &Vm, list: JValue) -> usize {
+    match payload(vm, list) {
+        Some(Native::List(items)) => items.len(),
+        #[cfg(feature = "tachiyomi")]
+        Some(Native::SFilterList(items)) => items.len(),
+        _ => 0,
+    }
+}
+
 pub(crate) fn list_iterator(vm: &mut Vm, args: &[JValue]) -> R {
     let list = args[0].as_obj();
+    let len = list_len(vm, args[0]);
     alloc(
         vm,
         "Ljava/util/Iterator;",
-        Native::Iter(IterKind::List { list, idx: 0 }),
+        Native::Iter(IterKind::List { list, idx: 0, len }),
     )
 }
 
 pub(crate) fn list_iterator_at(vm: &mut Vm, args: &[JValue]) -> R {
     let list = args[0].as_obj();
-    let idx = int_of(vm, args[1]).max(0) as usize;
+    let len = list_len(vm, args[0]);
+    let idx = int_of(vm, args[1]);
+    if idx < 0 || idx as usize > len {
+        return Err(ioobe(vm, idx));
+    }
+    let idx = idx as usize;
     alloc(
         vm,
         "Ljava/util/ListIterator;",
-        Native::Iter(IterKind::List { list, idx }),
+        Native::Iter(IterKind::List { list, idx, len }),
     )
 }
 
@@ -236,7 +251,26 @@ pub(crate) fn list_sublist(vm: &mut Vm, args: &[JValue]) -> R {
         return Err(ioobe(vm, to));
     }
     let slice = items[from as usize..to as usize].to_vec();
-    list_alloc(vm, slice)
+    let view = alloc(vm, "Ljava/util/ArrayList$SubList;", Native::List(slice))?;
+    vm.instance_field_set(view.as_obj(), "parent", args[0]);
+    vm.instance_field_set(view.as_obj(), "offset", JValue::Int(from));
+    Ok(view)
+}
+
+/// `subList(from, to).clear()`, the idiom that removes a range. Other changes to
+/// a sublist stay in the sublist.
+fn sublist_clear(vm: &mut Vm, args: &[JValue]) -> R {
+    let len = list_len(vm, args[0]);
+    let view = args[0].as_obj();
+    let parent = vm.instance_field(view, "parent").unwrap_or(JValue::Null);
+    let offset = vm.instance_field(view, "offset").unwrap_or(JValue::Null);
+    let offset = int_of(vm, offset) as usize;
+    if let Some(Native::List(items)) = payload_mut(vm, parent) {
+        if offset + len <= items.len() {
+            items.drain(offset..offset + len);
+        }
+    }
+    list_clear(vm, args)
 }
 
 pub(crate) fn list_ensure_capacity(_vm: &mut Vm, _args: &[JValue]) -> R {
@@ -396,45 +430,20 @@ pub(crate) fn list_to_string(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn list_sort_cmp(vm: &mut Vm, args: &[JValue]) -> R {
-    let list = args[0].as_obj();
-    let cmp = args[1];
-    let items = match payload(vm, JValue::Obj(list)) {
+    let mut items = match payload(vm, args[0]) {
         Some(Native::List(items)) => items.clone(),
         _ => return Err(npe(vm)),
     };
-    let mut items = items;
-    let mut err: Option<NatErr> = None;
-    items.sort_by(|a, b| {
-        match inv_virt(
-            vm,
-            cmp,
-            "compare",
-            "(Ljava/lang/Object;Ljava/lang/Object;)I",
-            &[*a, *b],
-        ) {
-            Ok(JValue::Int(i)) => i.cmp(&0),
-            Ok(_) => Ordering::Equal,
-            Err(e) => {
-                err = Some(e);
-                Ordering::Equal
-            }
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let Some(n) = payload_mut(vm, JValue::Obj(list)) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::List(dst) => *dst = items,
-        _ => return Err(npe(vm)),
+    sort_with(vm, &mut items, args[1])?;
+    if let Some(Native::List(target)) = payload_mut(vm, args[0]) {
+        *target = items;
     }
     Ok(JValue::Null)
 }
 
 /// Native methods for Ljava/util/ArrayList;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/util/ArrayList$SubList;", "clear", "()V", true, sublist_clear),
     ne!(
         "Ljava/util/AbstractCollection;",
         "size",

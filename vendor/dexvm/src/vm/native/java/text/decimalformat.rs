@@ -34,53 +34,50 @@ fn number_format_integer_instance(vm: &mut Vm, _args: &[JValue]) -> R {
     )
 }
 
-/// (min_fraction_digits, max_fraction_digits, grouping)
-fn pattern_digits(pattern: &str) -> (usize, usize, bool) {
-    let grouping = pattern.contains(',');
-    let frac = pattern.split('.').nth(1).unwrap_or("");
-    let frac = frac.split(';').next().unwrap_or(frac);
-    let min = frac.chars().take_while(|&c| c == '0').count();
-    let max = frac.chars().filter(|&c| c == '0' || c == '#').count();
-    (min, max, grouping)
-}
-
-fn group_integer(digits: &str) -> String {
-    let bytes = digits.as_bytes();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+/// Digits in groups of `size` from the right.
+fn group_integer(digits: &str, size: usize) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / size);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % size == 0 {
             out.push(',');
         }
-        out.push(*b as char);
+        out.push(digit);
     }
     out
 }
 
+/// Formats with a pattern such as `#,##0.00` or `0.#%`; a pattern for negative
+/// numbers is not supported.
 fn format_decimal(pattern: &str, value: f64) -> String {
-    let (min_frac, max_frac, grouping) = pattern_digits(pattern);
-    let neg = value.is_sign_negative() && value != 0.0;
-    let scaled = (value.abs() * 10f64.powi(max_frac as i32)).round() as i64;
-    let base = 10i64.pow(max_frac as u32).max(1);
-    let int_part = scaled / base;
-    let mut frac_part = format!("{:0width$}", scaled % base, width = max_frac);
-    while frac_part.len() > min_frac && frac_part.ends_with('0') {
-        frac_part.pop();
+    let positive = pattern.split(';').next().unwrap_or(pattern);
+    let is_digit = |c: char| matches!(c, '#' | '0' | ',' | '.');
+    let start = positive.find(is_digit).unwrap_or(positive.len());
+    let end = positive.rfind(is_digit).map_or(start, |at| at + 1);
+    let literal = |text: &str| text.replace('\'', "");
+    let (prefix, suffix) = (literal(&positive[..start]), literal(&positive[end..]));
+    let (whole, fraction) = positive[start..end].split_once('.').unwrap_or((&positive[start..end], ""));
+    let count = |text: &str, wanted: &str| text.chars().filter(|c| wanted.contains(*c)).count();
+    let value = if suffix.contains('%') || prefix.contains('%') { value * 100.0 } else { value };
+    if value.is_nan() {
+        return "NaN".to_string();
     }
-    let int_str = if grouping {
-        group_integer(&int_part.to_string())
-    } else {
-        int_part.to_string()
-    };
-    let mut out = String::new();
-    if neg {
-        out.push('-');
+
+    let text = format!("{:.*}", count(fraction, "#0"), value.abs());
+    let (digits, decimals) = text.split_once('.').unwrap_or((&text, ""));
+    let min_decimals = count(fraction, "0");
+    let mut decimals = decimals.to_string();
+    while decimals.len() > min_decimals && decimals.ends_with('0') {
+        decimals.pop();
     }
-    out.push_str(&int_str);
-    if !frac_part.is_empty() {
-        out.push('.');
-        out.push_str(&frac_part);
+    let min_digits = count(whole, "0").max(usize::from(whole.contains('#')));
+    let mut digits = format!("{:0>min_digits$}", digits.trim_start_matches('0'));
+    if let Some(at) = whole.rfind(',') {
+        digits = group_integer(&digits, (whole.len() - at - 1).max(1));
     }
-    out
+    let is_zero = text.bytes().all(|b| matches!(b, b'0' | b'.'));
+    let sign = if value < 0.0 && !is_zero { "-" } else { "" };
+    let point = if decimals.is_empty() { "" } else { "." };
+    format!("{sign}{prefix}{digits}{point}{decimals}{suffix}")
 }
 
 fn decimal_format_format_double(vm: &mut Vm, args: &[JValue]) -> R {

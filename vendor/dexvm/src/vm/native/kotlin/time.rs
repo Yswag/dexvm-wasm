@@ -89,16 +89,20 @@ pub(super) fn kotlin_instant_minus_instant(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Long(a - b))
 }
 
-/// wasm: `Instant.toString()` in ISO-8601 UTC.
-pub(super) fn kotlin_instant_to_string(vm: &mut Vm, args: &[JValue]) -> R {
-    let m = instant_millis(vm, args[0]).ok_or_else(|| npe(vm))?;
-    let (y, mo, d, h, mi, s, ms) = crate::vm::native::civil_components(m);
+/// ISO-8601 in UTC, as `Instant.toString()` writes it.
+pub(crate) fn instant_iso(millis: i64) -> String {
+    let (y, mo, d, h, mi, s, ms) = crate::vm::native::civil_components(millis);
     let mut out = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}");
     if ms != 0 {
         out.push_str(&format!(".{ms:03}"));
     }
     out.push('Z');
-    Ok(new_str(vm, &out))
+    out
+}
+
+fn kotlin_instant_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let millis = instant_millis(vm, args[0]).ok_or_else(|| npe(vm))?;
+    Ok(new_str(vm, &instant_iso(millis)))
 }
 
 // wasm: args[0] is the Companion receiver of both.
@@ -136,60 +140,74 @@ pub(super) fn kotlin_instant_minus(vm: &mut Vm, args: &[JValue]) -> R {
         Native::EpochMillis(base.saturating_sub(long_of(vm, args[1]))),
     )
 }
-pub(super) fn kotlin_instant_parse_or_null(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = jstr(vm, args[1]).unwrap_or_default();
-    let Some((date, time)) = text.split_once('T') else {
-        return Ok(JValue::Null);
+/// Epoch millis of `2024-01-02T03:04:05[.fraction](Z|+hh[:mm])`.
+pub(crate) fn parse_iso_instant(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once(['T', 't'])?;
+    let number = |part: &str, len: usize| -> Option<i64> {
+        (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())?
     };
-    let mut d = date.split('-');
-    let (Ok(y), Ok(m), Ok(day)) = (
-        d.next().unwrap_or("").parse::<i64>(),
-        d.next().unwrap_or("").parse::<i64>(),
-        d.next().unwrap_or("").parse::<i64>(),
-    ) else {
-        return Ok(JValue::Null);
+    let mut d = date.rsplitn(3, '-');
+    let (day, month, year) = (number(d.next()?, 2)?, number(d.next()?, 2)?, d.next()?);
+    let year: i64 = year.parse().ok()?;
+    let zone_at = time.find(['Z', 'z', '+', '-'])?;
+    let (clock, zone) = time.split_at(zone_at);
+    let offset_seconds = if zone.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let mut parts = zone[1..].split(':');
+        let hours = number(parts.next()?, 2)?;
+        let minutes = parts.next().map_or(Some(0), |part| number(part, 2))?;
+        let seconds = parts.next().map_or(Some(0), |part| number(part, 2))?;
+        let total = hours * 3600 + minutes * 60 + seconds;
+        if zone.starts_with('-') { -total } else { total }
     };
-    let time = time.strip_suffix('Z').unwrap_or(time);
-    let (clock, frac) = time.split_once('.').map_or((time, ""), |v| v);
-    let mut c = clock.split(':');
-    let (Ok(h), Ok(min), Ok(sec)) = (
-        c.next().unwrap_or("").parse::<i64>(),
-        c.next().unwrap_or("").parse::<i64>(),
-        c.next().unwrap_or("").parse::<i64>(),
-    ) else {
-        return Ok(JValue::Null);
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((_, "")) => return None,
+        Some((clock, fraction)) => (clock, fraction),
+        None => (clock, ""),
     };
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&m)
-        || day < 1
-        || day > month_days[(m - 1) as usize]
-        || h > 23
-        || min > 59
-        || sec > 60
-    {
-        return Ok(JValue::Null);
+    if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    // Howard Hinnant's civil-date conversion, using Euclidean division so
-    // dates before the Unix epoch are handled correctly as well.
-    let adjusted_year = y - i64::from(m <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let shifted_month = m + if m > 2 { -3 } else { 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let fraction_millis = frac
-        .bytes()
-        .take(3)
-        .try_fold((0_i64, 0_u8), |(value, digits), byte| {
-            byte.is_ascii_digit()
-                .then_some((value * 10 + i64::from(byte - b'0'), digits + 1))
-        })
-        .map(|(value, digits)| value * 10_i64.pow(u32::from(3 - digits)))
-        .unwrap_or(0);
-    let millis = (days * 86_400 + h * 3600 + min * 60 + sec) * 1000 + fraction_millis;
-    alloc(vm, "Lkotlin/time/Instant;", Native::EpochMillis(millis))
+    let mut c = clock.split(':');
+    let (hour, minute, second) = (
+        number(c.next()?, 2)?,
+        number(c.next()?, 2)?,
+        number(c.next()?, 2)?,
+    );
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if c.next().is_some()
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > month_days[(month - 1) as usize]
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let millis: i64 = format!("{fraction:0<3}")[..3].parse().ok()?;
+    let start = crate::vm::native::civil_compose(year as i32, month as i32 - 1, day as i32, 0, 0, 0, 0);
+    Some(start + (hour * 3600 + minute * 60 + second - offset_seconds) * 1000 + millis)
+}
+
+pub(super) fn kotlin_instant_parse_or_null(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = charseq_of(vm, args[1])?;
+    match parse_iso_instant(&text) {
+        Some(millis) => alloc(vm, "Lkotlin/time/Instant;", Native::EpochMillis(millis)),
+        None => Ok(JValue::Null),
+    }
+}
+
+fn kotlin_instant_parse(vm: &mut Vm, args: &[JValue]) -> R {
+    let instant = kotlin_instant_parse_or_null(vm, args)?;
+    if instant.is_null_ref() {
+        let text = charseq_of(vm, args[1])?;
+        return Err(iae(vm, format!("Failed to parse an instant from '{text}'")));
+    }
+    Ok(instant)
 }
 
 fn keiyoushi_duration_minus(vm: &mut Vm, args: &[JValue]) -> R {
@@ -348,7 +366,47 @@ fn duration_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(a.cmp(&b) as i32))
 }
 
+fn duration_to_duration_double(vm: &mut Vm, args: &[JValue]) -> R {
+    // One unit in nanoseconds, then rounded as a Duration keeps it.
+    let unit = match payload(vm, args[1]) {
+        Some(Native::Enum { name, .. }) => match name.as_str() {
+            "NANOSECONDS" => 1.0,
+            "MICROSECONDS" => 1e3,
+            "MILLISECONDS" => 1e6,
+            "MINUTES" => 6e10,
+            "HOURS" => 3.6e12,
+            "DAYS" => 8.64e13,
+            _ => 1e9,
+        },
+        _ => 1e9,
+    };
+    let value = double_of(vm, args[0]);
+    if value.is_nan() {
+        return Err(iae(vm, "Duration value cannot be NaN."));
+    }
+    Ok(JValue::Long((value * unit / 1e6).round() as i64))
+}
+
+fn duration_div_int(vm: &mut Vm, args: &[JValue]) -> R {
+    match int_of(vm, args[1]) {
+        0 => Err(iae(vm, "Dividing zero duration by zero yields an undefined result.")),
+        divisor => Ok(JValue::Long(long_of(vm, args[0]) / i64::from(divisor))),
+    }
+}
+
+/// `Instant.DISTANT_FUTURE`: +100000-01-01T00:00:00Z less a nanosecond.
+fn kotlin_instant_distant_future(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Lkotlin/time/Instant;",
+        Native::EpochMillis(3_093_527_980_799_999),
+    )
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/time/DurationKt;", "toDuration", "(DLkotlin/time/DurationUnit;)J", false, duration_to_duration_double),
+    ne!("Lkotlin/time/Duration;", "div-UwyO8pc", "(JI)J", false, duration_div_int),
+    ne!("Lkotlin/time/Instant$Companion;", "getDISTANT_FUTURE", "()Lkotlin/time/Instant;", true, kotlin_instant_distant_future),
     ne!("Lkotlin/time/TimeSource$Monotonic;", "markNow-z9LOYto", "()J", true, time_mark_now),
     ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "elapsedNow-UwyO8pc", "(J)J", false, time_mark_elapsed),
     ne!("Lkotlin/time/TimeSource$Monotonic$ValueTimeMark;", "elapsedNow-UwyO8pc", "()J", true, time_mark_elapsed),
@@ -366,6 +424,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/time/Duration;", "isPositive-impl", "(J)Z", false, duration_is_positive),
     ne!("Lkotlin/time/Duration;", "unaryMinus-UwyO8pc", "(J)J", false, duration_negate),
     ne!("Lkotlin/time/Duration;", "times-UwyO8pc", "(JI)J", false, duration_times_int),
+    ne!("Lkotlin/time/Instant;", "compareTo", "(Ljava/lang/Object;)I", true, kotlin_instant_compare),
     ne!("Lkotlin/time/Instant;", "plus-LRDsOJo", "(J)Lkotlin/time/Instant;", true, kotlin_instant_plus),
     ne!("Lkotlin/time/Instant$Companion;", "fromEpochMilliseconds", "(J)Lkotlin/time/Instant;", true, kotlin_instant_from_epoch_millis),
     ne!("Lkotlin/time/Instant$Companion;", "fromEpochSeconds$default", "(Lkotlin/time/Instant$Companion;JJILjava/lang/Object;)Lkotlin/time/Instant;", false, kotlin_instant_from_epoch_seconds_default),
@@ -423,7 +482,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "parse",
         "(Ljava/lang/CharSequence;)Lkotlin/time/Instant;",
         true,
-        kotlin_instant_parse_or_null
+        kotlin_instant_parse
     ),
     ne!(
         "Lkotlin/time/Instant$Companion;",

@@ -27,3 +27,30 @@ chrono_unit_const!(days, "DAYS");
 chrono_unit_const!(weeks, "WEEKS");
 chrono_unit_const!(months, "MONTHS");
 chrono_unit_const!(years, "YEARS");
+
+/// `ChronoUnit.valueOf(name)`: the constant itself, so `==` works.
+fn value_of(vm: &mut Vm, args: &[JValue]) -> R {
+    const KNOWN: [&str; 8] = [
+        "MILLIS", "SECONDS", "MINUTES", "HOURS", "DAYS", "WEEKS", "MONTHS", "YEARS",
+    ];
+    let name = jstr(vm, args[0])?;
+    if !KNOWN.contains(&name.as_str()) {
+        let message = format!("No enum constant java.time.temporal.ChronoUnit.{name}");
+        return Err(iae(vm, message));
+    }
+    let class = vm.intern("Ljava/time/temporal/ChronoUnit;");
+    let field = crate::vm::FieldRef {
+        class_desc: class,
+        name: vm.intern(&name),
+        ty: class,
+    };
+    vm.static_field_get(field).map_err(nat_fatal)
+}
+
+pub(crate) const TABLE: &[NativeEntry] = &[ne!(
+    "Ljava/time/temporal/ChronoUnit;",
+    "valueOf",
+    "(Ljava/lang/String;)Ljava/time/temporal/ChronoUnit;",
+    false,
+    value_of
+)];

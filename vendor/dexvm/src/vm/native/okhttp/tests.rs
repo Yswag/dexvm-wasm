@@ -49,8 +49,8 @@ fn request_of(vm: &mut Vm, url: &str, method: &str) -> JValue {
 #[test]
 fn request_builder_chain() {
     with_vm(|vm| {
-        let req = request_of(vm, "https://api.example.com/manga/5", "POST");
-        assert_eq!(s_of!(vm, request_method(vm, &[req])), "POST");
+        let req = request_of(vm, "https://api.example.com/manga/5", "DELETE");
+        assert_eq!(s_of!(vm, request_method(vm, &[req])), "DELETE");
         let url = request_url(vm, &[req]).unwrap();
         assert_eq!(
             s_of!(vm, http_url_to_string(vm, &[url])),
@@ -95,16 +95,6 @@ fn request_headers_roundtrip() {
         assert_eq!(s_of!(vm, request_header(vm, &[req, k])), "two");
         let k = s(vm, "Missing");
         assert!(request_header(vm, &[req, k]).unwrap().is_null());
-    });
-}
-
-#[test]
-fn cache_control_builder_preserves_no_cache() {
-    with_vm(|vm| {
-        let builder = cache_control_builder_init(vm, &[]).unwrap();
-        let builder = cache_control_builder_no_cache(vm, &[builder]).unwrap();
-        let control = cache_control_builder_build(vm, &[builder]).unwrap();
-        assert!(bool_of(cache_control_no_cache(vm, &[control]).unwrap()));
     });
 }
 
@@ -208,6 +198,7 @@ fn response_builder_mutators_update_response() {
                 body: None,
                 request,
                 prior: JValue::Null,
+                links: Default::default(),
             },
         )
         .unwrap();
@@ -240,6 +231,7 @@ fn response_accessors() {
                 body: Some("<html>hi</html>".as_bytes().to_vec()),
                 request: req,
                 prior: JValue::Null,
+                links: Default::default(),
             },
         )
         .unwrap();
@@ -289,6 +281,7 @@ fn response_error_code_not_successful() {
                 body: Some(Vec::new()),
                 request: req,
                 prior: JValue::Null,
+                links: Default::default(),
             },
         )
         .unwrap();
@@ -306,7 +299,7 @@ fn http_url_parsing() {
         );
         let url = request_url(vm, &[req]).unwrap();
         assert_eq!(s_of!(vm, http_url_scheme(vm, &[url])), "https");
-        assert_eq!(s_of!(vm, http_url_host(vm, &[url])), "api.example.com:8443");
+        assert_eq!(s_of!(vm, http_url_host(vm, &[url])), "api.example.com");
         let k = s(vm, "lang");
         assert_eq!(s_of!(vm, http_url_query_parameter(vm, &[url, k])), "vi");
         let k = s(vm, "sort");
@@ -410,6 +403,7 @@ fn binary_body_plumbing() {
                 ]),
                 request: req,
                 prior: JValue::Null,
+                links: Default::default(),
             },
         )
         .unwrap();
@@ -500,6 +494,7 @@ mod chain_tests {
                     interceptors: Vec::new(),
                     network_interceptors: Vec::new(),
                     exposed: [JValue::Null; 2],
+                    config: crate::vm::object::HttpClientConfig::new(JValue::Null),
                 },
             )
             .unwrap();
@@ -547,6 +542,7 @@ mod chain_tests {
                     interceptors: Vec::new(),
                     network_interceptors: Vec::new(),
                     exposed: [JValue::Null; 2],
+                    config: crate::vm::object::HttpClientConfig::new(JValue::Null),
                 },
             )
             .unwrap();

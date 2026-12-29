@@ -565,9 +565,9 @@ test('#2: ZonedDateTime.toLocalDate() returns LocalDate with matching calendar d
       'toLocalDateTime',
       'format',
       'concat',
-      'yyyy-MM-dd\'T\'HH:mm:ss',
+      'yyyy-MM-dd\'T\'HH:mm:ssXXX',
       'yyyy-MM-dd',
-      '2025-03-15T14:30:00',
+      '2025-03-15T14:30:00Z',
       '|',
     ],
     extraTypes: [
@@ -599,12 +599,12 @@ test('#2: ZonedDateTime.toLocalDate() returns LocalDate with matching calendar d
       ins: 1,
       outs: 2,
       insns: [
-        // v0 = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
-        0x001a, sIdx("yyyy-MM-dd'T'HH:mm:ss"),
+        // v0 = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssXXX")
+        0x001a, sIdx("yyyy-MM-dd'T'HH:mm:ssXXX"),
         0x1071, mIdx('Ljava/time/format/DateTimeFormatter;', 'ofPattern'), 0x0000,
         0x000c,
         // v1 = ZonedDateTime.parse("2025-03-15T14:30:00", v0)
-        0x011a, sIdx('2025-03-15T14:30:00'),
+        0x011a, sIdx('2025-03-15T14:30:00Z'),
         0x2071, mIdx('Ljava/time/ZonedDateTime;', 'parse'), 0x0001,
         0x010c,
         // v2 = DateTimeFormatter.ofPattern("yyyy-MM-dd")

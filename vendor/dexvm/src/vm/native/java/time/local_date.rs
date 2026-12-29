@@ -2,30 +2,22 @@
 //! days since epoch.
 
 use super::super::civil::{civil_from_days, days_from_civil, DAY_MS};
+use super::date_time_formatter::{parse_with, text_error};
 use crate::vm::native::*;
 
 /// `LocalDate.parse(text, formatter)`.
 pub(crate) fn localdate_parse(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = charseq_of(vm, args[0])?;
-    let days = match payload(vm, args[1]) {
-        Some(Native::DateFormatter { pattern, .. }) => {
-            super::zoned_date_time::parse_pattern_millis(&text, pattern)
-                .map(|millis| millis.div_euclid(DAY_MS))
-        }
-        _ => return Err(npe(vm)),
-    };
-    let Some(days) = days else {
-        return Err(NatErr::Throw(
-            vm.err_iae(format!("unparseable date: {text}")),
-        ));
-    };
-    alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
+    let (fields, _, strict) = parse_with(vm, args[0], args[1])?;
+    match fields.epoch_day(strict) {
+        Some(days) => alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days)),
+        None => Err(text_error(vm, args[0])),
+    }
 }
 
 pub(crate) fn localdate_at_start_of_day(vm: &mut Vm, args: &[JValue]) -> R {
-    let days = local_day(vm, args[0])?;
-    let millis = days * DAY_MS - super::zone_id::offset_of(vm, args[1]);
-    alloc(vm, "Ljava/time/ZonedDateTime;", Native::EpochMillis(millis))
+    let local = local_day(vm, args[0])? * DAY_MS;
+    let utc = local - super::zone_id::offset_of(vm, args[1], local);
+    super::zoned_date_time::zoned_alloc(vm, "Ljava/time/ZonedDateTime;", utc, args[1])
 }
 
 fn local_day(vm: &mut Vm, date: JValue) -> Result<i64, NatErr> {
@@ -37,20 +29,11 @@ fn local_day(vm: &mut Vm, date: JValue) -> Result<i64, NatErr> {
 
 /// `LocalTime.parse(text, formatter)`: millis since midnight.
 fn localtime_parse(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = charseq_of(vm, args[0])?;
-    let millis = match payload(vm, args[1]) {
-        Some(Native::DateFormatter { pattern, .. }) => {
-            super::zoned_date_time::parse_pattern_millis(&text, pattern)
-        }
-        _ => return Err(npe(vm)),
-    };
-    let Some(millis) = millis else {
-        return Err(NatErr::Throw(
-            vm.err_iae(format!("unparseable time: {text}")),
-        ));
-    };
-    let time = Native::EpochMillis(millis.rem_euclid(DAY_MS));
-    alloc(vm, "Ljava/time/LocalTime;", time)
+    let (fields, _, _) = parse_with(vm, args[0], args[1])?;
+    match fields.milli_of_day() {
+        Some(millis) => alloc(vm, "Ljava/time/LocalTime;", Native::EpochMillis(millis)),
+        None => Err(text_error(vm, args[0])),
+    }
 }
 
 fn localdate_at_time(vm: &mut Vm, args: &[JValue]) -> R {
@@ -265,35 +248,24 @@ fn localdate_to_string(vm: &mut Vm, args: &[JValue]) -> R {
 
 /// `LocalDate.now()` / `now(ZoneId)`.
 pub(crate) fn localdate_now(vm: &mut Vm, args: &[JValue]) -> R {
-    let offset = args
-        .first()
-        .map_or(0, |zone| super::zone_id::offset_of(vm, *zone));
-    let days = (now_millis() + offset).div_euclid(DAY_MS);
+    let days = super::local_date_time::local_now(vm, args).div_euclid(DAY_MS);
     alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
 }
 
 pub(crate) fn localdate_of(vm: &mut Vm, args: &[JValue]) -> R {
-    let y = int_of(vm, args[0]);
-    let m = int_of(vm, args[1]);
-    let d = int_of(vm, args[2]);
-    let days = days_from_civil(y, m, d);
+    let (year, month, day) = (int_of(vm, args[0]), int_of(vm, args[1]), int_of(vm, args[2]));
+    if !(1..=12).contains(&month) || day < 1 || day > local_days_in_month(year, month) {
+        let class = "Ljava/time/DateTimeException;";
+        let message = format!("Invalid date {year}-{month}-{day}");
+        return Err(NatErr::Throw(vm.throwable_of(class, message)));
+    }
+    let days = days_from_civil(year, month, day);
     alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
 }
 
 pub(crate) fn localdate_parse_iso(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = charseq_of(vm, args[0])?;
-    let parts: Vec<&str> = text.trim().split('-').collect();
-    let (Some(y), Some(m), Some(d)) = (
-        parts.first().and_then(|p| p.parse::<i32>().ok()),
-        parts.get(1).and_then(|p| p.parse::<i32>().ok()),
-        parts.get(2).and_then(|p| p.parse::<i32>().ok()),
-    ) else {
-        return Err(NatErr::Throw(
-            vm.err_iae(format!("unparseable date: {text}")),
-        ));
-    };
-    let days = days_from_civil(y, m, d);
-    alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
+    let formatter = lazy_iso_local_date(vm);
+    localdate_parse(vm, &[args[0], formatter])
 }
 
 pub(crate) fn localdate_minus_days(vm: &mut Vm, args: &[JValue]) -> R {
@@ -396,8 +368,52 @@ pub(crate) fn localdate_at_start_of_day_noarg(vm: &mut Vm, args: &[JValue]) -> R
     alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
 }
 
+fn localdate_to_epoch_day(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Long(local_day(vm, args[0])?))
+}
+
+fn localdate_compare_to(vm: &mut Vm, args: &[JValue]) -> R {
+    let a = civil_from_days(local_day(vm, args[0])?);
+    let b = civil_from_days(local_day(vm, args[1])?);
+    let order = [a.0 - b.0, a.1 - b.1, a.2 - b.2];
+    Ok(JValue::Int(
+        order.into_iter().find(|difference| *difference != 0).unwrap_or(0),
+    ))
+}
+
+fn localdate_is_after(vm: &mut Vm, args: &[JValue]) -> R {
+    let after = local_day(vm, args[0])? > local_day(vm, args[1])?;
+    Ok(JValue::Int(i32::from(after)))
+}
+
+/// `MonthDay.of(month, day)`, kept as a day of the leap year 2000.
+fn month_day_of(vm: &mut Vm, args: &[JValue]) -> R {
+    let (month, day) = (int_of(vm, args[0]), int_of(vm, args[1]));
+    if !(1..=12).contains(&month) || day < 1 || day > local_days_in_month(2000, month) {
+        let error = vm.throwable_of(
+            "Ljava/time/DateTimeException;",
+            format!("Invalid month-day: {month}-{day}"),
+        );
+        return Err(NatErr::Throw(error));
+    }
+    let days = days_from_civil(2000, month, day);
+    alloc(vm, "Ljava/time/MonthDay;", Native::LocalDay(days))
+}
+
+fn month_day_at_year(vm: &mut Vm, args: &[JValue]) -> R {
+    let (_, month, day) = civil_from_days(local_day(vm, args[0])?);
+    let year = int_of(vm, args[1]);
+    let days = days_from_civil(year, month, day.min(local_days_in_month(year, month)));
+    alloc(vm, "Ljava/time/LocalDate;", Native::LocalDay(days))
+}
+
 /// Native methods for Ljava/time/LocalDate;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/time/LocalDate;", "toEpochDay", "()J", true, localdate_to_epoch_day),
+    ne!("Ljava/time/LocalDate;", "compareTo", "(Ljava/time/chrono/ChronoLocalDate;)I", true, localdate_compare_to),
+    ne!("Ljava/time/LocalDate;", "isAfter", "(Ljava/time/chrono/ChronoLocalDate;)Z", true, localdate_is_after),
+    ne!("Ljava/time/MonthDay;", "of", "(II)Ljava/time/MonthDay;", false, month_day_of),
+    ne!("Ljava/time/MonthDay;", "atYear", "(I)Ljava/time/LocalDate;", true, month_day_at_year),
     ne!("Ljava/time/LocalDate;", "atTime", "(Ljava/time/LocalTime;)Ljava/time/LocalDateTime;", true, localdate_at_time),
     ne!("Ljava/time/LocalDate;", "getDayOfWeek", "()Ljava/time/DayOfWeek;", true, localdate_get_day_of_week),
     ne!("Ljava/time/LocalDate;", "toString", "()Ljava/lang/String;", true, localdate_to_string),

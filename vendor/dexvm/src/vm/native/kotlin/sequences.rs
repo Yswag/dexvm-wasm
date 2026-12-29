@@ -19,43 +19,89 @@ fn lazy_seq(vm: &mut Vm, source: SeqSource) -> R {
     alloc(vm, SEQ_CLASS, Native::LazySequence(source))
 }
 
-/// `SequencesKt.sequence(block)` — run the builder eagerly and collect every
-/// `yield`/`yieldAll` into an in-memory sequence. `yield` returns immediately
-/// (instead of suspending), which is sufficient for finite builders in this
-/// synchronous VM.
+/// `SequencesKt.sequence(block)`. The block runs only as far as the next
+/// `yield`, so endless builders work.
 pub(super) fn sequences_sequence(vm: &mut Vm, args: &[JValue]) -> R {
-    let block = args[0];
-    let scope = alloc(vm, "Lkotlin/sequences/SequenceScope;", Native::List(Vec::new()))?;
-    vm.invoke_virtual_args(
-        block,
-        "invoke",
-        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        vec![scope, JValue::Null],
-    )
-    .map_err(nat_fatal)?;
-    let items = match payload(vm, scope) {
-        Some(Native::List(items)) => items.clone(),
-        _ => Vec::new(),
+    lazy_seq(vm, SeqSource::Block { block: args[0] })
+}
+
+/// Hands `value` or the elements of `nested` to the consumer and suspends.
+fn scope_suspend(
+    vm: &mut Vm,
+    scope: JValue,
+    new_value: JValue,
+    new_nested: JValue,
+    new_continuation: JValue,
+) -> R {
+    let Some(Native::SequenceScope {
+        value,
+        nested,
+        continuation,
+    }) = payload_mut(vm, scope)
+    else {
+        return Err(npe(vm));
     };
-    seq_alloc(vm, items)
+    *value = new_value;
+    *nested = new_nested;
+    *continuation = new_continuation;
+    Ok(vm.coroutine_suspended_token())
 }
 
 pub(super) fn sequence_scope_yield(vm: &mut Vm, args: &[JValue]) -> R {
-    let value = args[1];
-    match payload_mut(vm, args[0]) {
-        Some(Native::List(items)) => items.push(value),
-        _ => return Err(npe(vm)),
-    }
-    Ok(JValue::Null)
+    scope_suspend(vm, args[0], args[1], JValue::Null, args[2])
 }
 
 pub(super) fn sequence_scope_yield_all(vm: &mut Vm, args: &[JValue]) -> R {
-    let values = coll_elems(vm, args[1])?;
-    match payload_mut(vm, args[0]) {
-        Some(Native::List(items)) => items.extend(values),
-        _ => return Err(npe(vm)),
+    let source = args[1];
+    let iterator = if matches!(payload(vm, source), Some(Native::Iter(_) | Native::SeqIter { .. })) {
+        source
+    } else {
+        let iterable = vm
+            .ensure_class_by_desc("Ljava/util/Iterator;")
+            .map_err(nat_fatal)?;
+        let class = obj_class(vm, source.as_obj());
+        if vm.is_assignable(class, iterable).map_err(nat_fatal)? {
+            source
+        } else {
+            inv_virt(vm, source, "iterator", "()Ljava/util/Iterator;", &[])?
+        }
+    };
+    scope_suspend(vm, args[0], JValue::Null, iterator, args[2])
+}
+
+fn block_next(vm: &mut Vm, block: JValue, scope: JValue) -> Result<Option<JValue>, NatErr> {
+    loop {
+        let Some(Native::SequenceScope {
+            nested,
+            continuation,
+            ..
+        }) = payload(vm, scope)
+        else {
+            return Err(npe(vm));
+        };
+        let (nested, continuation) = (*nested, *continuation);
+        if !nested.is_null_ref() {
+            let more = inv_virt(vm, nested, "hasNext", "()Z", &[])?;
+            if int_of(vm, more) != 0 {
+                return inv_virt(vm, nested, "next", "()Ljava/lang/Object;", &[]).map(Some);
+            }
+        }
+        let result = if continuation.is_null_ref() {
+            let sig = "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+            inv_virt(vm, block, "invoke", sig, &[scope, JValue::Null])?
+        } else {
+            crate::vm::native::kotlinx::coroutines::resume_continuation_chain(vm, continuation)
+                .map_err(nat_fatal)?
+        };
+        if !vm.is_coroutine_suspended(result) {
+            return Ok(None);
+        }
+        if let Some(Native::SequenceScope { value, nested, .. }) = payload(vm, scope) {
+            if nested.is_null_ref() {
+                return Ok(Some(*value));
+            }
+        }
     }
-    Ok(JValue::Null)
 }
 
 fn lazy_op(vm: &mut Vm, upstream: JValue, op: SeqOp) -> R {
@@ -80,6 +126,14 @@ pub(crate) enum SeqIter {
     Generator {
         next: JValue,
         done: bool,
+    },
+    Block {
+        block: JValue,
+        scope: JValue,
+        done: bool,
+    },
+    Guest {
+        iterator: JValue,
     },
     Map {
         up: Box<SeqIter>,
@@ -141,6 +195,8 @@ impl SeqIter {
                 out.push(*next);
             }
             SeqIter::Generator { next, .. } => out.push(*next),
+            SeqIter::Block { block, scope, .. } => out.extend([*block, *scope]),
+            SeqIter::Guest { iterator } => out.push(*iterator),
             SeqIter::Map { up, f }
             | SeqIter::MapIndexed { up, f, .. }
             | SeqIter::MapNotNull { up, f }
@@ -213,6 +269,22 @@ impl SeqIter {
                     return Ok(None);
                 }
                 Ok(Some(v))
+            }
+            SeqIter::Guest { iterator } => {
+                let iterator = *iterator;
+                let more = inv_virt(vm, iterator, "hasNext", "()Z", &[])?;
+                if int_of(vm, more) == 0 {
+                    return Ok(None);
+                }
+                inv_virt(vm, iterator, "next", "()Ljava/lang/Object;", &[]).map(Some)
+            }
+            SeqIter::Block { block, scope, done } => {
+                if *done {
+                    return Ok(None);
+                }
+                let next = block_next(vm, *block, *scope)?;
+                *done = next.is_none();
+                Ok(next)
             }
             SeqIter::Map { up, f } => {
                 let f = *f;
@@ -365,6 +437,10 @@ fn make_seq_iter(vm: &mut Vm, seq: JValue) -> Result<SeqIter, NatErr> {
         _ => None,
     };
     let Some(src) = lazy else {
+        if payload(vm, seq).is_none() && !seq.is_null_ref() {
+            let iterator = inv_virt(vm, seq, "iterator", "()Ljava/util/Iterator;", &[])?;
+            return Ok(SeqIter::Guest { iterator });
+        }
         let items = coll_elems(vm, seq)?;
         return Ok(SeqIter::Items { items, idx: 0 });
     };
@@ -376,6 +452,19 @@ fn make_seq_iter(vm: &mut Vm, seq: JValue) -> Result<SeqIter, NatErr> {
             done: false,
         }),
         SeqSource::Generator { next } => Ok(SeqIter::Generator { next, done: false }),
+        SeqSource::Block { block } => {
+            let scope = Native::SequenceScope {
+                value: JValue::Null,
+                nested: JValue::Null,
+                continuation: JValue::Null,
+            };
+            let scope = alloc(vm, "Lkotlin/sequences/SequenceScope;", scope)?;
+            Ok(SeqIter::Block {
+                block,
+                scope,
+                done: false,
+            })
+        }
         SeqSource::Upstream { upstream, op } => {
             let up = Box::new(make_seq_iter(vm, upstream)?);
             Ok(match op {
@@ -478,26 +567,7 @@ fn sequence_distinct_by(vm: &mut Vm, args: &[JValue]) -> R {
 }
 fn sequence_sorted_with(vm: &mut Vm, args: &[JValue]) -> R {
     let mut values = seq_to_vec(vm, args[0])?;
-    let comparator = args[1];
-    let mut err: Option<NatErr> = None;
-    values.sort_by(|a, b| {
-        match inv_virt(
-            vm,
-            comparator,
-            "compare",
-            "(Ljava/lang/Object;Ljava/lang/Object;)I",
-            &[*a, *b],
-        ) {
-            Ok(r) => r.as_int().cmp(&0),
-            Err(e) => {
-                err = Some(e);
-                Ordering::Equal
-            }
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
+    sort_with(vm, &mut values, args[1])?;
     seq_alloc(vm, values)
 }
 fn sequence_take(vm: &mut Vm, args: &[JValue]) -> R {
@@ -702,7 +772,7 @@ fn sequence_to_set(vm: &mut Vm, args: &[JValue]) -> R {
 }
 fn sequence_to_sorted_set(vm: &mut Vm, args: &[JValue]) -> R {
     let mut values = seq_unique(vm, args[0])?;
-    values.sort_by(|a, b| java_cmp(vm, *a, *b).unwrap_or(Ordering::Equal));
+    sort_natural(vm, &mut values)?;
     alloc(vm, "Ljava/util/HashSet;", Native::Set(values))
 }
 fn sequence_join_to_string_default(vm: &mut Vm, args: &[JValue]) -> R {

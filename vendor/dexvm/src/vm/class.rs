@@ -4,7 +4,7 @@
 //! `java.util.*`, ...) that keiyoushi APKs reference but do not bundle.
 //! A shim class has no bytecode: every method resolves to a native function.
 
-use std::collections::HashMap;
+use crate::vm::fast_map::FastMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::dex::insn::Decoded;
@@ -39,7 +39,7 @@ pub struct Method {
     /// Interned return descriptor.
     pub ret: u32,
     /// Interned argument descriptors (excluding `this`).
-    pub args: Vec<u32>,
+    pub args: Arc<[u32]>,
     pub access_flags: u32,
     pub static_method: bool,
     /// Dex file (index into `Vm::dexes`) this method's bytecode/ids came from.
@@ -208,6 +208,13 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "tachiyomi")]
     shim!(
+        "Leu/kanade/tachiyomi/source/UnmeteredSource;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
         "Leu/kanade/tachiyomi/source/ConfigurableSource;",
         Some("Leu/kanade/tachiyomi/source/Source;"),
         &[],
@@ -286,7 +293,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Leu/kanade/tachiyomi/source/model/FilterList;",
         Some("Ljava/lang/Object;"),
         &[],
-        0
+        0,
+        [],
+        fields = [("list", "Ljava/util/List;")]
     ),
     #[cfg(feature = "tachiyomi")]
     shim!(
@@ -581,7 +590,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         )]
     ),
     #[cfg(feature = "okhttp")]
-    shim!("Lokhttp3/FormBody;", Some("Ljava/lang/Object;"), &[], 0),
+    shim!("Lokhttp3/FormBody;", Some("Lokhttp3/RequestBody;"), &[], 0),
     #[cfg(feature = "okhttp")]
     shim!("Lokio/Okio;", Some("Ljava/lang/Object;"), &[], 0),
     #[cfg(feature = "okhttp")]
@@ -691,11 +700,18 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         Some("Ljava/lang/Object;"),
         &[],
         0,
-        [sdef!(
-            "Companion",
-            "Lokhttp3/RequestBody$Companion;",
-            ShimValue::Lazy(native::lazy_request_body_companion)
-        )]
+        [
+            sdef!(
+                "Companion",
+                "Lokhttp3/RequestBody$Companion;",
+                ShimValue::Lazy(native::lazy_request_body_companion)
+            ),
+            sdef!(
+                "EMPTY",
+                "Lokhttp3/RequestBody;",
+                ShimValue::Lazy(native::lazy_empty_request_body)
+            )
+        ]
     ),
     #[cfg(feature = "okhttp")]
     shim!(
@@ -711,6 +727,11 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0,
         [
+            sdef!(
+                "Companion",
+                "Lokhttp3/CacheControl$Companion;",
+                ShimValue::Lazy(native::lazy_cache_control_companion)
+            ),
             sdef!(
                 "FORCE_NETWORK",
                 "Lokhttp3/CacheControl;",
@@ -768,6 +789,11 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0,
         [
+            sdef!(
+                "ID",
+                "Ljava/lang/String;",
+                ShimValue::Lazy(native::android::lazy_build_id)
+            ),
             sdef!(
                 "MODEL",
                 "Ljava/lang/String;",
@@ -1093,6 +1119,11 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0
     ),
+    shim!("Ljava/net/URISyntaxException;", Some("Ljava/lang/Exception;"), &[], 0),
+    #[cfg(feature = "okhttp")]
+    shim!("Lokhttp3/Authenticator;", None, &[], ACC_INTERFACE | ACC_ABSTRACT),
+    #[cfg(feature = "okhttp")]
+    shim!("Lokhttp3/Route;", Some("Ljava/lang/Object;"), &[], 0),
     shim!(
         "Ljava/lang/InterruptedException;",
         Some("Ljava/lang/Exception;"),
@@ -2604,6 +2635,18 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "tachiyomi")]
     shim!(
+        "Lkotlinx/serialization/internal/InstantSerializer;",
+        Some("Ljava/lang/Object;"),
+        &["Lkotlinx/serialization/KSerializer;"],
+        0,
+        [sdef!(
+            "INSTANCE",
+            "Lkotlinx/serialization/internal/InstantSerializer;",
+            ShimValue::Lazy(native::lazy_instant_serializer)
+        )]
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
         "Lkotlinx/serialization/internal/IntSerializer;",
         Some("Ljava/lang/Object;"),
         &["Lkotlinx/serialization/KSerializer;"],
@@ -3204,6 +3247,18 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "kotlin")]
     shim!(
+        "Lkotlin/reflect/KTypeProjection;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!(
+            "Companion",
+            "Lkotlin/reflect/KTypeProjection$Companion;",
+            ShimValue::Lazy(native::lazy_type_projection_companion)
+        )]
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
         "Lkotlin/reflect/KTypeProjection$Companion;",
         Some("Ljava/lang/Object;"),
         &[],
@@ -3362,6 +3417,11 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
                 "ISO_OFFSET_DATE_TIME",
                 "Ljava/time/format/DateTimeFormatter;",
                 ShimValue::Lazy(native::lazy_iso_offset_date_time)
+            ),
+            sdef!(
+                "ISO_DATE_TIME",
+                "Ljava/time/format/DateTimeFormatter;",
+                ShimValue::Lazy(native::lazy_iso_date_time)
             ),
             sdef!(
                 "ISO_ZONED_DATE_TIME",
@@ -3533,9 +3593,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &[],
         0,
         [
-            sdef!("FILL", "I", ShimValue::Const(JValue::Int(0))),
-            sdef!("STROKE", "I", ShimValue::Const(JValue::Int(1))),
-            sdef!("FILL_AND_STROKE", "I", ShimValue::Const(JValue::Int(2))),
+            sdef!("FILL", "Landroid/graphics/Paint$Style;", ShimValue::Const(JValue::Int(0))),
+            sdef!("STROKE", "Landroid/graphics/Paint$Style;", ShimValue::Const(JValue::Int(1))),
+            sdef!("FILL_AND_STROKE", "Landroid/graphics/Paint$Style;", ShimValue::Const(JValue::Int(2))),
         ]
     ),
     #[cfg(feature = "android")]
@@ -3547,6 +3607,18 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "android")]
     shim!(
+        "Ltachiyomi/decoder/ImageDecoder;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [sdef!(
+            "Companion",
+            "Ltachiyomi/decoder/ImageDecoder$Companion;",
+            ShimValue::Lazy(native::android::lazy_image_decoder_companion)
+        )]
+    ),
+    #[cfg(feature = "android")]
+    shim!(
         "Landroid/graphics/Typeface;",
         Some("Ljava/lang/Object;"),
         &[],
@@ -3554,6 +3626,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         [
             sdef!("DEFAULT", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::android::lazy_typeface_default)),
             sdef!("DEFAULT_BOLD", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::android::lazy_typeface_default_bold)),
+            sdef!("SANS_SERIF", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::android::lazy_typeface_default)),
+            sdef!("SERIF", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::android::lazy_typeface_default)),
+            sdef!("MONOSPACE", "Landroid/graphics/Typeface;", ShimValue::Lazy(native::android::lazy_typeface_default)),
         ]
     ),
     #[cfg(feature = "android")]
@@ -3575,7 +3650,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Landroid/icu/text/BreakIterator;",
         Some("Ljava/lang/Object;"),
         &[],
-        0
+        0,
+        [],
+        fields = [("text", "Ljava/lang/String;"), ("pos", "I"), ("status", "I")]
     ),
     #[cfg(feature = "android")]
     shim!(
@@ -3610,7 +3687,15 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Landroid/icu/text/StringSearch;",
         Some("Landroid/icu/text/SearchIterator;"),
         &[],
-        0
+        0,
+        [],
+        fields = [
+            ("text", "Ljava/lang/String;"),
+            ("pattern", "Ljava/lang/String;"),
+            ("pos", "I"),
+            ("matched", "Ljava/lang/String;"),
+            ("overlap", "Z")
+        ]
     ),
     #[cfg(feature = "android")]
     shim!(
@@ -3645,7 +3730,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Landroid/text/SpannableString;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Ljava/lang/CharSequence;"],
         0
     ),
     #[cfg(feature = "android")]
@@ -3860,6 +3945,8 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     #[cfg(feature = "okhttp")]
     shim!("Lokhttp3/Cache;", Some("Ljava/lang/Object;"), &[], 0),
     #[cfg(feature = "okhttp")]
+    shim!("Lokhttp3/CacheControl$Companion;", Some("Ljava/lang/Object;"), &[], 0),
+    #[cfg(feature = "okhttp")]
     shim!(
         "Lokhttp3/Cookie;",
         Some("Ljava/lang/Object;"),
@@ -4019,7 +4106,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lorg/jsoup/nodes/Attributes;",
         Some("Ljava/lang/Object;"),
-        &[],
+        &["Ljava/lang/Iterable;"],
         0
     ),
     #[cfg(feature = "jsoup")]
@@ -4034,7 +4121,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     #[cfg(feature = "jsoup")]
     shim!(
         "Lorg/jsoup/nodes/TextNode;",
-        Some("Lorg/jsoup/nodes/Node;"),
+        Some("Lorg/jsoup/nodes/LeafNode;"),
         &[],
         0
     ),
@@ -4379,6 +4466,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
             sdef!("FULL", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_full)),
             sdef!("SHORT", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_short)),
             sdef!("NARROW", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_narrow)),
+            sdef!("FULL_STANDALONE", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_full)),
+            sdef!("SHORT_STANDALONE", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_short)),
+            sdef!("NARROW_STANDALONE", "Ljava/time/format/TextStyle;", ShimValue::Lazy(native::lazy_text_style_narrow)),
         ]
     ),
     #[cfg(feature = "tachiyomi")]
@@ -4554,6 +4644,16 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     // interfaces lets interface-dispatch reach them.
     #[cfg(feature = "tachiyomi")]
     shim!(
+        "Lkotlinx/serialization/protobuf/ProtoEncoder;",
+        Some("Ljava/lang/Object;"),
+        &[
+            "Lkotlinx/serialization/encoding/Encoder;",
+            "Lkotlinx/serialization/encoding/CompositeEncoder;",
+        ],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
         "Lkotlinx/serialization/protobuf/ProtoDecoder;",
         Some("Ljava/lang/Object;"),
         &[
@@ -4566,7 +4666,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Lkotlinx/coroutines/CancellableContinuationImpl;",
         Some("Ljava/lang/Object;"),
-        &["Lkotlin/coroutines/Continuation;"],
+        &["Lkotlinx/coroutines/CancellableContinuation;"],
         0
     ),
     #[cfg(feature = "tachiyomi")]
@@ -4751,18 +4851,6 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         0
     ),
     shim!(
-        "Ljava/time/OffsetDateTime;",
-        Some("Ljava/lang/Object;"),
-        &[],
-        0
-    ),
-    shim!(
-        "Ljava/time/ZonedDateTime;",
-        Some("Ljava/lang/Object;"),
-        &[],
-        0
-    ),
-    shim!(
         "Ljava/time/chrono/ChronoLocalDateTime;",
         None,
         &[],
@@ -4860,7 +4948,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     shim!(
         "Ljava/io/BufferedReader;",
-        Some("Ljava/lang/Object;"),
+        Some("Ljava/io/Reader;"),
         &[],
         0
     ),
@@ -4944,7 +5032,9 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         "Ljava/util/TreeMap;",
         Some("Ljava/util/HashMap;"),
         &["Ljava/util/SortedMap;"],
-        0
+        0,
+        [],
+        fields = [("cmp", "Ljava/util/Comparator;")]
     ),
     shim!("Ljava/util/UUID;", Some("Ljava/lang/Object;"), &[], 0),
     shim!("Ljava/math/BigDecimal;", Some("Ljava/lang/Object;"), &[], 0),
@@ -5158,8 +5248,10 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     shim!(
         "Ljava/text/StringCharacterIterator;",
         Some("Ljava/lang/Object;"),
-        &[],
-        0
+        &["Ljava/text/CharacterIterator;"],
+        0,
+        [],
+        fields = [("text", "Ljava/lang/String;")]
     ),
     shim!(
         "Ljavax/crypto/CipherInputStream;",
@@ -5322,7 +5414,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     shim!(
         "Lokhttp3/MultipartBody;",
-        Some("Ljava/lang/Object;"),
+        Some("Lokhttp3/RequestBody;"),
         &[],
         0,
         [
@@ -5479,6 +5571,288 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         &["Ljava/util/List;"],
         ACC_INTERFACE | ACC_ABSTRACT
     ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Lkotlinx/serialization/MissingFieldException;",
+        Some("Lkotlinx/serialization/SerializationException;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Lkotlinx/serialization/json/JsonDecodingException;",
+        Some("Lkotlinx/serialization/SerializationException;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "tachiyomi")]
+    shim!(
+        "Lkotlinx/serialization/json/JsonEncodingException;",
+        Some("Lkotlinx/serialization/SerializationException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Lkotlin/jvm/internal/markers/KMappedMarker;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Lkotlinx/coroutines/CancellableContinuation;",
+        None,
+        &["Lkotlin/coroutines/Continuation;"],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Lkotlin/properties/PropertyDelegateProvider;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
+        "Ljava/time/DateTimeException;",
+        Some("Ljava/lang/RuntimeException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/time/format/DateTimeParseException;",
+        Some("Ljava/time/DateTimeException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/lang/NoSuchFieldError;",
+        Some("Ljava/lang/Error;"),
+        &[],
+        0
+    ),
+    // `Map.withDefault { }`: `getValue` asks `default` for a missing key.
+    shim!(
+        "Lkotlin/collections/MapWithDefaultImpl;",
+        Some("Ljava/util/LinkedHashMap;"),
+        &[],
+        0,
+        [],
+        fields = [("default", "Lkotlin/jvm/functions/Function1;")]
+    ),
+    shim!(
+        "Ljava/util/ArrayList$SubList;",
+        Some("Ljava/util/ArrayList;"),
+        &[],
+        0,
+        [],
+        fields = [("parent", "Ljava/util/List;"), ("offset", "I")]
+    ),
+    shim!(
+        "Ljava/util/MissingResourceException;",
+        Some("Ljava/lang/RuntimeException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/ConcurrentModificationException;",
+        Some("Ljava/lang/RuntimeException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/regex/PatternSyntaxException;",
+        Some("Ljava/lang/IllegalArgumentException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/IdentityHashMap;",
+        Some("Ljava/util/HashMap;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/time/ZonedDateTime;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [],
+        fields = [("zone", "Ljava/time/ZoneId;")]
+    ),
+    shim!(
+        "Ljava/time/OffsetDateTime;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [],
+        fields = [("zone", "Ljava/time/ZoneId;")]
+    ),
+    shim!(
+        "Ljava/text/ParseException;",
+        Some("Ljava/lang/Exception;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/IllegalFormatException;",
+        Some("Ljava/lang/IllegalArgumentException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/IllegalFormatConversionException;",
+        Some("Ljava/util/IllegalFormatException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/UnknownFormatConversionException;",
+        Some("Ljava/util/IllegalFormatException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/util/MissingFormatArgumentException;",
+        Some("Ljava/util/IllegalFormatException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/nio/charset/UnsupportedCharsetException;",
+        Some("Ljava/lang/IllegalArgumentException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/nio/charset/IllegalCharsetNameException;",
+        Some("Ljava/lang/IllegalArgumentException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/io/UnsupportedEncodingException;",
+        Some("Ljava/io/IOException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/security/KeyException;",
+        Some("Ljava/security/GeneralSecurityException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/security/InvalidAlgorithmParameterException;",
+        Some("Ljava/security/GeneralSecurityException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljavax/crypto/NoSuchPaddingException;",
+        Some("Ljava/security/GeneralSecurityException;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/helper/ValidationException;",
+        Some("Ljava/lang/IllegalArgumentException;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/nodes/LeafNode;",
+        Some("Lorg/jsoup/nodes/Node;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/nodes/DataNode;",
+        Some("Lorg/jsoup/nodes/LeafNode;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/nodes/Comment;",
+        Some("Lorg/jsoup/nodes/LeafNode;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/nodes/DocumentType;",
+        Some("Lorg/jsoup/nodes/LeafNode;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/nodes/XmlDeclaration;",
+        Some("Lorg/jsoup/nodes/LeafNode;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "jsoup")]
+    shim!(
+        "Lorg/jsoup/select/Selector$SelectorParseException;",
+        Some("Ljava/lang/IllegalStateException;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/io/Reader;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/io/InputStreamReader;",
+        Some("Ljava/io/Reader;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Ljava/net/URLConnection;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    #[cfg(feature = "android")]
+    shim!(
+        "Landroid/graphics/Paint$FontMetrics;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [],
+        fields = [("top", "F"), ("ascent", "F"), ("descent", "F"), ("bottom", "F"), ("leading", "F")]
+    ),
+    #[cfg(feature = "android")]
+    shim!(
+        "Landroid/graphics/Paint$Join;",
+        Some("Ljava/lang/Enum;"),
+        &[],
+        0,
+        [
+            sdef!("MITER", "Landroid/graphics/Paint$Join;", ShimValue::Const(JValue::Int(0))),
+            sdef!("ROUND", "Landroid/graphics/Paint$Join;", ShimValue::Const(JValue::Int(1))),
+            sdef!("BEVEL", "Landroid/graphics/Paint$Join;", ShimValue::Const(JValue::Int(2))),
+        ]
+    ),
+    #[cfg(feature = "android")]
+    shim!(
+        "Landroid/graphics/Color;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0
+    ),
+    shim!(
+        "Lapp/cash/quickjs/QuickJsException;",
+        Some("Ljava/lang/RuntimeException;"),
+        &[],
+        0
+    ),
+    shim!("Ljava/time/MonthDay;", Some("Ljava/lang/Object;"), &[], 0),
     shim!(
         "Lkotlin/jvm/internal/AdaptedFunctionReference;",
         Some("Lkotlin/jvm/internal/FunctionReferenceImpl;"),
@@ -5639,9 +6013,9 @@ pub struct Class {
     /// Instance fields in declaration order (walk order == offset).
     pub instance_fields: Vec<(u32, u32, u32)>, // (name, ty_desc, access)
     /// (name, ty_desc) -> instance offset. Inherited fields are copied in.
-    pub field_offsets: HashMap<(u32, u32), u32>,
+    pub field_offsets: FastMap<(u32, u32), u32>,
     /// (name, ty_desc) -> (owning class id, offset in that class's `statics`).
-    pub static_fields: HashMap<(u32, u32), (u32, u32)>,
+    pub static_fields: FastMap<(u32, u32), (u32, u32)>,
     /// Own static field values (offset == index).
     pub statics: Vec<JValue>,
     /// Lazy static materializers for shim classes.
@@ -5652,7 +6026,7 @@ pub struct Class {
     pub class_obj: Option<u32>,
     pub methods: Vec<Method>,
     /// (name, sig) -> slot into `methods`.
-    pub dispatch: HashMap<(u32, u32), u32>,
+    pub dispatch: FastMap<(u32, u32), u32>,
 }
 
 impl Class {

@@ -18,8 +18,7 @@ use super::{collections::*, ranges::*, sequences::*, support::*, time::*, tuples
 
 fn regex_init(vm: &mut Vm, args: &[JValue]) -> R {
     let src = jstr(vm, args[1])?;
-    let re =
-        ::fancy_regex::Regex::new(&src).map_err(|e| iae(vm, format!("bad regex {src}: {e}")))?;
+    let re = compile_pattern(vm, &src, 0)?;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -211,8 +210,7 @@ fn anchored_pattern(vm: &mut Vm, args: &[JValue]) -> Result<(fancy_regex::Regex,
         Some(Native::Pattern { re, source }) => (re.clone(), source.clone()),
         _ => return Err(npe(vm)),
     };
-    let anchored = ::fancy_regex::Regex::new(&format!("\\A(?:{source})\\z"))
-        .map_err(|e| iae(vm, format!("bad regex {source}: {e}")))?;
+    let anchored = compile_pattern(vm, &format!("\\A(?:{source})\\z"), 0)?;
     Ok((re, anchored))
 }
 
@@ -468,18 +466,12 @@ fn stringskt_to_int_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-fn kotlin_float_syntax_ok(t: &str) -> bool {
-    matches!(t, "NaN" | "Infinity" | "+Infinity" | "-Infinity")
-        || t.chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
-}
 
 fn stringskt_to_float_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
-    match value.trim().parse::<f32>() {
-        Ok(_) if !kotlin_float_syntax_ok(value.trim()) => Ok(JValue::Null),
-        Ok(value) => boxed(vm, "Ljava/lang/Float;", Native::FloatBox(value)),
-        Err(_) => Ok(JValue::Null),
+    match float_literal(&value).and_then(|text| text.parse::<f32>().ok()) {
+        Some(value) => boxed(vm, "Ljava/lang/Float;", Native::FloatBox(value)),
+        None => Ok(JValue::Null),
     }
 }
 
@@ -814,7 +806,7 @@ fn stringskt_last_index_of_default(vm: &mut Vm, args: &[JValue]) -> R {
     let text = charseq_of(vm, args[0])?;
     let needle = charseq_of(vm, args[1])?;
     let mask = int_of(vm, args[4]);
-    let end_byte = if mask & 2 != 0 || mask & 4 != 0 {
+    let end_byte = if mask & 2 != 0 {
         text.len()
     } else {
         let start = int_of(vm, args[2]);
@@ -825,7 +817,7 @@ fn stringskt_last_index_of_default(vm: &mut Vm, args: &[JValue]) -> R {
         u16_to_byte_offset(&text, (start as usize).saturating_add(needle_u16))
     };
     let hay = &text[..end_byte];
-    let found = if int_of(vm, args[3]) != 0 {
+    let found = if mask & 4 == 0 && int_of(vm, args[3]) != 0 {
         rfind_ignore_case(hay, &needle)
     } else {
         hay.rfind(&needle)
@@ -1530,10 +1522,9 @@ fn stringskt_ends_with_char_default(vm: &mut Vm, args: &[JValue]) -> R {
 
 fn stringskt_to_double_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[0])?;
-    match value.trim().parse::<f64>() {
-        Ok(_) if !kotlin_float_syntax_ok(value.trim()) => Ok(JValue::Null),
-        Ok(value) => boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(value)),
-        Err(_) => Ok(JValue::Null),
+    match float_literal(&value).and_then(|text| text.parse::<f64>().ok()) {
+        Some(value) => boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(value)),
+        None => Ok(JValue::Null),
     }
 }
 
@@ -1568,8 +1559,8 @@ fn stringskt_reversed(vm: &mut Vm, args: &[JValue]) -> R {
 fn stringskt_last_index_of_char_default(vm: &mut Vm, args: &[JValue]) -> R {
     let text = charseq_of(vm, args[0])?;
     let needle = char::from_u32(int_of(vm, args[1]) as u32).unwrap_or('\0');
-    let mask = int_of(vm, args[5]);
-    let end_byte = if mask & 2 != 0 || mask & 4 != 0 {
+    let mask = int_of(vm, args[4]);
+    let end_byte = if mask & 2 != 0 {
         text.len()
     } else {
         let start = int_of(vm, args[2]);
@@ -1578,7 +1569,7 @@ fn stringskt_last_index_of_char_default(vm: &mut Vm, args: &[JValue]) -> R {
         }
         u16_to_byte_offset(&text, (start as usize).saturating_add(needle.len_utf16()))
     };
-    let ignore_case = mask & 0x10 == 0 && int_of(vm, args[3]) != 0;
+    let ignore_case = mask & 4 == 0 && int_of(vm, args[3]) != 0;
     let hay = &text[..end_byte];
     let found = if ignore_case {
         let needle_str = needle.to_string();
@@ -2312,12 +2303,23 @@ fn regex_find(vm: &mut Vm, args: &[JValue]) -> R {
     regex_find_default(vm, &[args[0], args[1], args[2], JValue::Int(0)])
 }
 
+/// `Regex.matchAt(input, index)`: a match that starts exactly there.
+fn regex_match_at(vm: &mut Vm, args: &[JValue]) -> R {
+    let found = regex_find(vm, args)?;
+    let Some(Native::Matcher(state)) = payload(vm, found) else {
+        return Ok(JValue::Null);
+    };
+    let start = utf16_index_to_byte(&state.text, int_of(vm, args[2]) as usize);
+    let hit = state.last.is_some_and(|(at, _)| at == start);
+    Ok(if hit { found } else { JValue::Null })
+}
+
 /// `Regex$Companion.escape(String)` — regex-literal escaping.
 // wasm: Regex$Companion.escape is an instance method (`args[0]` is Companion,
 // `args[1]` is the String to escape).
 fn regex_companion_escape(vm: &mut Vm, args: &[JValue]) -> R {
     let pattern = jstr(vm, args[1])?;
-    Ok(new_str(vm, &fancy_regex::escape(&pattern)))
+    Ok(new_str(vm, &quote_pattern(&pattern)))
 }
 
 /// `MatchResult$Destructured.getMatch()` — re-materializes the wrapped
@@ -2421,6 +2423,7 @@ pub(crate) const KOTLIN_TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/text/Regex;", "replace", "(Ljava/lang/CharSequence;Ljava/lang/String;)Ljava/lang/String;", true, regex_replace),
     ne!("Lkotlin/text/Regex;", "replace", "(Ljava/lang/CharSequence;Lkotlin/jvm/functions/Function1;)Ljava/lang/String;", true, regex_replace_function),
     ne!("Lkotlin/text/Regex;", "matches", "(Ljava/lang/CharSequence;)Z", true, regex_matches),
+    ne!("Lkotlin/text/Regex;", "matchAt", "(Ljava/lang/CharSequence;I)Lkotlin/text/MatchResult;", true, regex_match_at),
     ne!("Lkotlin/text/Regex;", "matchEntire", "(Ljava/lang/CharSequence;)Lkotlin/text/MatchResult;", true, regex_match_entire),
     ne!("Lkotlin/text/Regex;", "containsMatchIn", "(Ljava/lang/CharSequence;)Z", true, regex_contains_match_in),
     ne!("Lkotlin/text/Regex;", "find$default", "(Lkotlin/text/Regex;Ljava/lang/CharSequence;IILjava/lang/Object;)Lkotlin/text/MatchResult;", false, regex_find_default),

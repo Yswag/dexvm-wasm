@@ -394,6 +394,19 @@ pub(crate) fn okio_close(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+/// The bytes a `BufferedSink`, a file or a `Buffer`, collects.
+pub(crate) fn sink_bytes(vm: &mut Vm, sink: JValue) -> Result<&mut Vec<u8>, NatErr> {
+    match payload(vm, sink) {
+        Some(Native::OkioSink { closed: true, .. }) => return Err(ioe(vm, "closed")),
+        Some(Native::OkioSink { .. } | Native::OkioBuf { .. }) => {}
+        _ => return Err(npe(vm)),
+    }
+    match payload_mut(vm, sink) {
+        Some(Native::OkioSink { bytes, .. } | Native::OkioBuf { bytes, .. }) => Ok(bytes),
+        _ => unreachable!("payload checked"),
+    }
+}
+
 pub(crate) fn okio_sink_write_bytes(vm: &mut Vm, args: &[JValue]) -> R {
     let data = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
     let (offset, length) = if args.len() >= 4 {
@@ -406,25 +419,15 @@ pub(crate) fn okio_sink_write_bytes(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(end) = offset.checked_add(length).filter(|end| *end <= data.len()) else {
         return Err(iae(vm, "byte range out of bounds"));
     };
-    let Some(Native::OkioSink { bytes, closed, .. }) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    if *closed {
-        return Err(ioe(vm, "closed"));
-    }
-    bytes.extend_from_slice(&data[offset..end]);
+    sink_bytes(vm, args[0])?
+        .extend_from_slice(&data[offset..end]);
     Ok(args[0])
 }
 
 pub(crate) fn okio_sink_write_utf8(vm: &mut Vm, args: &[JValue]) -> R {
     let value = jstr(vm, args[1])?;
-    let Some(Native::OkioSink { bytes, closed, .. }) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    if *closed {
-        return Err(ioe(vm, "closed"));
-    }
-    bytes.extend_from_slice(value.as_bytes());
+    sink_bytes(vm, args[0])?
+        .extend_from_slice(value.as_bytes());
     Ok(args[0])
 }
 

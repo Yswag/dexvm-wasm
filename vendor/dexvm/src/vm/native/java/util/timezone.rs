@@ -23,51 +23,6 @@ fn tz_id_of(vm: &Vm, v: JValue) -> Option<String> {
     }
 }
 
-// wasm: parse offset in milliseconds for common TimeZone IDs (GMT±HH:MM, UTC, major zones).
-fn tz_offset_ms(id: &str) -> i32 {
-    const HOUR_MS: i32 = 3_600_000;
-    const MIN_MS: i32 = 60_000;
-    let s = id.trim();
-    if s.eq_ignore_ascii_case("UTC") || s.eq_ignore_ascii_case("GMT") || s == "Z" {
-        return 0;
-    }
-    if let Some(rest) = s
-        .strip_prefix("GMT")
-        .or_else(|| s.strip_prefix("UTC"))
-        .or_else(|| if s.starts_with('+') || s.starts_with('-') { Some(s) } else { None })
-    {
-        if let Some(sign) = rest.chars().next().and_then(|c| match c {
-            '+' => Some(1),
-            '-' => Some(-1),
-            _ => None,
-        }) {
-            let body = &rest[1..];
-            let (h, m) = if let Some((hs, ms)) = body.split_once(':') {
-                (hs.parse::<i32>().ok(), ms.parse::<i32>().ok())
-            } else if body.len() == 4 {
-                (body[..2].parse::<i32>().ok(), body[2..].parse::<i32>().ok())
-            } else {
-                (body.parse::<i32>().ok(), Some(0))
-            };
-            if let (Some(hh), Some(mm)) = (h, m) {
-                return sign * (hh * HOUR_MS + mm * MIN_MS);
-            }
-        }
-    }
-    match s {
-        "Asia/Shanghai" | "Asia/Chongqing" | "Asia/Hong_Kong" | "Asia/Taipei" | "Asia/Singapore" | "PRC" | "CTT" => 8 * HOUR_MS,
-        "Asia/Tokyo" | "Asia/Seoul" | "JST" | "KST" => 9 * HOUR_MS,
-        "Asia/Ho_Chi_Minh" | "Asia/Saigon" | "Asia/Bangkok" | "Asia/Jakarta" => 7 * HOUR_MS,
-        "Europe/Moscow" => 3 * HOUR_MS,
-        "Europe/Berlin" | "Europe/Paris" | "CET" => HOUR_MS,
-        "America/New_York" | "EST" => -5 * HOUR_MS,
-        "America/Chicago" | "CST" => -6 * HOUR_MS,
-        "America/Denver" | "MST" => -7 * HOUR_MS,
-        "America/Los_Angeles" | "PST" => -8 * HOUR_MS,
-        _ => 0,
-    }
-}
-
 // wasm:
 pub(crate) fn time_zone_get_id(vm: &mut Vm, args: &[JValue]) -> R {
     let id = tz_id_of(vm, args[0]).ok_or_else(|| npe(vm))?;
@@ -77,13 +32,20 @@ pub(crate) fn time_zone_get_id(vm: &mut Vm, args: &[JValue]) -> R {
 // wasm:
 pub(crate) fn time_zone_get_raw_offset(vm: &mut Vm, args: &[JValue]) -> R {
     let id = tz_id_of(vm, args[0]).ok_or_else(|| npe(vm))?;
-    Ok(JValue::Int(tz_offset_ms(&id)))
+    Ok(JValue::Int(civil::zone_standard_offset(&id) as i32))
+}
+
+/// `getOffset(date)`, daylight saving time included.
+fn time_zone_get_offset(vm: &mut Vm, args: &[JValue]) -> R {
+    let id = tz_id_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    let offset = civil::zone_offset_at(&id, long_of(vm, args[1]));
+    Ok(JValue::Int(offset as i32))
 }
 
 // wasm:
 pub(crate) fn time_zone_to_zone_id(vm: &mut Vm, args: &[JValue]) -> R {
-    let _ = tz_id_of(vm, args[0]).ok_or_else(|| npe(vm))?;
-    alloc(vm, "Ljava/time/ZoneId;", Native::Opaque)
+    let id = tz_id_of(vm, args[0]).ok_or_else(|| npe(vm))?;
+    alloc(vm, "Ljava/time/ZoneId;", Native::Str(id))
 }
 
 /// Native methods for Ljava/util/TimeZone;
@@ -132,7 +94,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "getOffset",
         "(J)I",
         true,
-        time_zone_get_raw_offset
+        time_zone_get_offset
     ),
     // wasm:
     ne!(

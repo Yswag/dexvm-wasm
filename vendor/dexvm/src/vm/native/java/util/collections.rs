@@ -39,31 +39,7 @@ pub(crate) fn collections_identity(_vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn collections_sort(vm: &mut Vm, args: &[JValue]) -> R {
-    let list = args[0].as_obj();
-    let items = match payload(vm, JValue::Obj(list)) {
-        Some(Native::List(items)) => items.clone(),
-        _ => return Err(npe(vm)),
-    };
-    let mut items = items;
-    let mut err: Option<NatErr> = None;
-    items.sort_by(|a, b| match java_cmp(vm, *a, *b) {
-        Ok(o) => o,
-        Err(e) => {
-            err = Some(e);
-            Ordering::Equal
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let Some(n) = payload_mut(vm, JValue::Obj(list)) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::List(dst) => *dst = items,
-        _ => return Err(npe(vm)),
-    }
-    Ok(JValue::Null)
+    list_sort_cmp(vm, &[args[0], JValue::Null])
 }
 
 pub(crate) fn collections_reverse(vm: &mut Vm, args: &[JValue]) -> R {

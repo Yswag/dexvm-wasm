@@ -9,7 +9,9 @@ fn are_equal(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(i32::from(java_equals(vm, args[0], args[1])?)))
 }
 fn are_equal_double(vm: &mut Vm, args: &[JValue]) -> R {
-    let equal = !args[0].is_null_ref() && double_of(vm, args[0]) == double_of(vm, args[1]);
+    let boxed_null = |v: JValue| v.is_null_ref() && !matches!(v, JValue::Double(_));
+    let equal = !args.iter().any(|v| boxed_null(*v))
+        && double_of(vm, args[0]) == double_of(vm, args[1]);
     Ok(JValue::Int(i32::from(equal)))
 }
 fn check_not_null_parameter(vm: &mut Vm, args: &[JValue]) -> R {
@@ -22,6 +24,12 @@ fn check_not_null_parameter(vm: &mut Vm, args: &[JValue]) -> R {
     }
     Ok(JValue::Null)
 }
+fn check_not_null(vm: &mut Vm, args: &[JValue]) -> R {
+    if args[0].is_null_ref() {
+        return Err(npe(vm));
+    }
+    Ok(JValue::Null)
+}
 pub(super) fn throw_uninitialized(vm: &mut Vm, args: &[JValue]) -> R {
     let name = jstr(vm, args[0]).unwrap_or_else(|_| "property".into());
     Err(NatErr::Throw(vm.throwable_of(
@@ -30,6 +38,10 @@ pub(super) fn throw_uninitialized(vm: &mut Vm, args: &[JValue]) -> R {
     )))
 }
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Lkotlin/jvm/internal/Intrinsics;", "checkNotNull", "(Ljava/lang/Object;)V", false, check_not_null),
+    ne!("Lkotlin/jvm/internal/Intrinsics;", "checkNotNull", "(Ljava/lang/Object;Ljava/lang/String;)V", false, check_not_null),
+    ne!("Lkotlin/jvm/internal/Intrinsics;", "checkNotNullExpressionValue", "(Ljava/lang/Object;Ljava/lang/String;)V", false, check_not_null),
+    ne!("Lkotlin/jvm/internal/Intrinsics;", "areEqual", "(DLjava/lang/Double;)Z", false, are_equal_double),
     ne!(
         "Lkotlin/jvm/internal/Intrinsics;",
         "areEqual",

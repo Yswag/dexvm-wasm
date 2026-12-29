@@ -203,7 +203,15 @@ pub(super) fn coroutines_suspended(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(super) fn comparisons_compare_values(vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(JValue::Int(java_cmp(vm, args[0], args[1])? as i32))
+    Ok(JValue::Int(compare_values(vm, args[0], args[1])? as i32))
+}
+
+/// Null sorts before everything else.
+fn compare_values(vm: &mut Vm, a: JValue, b: JValue) -> Result<Ordering, NatErr> {
+    match (a.is_null_ref(), b.is_null_ref()) {
+        (false, false) => java_cmp(vm, a, b),
+        (a_null, b_null) => Ok(b_null.cmp(&a_null)),
+    }
 }
 
 fn make_comparator(vm: &mut Vm, selectors: Vec<JValue>, descending: bool) -> R {
@@ -230,7 +238,70 @@ pub(super) fn comparisons_compare_by_descending(vm: &mut Vm, args: &[JValue]) ->
     make_comparator(vm, vec![args[0]], true)
 }
 
+pub(crate) fn comparator_op(vm: &mut Vm, op: ComparatorOp) -> R {
+    alloc(vm, "Ljava/util/Comparator;", Native::ComparatorOp(op))
+}
+
+/// Runs `comparator`; null is the natural order, as `TreeMap()` has it.
+pub(crate) fn compare_with(
+    vm: &mut Vm,
+    comparator: JValue,
+    a: JValue,
+    b: JValue,
+) -> Result<Ordering, NatErr> {
+    if comparator.is_null_ref() {
+        return java_cmp(vm, a, b);
+    }
+    let sig = "(Ljava/lang/Object;Ljava/lang/Object;)I";
+    let order = inv_virt(vm, comparator, "compare", sig, &[a, b])?;
+    Ok(int_of(vm, order).cmp(&0))
+}
+
+fn comparisons_reverse_order(vm: &mut Vm, _args: &[JValue]) -> R {
+    comparator_op(vm, ComparatorOp::Reverse)
+}
+
+fn comparisons_natural_order(vm: &mut Vm, _args: &[JValue]) -> R {
+    comparator_op(vm, ComparatorOp::Natural)
+}
+
+fn comparisons_then(vm: &mut Vm, args: &[JValue]) -> R {
+    comparator_op(vm, ComparatorOp::Then(args[0], args[1]))
+}
+
+fn comparator_reversed(vm: &mut Vm, args: &[JValue]) -> R {
+    comparator_op(vm, ComparatorOp::Reversed(args[0]))
+}
+
+fn strings_case_insensitive_order(vm: &mut Vm, _args: &[JValue]) -> R {
+    comparator_op(vm, ComparatorOp::IgnoreCase)
+}
+
+pub(crate) fn lazy_type_projection_companion(vm: &mut Vm) -> JValue {
+    opaque_inst(vm, "Lkotlin/reflect/KTypeProjection$Companion;")
+}
+
+fn compare_op(vm: &mut Vm, op: ComparatorOp, a: JValue, b: JValue) -> Result<Ordering, NatErr> {
+    Ok(match op {
+        ComparatorOp::Natural => java_cmp(vm, a, b)?,
+        ComparatorOp::Reverse => java_cmp(vm, b, a)?,
+        ComparatorOp::IgnoreCase => {
+            let (a, b) = (jstr(vm, a)?.to_lowercase(), jstr(vm, b)?.to_lowercase());
+            utf16_cmp(&a, &b)
+        }
+        ComparatorOp::Then(first, second) => match compare_with(vm, first, a, b)? {
+            Ordering::Equal => compare_with(vm, second, a, b)?,
+            order => order,
+        },
+        ComparatorOp::Reversed(inner) => compare_with(vm, inner, b, a)?,
+    })
+}
+
 pub(super) fn comparator_compare(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(Native::ComparatorOp(op)) = payload(vm, args[0]) {
+        let op = *op;
+        return Ok(JValue::Int(compare_op(vm, op, args[1], args[2])? as i32));
+    }
     let (selectors, descending) = match payload(vm, args[0]) {
         Some(Native::Comparator {
             selectors,
@@ -246,7 +317,7 @@ pub(super) fn comparator_compare(vm: &mut Vm, args: &[JValue]) -> R {
         let bv = vm
             .invoke_virtual_args(selector, "invoke", "(Ljava/lang/Object;)Ljava/lang/Object;", vec![b])
             .map_err(nat_fatal)?;
-        let ord = java_cmp(vm, av, bv)?;
+        let ord = compare_values(vm, av, bv)?;
         if ord != Ordering::Equal {
             let ord = if descending {
                 match ord {
@@ -386,6 +457,12 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/comparisons/ComparisonsKt;", "compareBy", "(Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;", false, comparisons_compare_by_single),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "compareByDescending", "(Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;", false, comparisons_compare_by_descending),
     ne!("Ljava/util/Comparator;", "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", true, comparator_compare),
+    ne!("Ljava/util/Comparator;", "reversed", "()Ljava/util/Comparator;", true, comparator_reversed),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "reverseOrder", "()Ljava/util/Comparator;", false, comparisons_reverse_order),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "naturalOrder", "()Ljava/util/Comparator;", false, comparisons_natural_order),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "then", "(Ljava/util/Comparator;Ljava/util/Comparator;)Ljava/util/Comparator;", false, comparisons_then),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "reversed", "(Ljava/util/Comparator;)Ljava/util/Comparator;", false, comparator_reversed),
+    ne!("Lkotlin/text/StringsKt;", "getCASE_INSENSITIVE_ORDER", "(Lkotlin/jvm/internal/StringCompanionObject;)Ljava/util/Comparator;", false, strings_case_insensitive_order),
     ne!("Lkotlin/random/Random;", "nextInt", "(I)I", true, kotlin_random_default_next_int),
     ne!("Lkotlin/random/Random;", "nextInt", "(II)I", true, kotlin_random_default_next_int),
     ne!("Lkotlin/random/Random$Default;", "nextInt", "(I)I", true, kotlin_random_default_next_int),

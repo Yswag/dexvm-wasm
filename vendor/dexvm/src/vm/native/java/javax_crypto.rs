@@ -8,6 +8,18 @@ use hmac::{Hmac, Mac as HmacMac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 
+/// A checked exception of `java.security` or `javax.crypto`.
+fn crypto_err(vm: &mut Vm, class: &str, message: impl Into<String>) -> NatErr {
+    NatErr::Throw(vm.throwable_of(class, message))
+}
+
+const NO_SUCH_ALGORITHM: &str = "Ljava/security/NoSuchAlgorithmException;";
+const INVALID_KEY: &str = "Ljava/security/InvalidKeyException;";
+const INVALID_PARAMETER: &str = "Ljava/security/InvalidAlgorithmParameterException;";
+const BLOCK_SIZE: &str = "Ljavax/crypto/IllegalBlockSizeException;";
+const BAD_PADDING: &str = "Ljavax/crypto/BadPaddingException;";
+const BAD_TAG: &str = "Ljavax/crypto/AEADBadTagException;";
+
 fn byte_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<JValue, NatErr> {
     let data = bytes.into_iter().map(|b| b as i8).collect::<Vec<_>>();
     alloc_arr(vm, "B", data.len(), move || ArrayData::Byte(data))
@@ -43,10 +55,8 @@ pub(crate) fn cipher_get_instance(vm: &mut Vm, args: &[JValue]) -> R {
             | "AES/ECB/NOPADDING"
             | "RSA/ECB/PKCS1PADDING"
     ) {
-        return Err(iae(
-            vm,
-            format!("unsupported Cipher transformation {transformation}"),
-        ));
+        let message = format!("Cannot find any provider supporting {transformation}");
+        return Err(crypto_err(vm, NO_SUCH_ALGORITHM, message));
     }
     alloc(
         vm,
@@ -107,7 +117,7 @@ pub(crate) fn cipher_init(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     if !matches!(key.len(), 16 | 24 | 32) {
-        return Err(iae(vm, "AES key must be 16, 24 or 32 bytes"));
+        return Err(crypto_err(vm, INVALID_KEY, "AES key must be 16, 24 or 32 bytes"));
     }
     let Some(Native::CipherState {
         mode: m,
@@ -143,7 +153,7 @@ fn cipher_init_key(vm: &mut Vm, args: &[JValue]) -> R {
             return Err(npe(vm));
         };
         if !transformation.starts_with("RSA") {
-            return Err(iae(vm, "key type does not match Cipher transformation"));
+            return Err(crypto_err(vm, INVALID_KEY, "key type does not match the transformation"));
         }
         *stored_mode = mode as u8;
         *rsa_modulus = modulus;
@@ -155,7 +165,7 @@ fn cipher_init_key(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     if !matches!(key.len(), 16 | 24 | 32) {
-        return Err(iae(vm, "AES key must be 16, 24 or 32 bytes"));
+        return Err(crypto_err(vm, INVALID_KEY, "AES key must be 16, 24 or 32 bytes"));
     }
     match payload_mut(vm, args[0]) {
         Some(Native::CipherState {
@@ -172,7 +182,7 @@ fn cipher_init_key(vm: &mut Vm, args: &[JValue]) -> R {
             aad.clear();
             Ok(JValue::Null)
         }
-        Some(Native::CipherState { .. }) => Err(iae(vm, "Cipher mode requires parameters")),
+        Some(Native::CipherState { .. }) => Err(crypto_err(vm, INVALID_KEY, "Cipher mode requires parameters")),
         _ => Err(npe(vm)),
     }
 }
@@ -213,7 +223,7 @@ fn aes_block_mode(
     key: &[u8],
     iv: &[u8],
     input: &[u8],
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
     let cbc = transformation.contains("/CBC/");
     let padded =
         transformation.ends_with("PKCS5PADDING") || transformation.ends_with("PKCS7PADDING");
@@ -223,29 +233,29 @@ fn aes_block_mode(
         data.extend(std::iter::repeat_n(padding as u8, padding));
     }
     if !data.len().is_multiple_of(16) {
-        return Err("AES input is not block-aligned");
+        return Err((BLOCK_SIZE, "AES input is not block-aligned"));
     }
     if cbc && iv.len() != 16 {
-        return Err("AES-CBC IV must be 16 bytes");
+        return Err((INVALID_PARAMETER, "AES-CBC IV must be 16 bytes"));
     }
 
     let mut out = Vec::with_capacity(data.len());
     let mut chain = if cbc { iv.to_vec() } else { vec![0; 16] };
     for chunk in data.chunks_exact(16) {
-        let mut block: [u8; 16] = chunk.try_into().map_err(|_| "bad AES block")?;
+        let mut block: [u8; 16] = chunk.try_into().map_err(|_| (BLOCK_SIZE, "bad AES block"))?;
         if mode == 1 {
             if cbc {
                 for (byte, previous) in block.iter_mut().zip(&chain) {
                     *byte ^= previous;
                 }
             }
-            crypt_block(key, &mut block, true).map_err(|_| "invalid AES key")?;
+            crypt_block(key, &mut block, true).map_err(|_| (INVALID_KEY, "invalid AES key"))?;
             if cbc {
                 chain.copy_from_slice(&block);
             }
         } else if mode == 2 {
             let ciphertext = block;
-            crypt_block(key, &mut block, false).map_err(|_| "invalid AES key")?;
+            crypt_block(key, &mut block, false).map_err(|_| (INVALID_KEY, "invalid AES key"))?;
             if cbc {
                 for (byte, previous) in block.iter_mut().zip(&chain) {
                     *byte ^= previous;
@@ -253,12 +263,12 @@ fn aes_block_mode(
                 chain.copy_from_slice(&ciphertext);
             }
         } else {
-            return Err("unsupported Cipher mode");
+            return Err((INVALID_PARAMETER, "unsupported Cipher mode"));
         }
         out.extend_from_slice(&block);
     }
     if mode == 2 && padded {
-        let padding = out.last().copied().ok_or("invalid PKCS padding")? as usize;
+        let padding = out.last().copied().ok_or((BAD_PADDING, "invalid PKCS padding"))? as usize;
         if padding == 0
             || padding > 16
             || padding > out.len()
@@ -266,7 +276,7 @@ fn aes_block_mode(
                 .iter()
                 .all(|byte| usize::from(*byte) == padding)
         {
-            return Err("invalid PKCS padding");
+            return Err((BAD_PADDING, "invalid PKCS padding"));
         }
         out.truncate(out.len() - padding);
     }
@@ -274,15 +284,15 @@ fn aes_block_mode(
 }
 
 // wasm: AES/CTR/NoPadding (standard 128-bit big-endian counter increment, 16/24/32-byte keys).
-fn aes_ctr_mode(key: &[u8], iv: &[u8], input: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn aes_ctr_mode(key: &[u8], iv: &[u8], input: &[u8]) -> Result<Vec<u8>, (&'static str, &'static str)> {
     if iv.len() != 16 {
-        return Err("AES-CTR IV must be 16 bytes");
+        return Err((INVALID_PARAMETER, "AES-CTR IV must be 16 bytes"));
     }
-    let mut counter = u128::from_be_bytes(iv.try_into().map_err(|_| "bad AES-CTR IV")?);
+    let mut counter = u128::from_be_bytes(iv.try_into().map_err(|_| (INVALID_PARAMETER, "bad AES-CTR IV"))?);
     let mut out = Vec::with_capacity(input.len());
     for chunk in input.chunks(16) {
         let mut ks = counter.to_be_bytes();
-        crypt_block(key, &mut ks, true).map_err(|_| "invalid AES key")?;
+        crypt_block(key, &mut ks, true).map_err(|_| (INVALID_KEY, "invalid AES key"))?;
         for (b, k) in chunk.iter().zip(ks.iter()) {
             out.push(b ^ k);
         }
@@ -319,7 +329,7 @@ pub(crate) fn cipher_do_final(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     if mode == 0 {
-        return Err(iae(vm, "Cipher not initialized"));
+        return Err(NatErr::Throw(vm.err_ise("Cipher not initialized")));
     }
     if transformation.starts_with("RSA") {
         let out = super::security::rsa::rsa_pkcs1_encrypt(
@@ -337,7 +347,7 @@ pub(crate) fn cipher_do_final(vm: &mut Vm, args: &[JValue]) -> R {
         match mode {
             2 => gcm
                 .open(&iv, &aad, &input[off..end])
-                .map_err(|_| iae(vm, "GCM operation failed (bad key, tag or AAD)"))?,
+                .map_err(|_| crypto_err(vm, BAD_TAG, "Tag mismatch"))?,
             1 => gcm.seal(&iv, &aad, &input[off..end]),
             _ => return Err(iae(vm, "unsupported cipher mode")),
         }
@@ -346,10 +356,11 @@ pub(crate) fn cipher_do_final(vm: &mut Vm, args: &[JValue]) -> R {
         if mode != 1 && mode != 2 {
             return Err(iae(vm, "unsupported cipher mode"));
         }
-        aes_ctr_mode(&key, &iv, &input[off..end]).map_err(|message| iae(vm, message))?
+        aes_ctr_mode(&key, &iv, &input[off..end])
+            .map_err(|(class, message)| crypto_err(vm, class, message))?
     } else {
         aes_block_mode(&transformation, mode, &key, &iv, &input[off..end])
-            .map_err(|message| iae(vm, message))?
+            .map_err(|(class, message)| crypto_err(vm, class, message))?
     };
     byte_array(vm, out)
 }
@@ -415,6 +426,11 @@ fn secret_key_factory_generate_secret(vm: &mut Vm, args: &[JValue]) -> R {
 
 fn mac_get_instance(vm: &mut Vm, args: &[JValue]) -> R {
     let algorithm = jstr(vm, args[0])?;
+    let known = ["HMACSHA256", "HMACSHA512", "HMACSHA1", "HMACMD5"];
+    if !known.contains(&algorithm.to_ascii_uppercase().as_str()) {
+        let message = format!("Algorithm {algorithm} not available");
+        return Err(crypto_err(vm, NO_SUCH_ALGORITHM, message));
+    }
     alloc(
         vm,
         "Ljavax/crypto/Mac;",
@@ -505,7 +521,11 @@ fn mac_compute(vm: &mut Vm, receiver: JValue, extra: &[u8]) -> R {
         mac.update(&data);
         mac.finalize().into_bytes().to_vec()
     } else {
-        return Err(iae(vm, format!("unsupported Mac algorithm {algorithm}")));
+        return Err(crypto_err(
+            vm,
+            NO_SUCH_ALGORITHM,
+            format!("Algorithm {algorithm} not available"),
+        ));
     };
     byte_array(vm, out)
 }

@@ -830,6 +830,8 @@ pub struct Decoded {
     pub sizes: Arc<[u32]>,
     /// Total number of code units.
     pub words: u32,
+    /// The instruction each code unit belongs to.
+    pub at: Arc<[u32]>,
 }
 
 /// Decode an entire code item into `Insn`s, recording code-unit offsets.
@@ -853,7 +855,12 @@ pub fn decode_all(insns: &[u16]) -> Result<Decoded, DexError> {
         pc = next;
         v.push(insn);
     }
+    let mut at = vec![0; insns.len()];
+    for (index, (start, size)) in u.iter().zip(&s).enumerate() {
+        at[*start as usize..][..*size as usize].fill(index as u32);
+    }
     Ok(Decoded {
+        at: Arc::from(at),
         insns: Arc::from(v),
         units: Arc::from(u),
         sizes: Arc::from(s),

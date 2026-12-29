@@ -88,18 +88,7 @@ fn url_get_host(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::URI(value)) => value.clone(),
         _ => return Err(npe(vm)),
     };
-    if value.starts_with("resource:/") {
-        return Ok(new_str(vm, ""));
-    }
-    let authority = value
-        .split("://")
-        .last()
-        .and_then(|part| part.strip_prefix("//").or(Some(part)))
-        .unwrap_or(&value);
-    Ok(new_str(
-        vm,
-        authority.split(['/', ':']).next().unwrap_or(""),
-    ))
+    Ok(new_str(vm, super::uri::uri_host(&value).unwrap_or("")))
 }
 
 fn url_get_path(vm: &mut Vm, args: &[JValue]) -> R {
@@ -107,16 +96,7 @@ fn url_get_path(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::URI(value)) => value.clone(),
         _ => return Err(npe(vm)),
     };
-    if let Some(path) = value.strip_prefix("resource:") {
-        return Ok(new_str(vm, path));
-    }
-    let after_scheme = value.split("://").last().unwrap_or(&value);
-    let path = if let Some(rest) = after_scheme.strip_prefix("//") {
-        rest.find('/').map(|i| &rest[i..]).unwrap_or("")
-    } else {
-        after_scheme
-    };
-    Ok(new_str(vm, path.split(['?', '#']).next().unwrap_or("")))
+    Ok(new_str(vm, super::uri::split_uri(&value).path))
 }
 
 // wasm: ported from dexvm 0.2.1. Only `resource:` URLs from `Class.getResource`
@@ -137,6 +117,9 @@ fn url_open_stream(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/net/URL;", "toString", "()Ljava/lang/String;", true, super::uri::to_ascii_string),
+    ne!("Ljava/net/URL;", "equals", "(Ljava/lang/Object;)Z", true, super::uri::text_equals),
+    ne!("Ljava/net/URL;", "hashCode", "()I", true, super::uri::text_hash_code),
     ne!(
         "Ljava/net/URL;",
         "openStream",

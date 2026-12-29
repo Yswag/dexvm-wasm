@@ -14,6 +14,12 @@ pub(crate) fn lazy_build_release(vm: &mut Vm) -> JValue {
     vm.alloc_string("14")
 }
 
+pub(crate) fn lazy_image_decoder_companion(vm: &mut Vm) -> JValue {
+    alloc(vm, "Ltachiyomi/decoder/ImageDecoder$Companion;", Native::Opaque).unwrap_or(JValue::Null)
+}
+pub(crate) fn lazy_build_id(vm: &mut Vm) -> JValue {
+    new_str(vm, "UP1A.231005.007")
+}
 pub(crate) fn lazy_build_model(vm: &mut Vm) -> JValue {
     vm.alloc_string("Pixel 8")
 }
@@ -1875,28 +1881,10 @@ fn base64_input_stream_init(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
-/// `JsonReader` is a streaming parser over a `Reader`; the host has no real
-/// reader bridge, so the reader starts empty (hasNext() == false).
-fn json_reader_init(_vm: &mut Vm, _args: &[JValue]) -> R {
-    log::warn!("android.util.JsonReader is not implemented on the host; the reader starts empty");
-    Ok(JValue::Null)
-}
-
-fn json_reader_has_next(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Int(0))
-}
-
-fn json_reader_noop(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Null)
-}
-
-/// `JsonReader.nextString()` / `nextName()`: no tokens on an empty reader.
-fn json_reader_null(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Null)
-}
-
-fn json_reader_next_double(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Double(f64::NAN))
+/// `android.util.JsonReader`: no source in the current corpus uses it; an
+/// unsupported reader throws instead of quietly reading nothing.
+fn json_reader_unsupported(vm: &mut Vm, _args: &[JValue]) -> R {
+    Err(uoe(vm, "android.util.JsonReader is not supported by dexvm"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2346,10 +2334,10 @@ pub(crate) fn lazy_typeface_default_bold(vm: &mut Vm) -> JValue {
 
 fn spannable_string_init(vm: &mut Vm, args: &[JValue]) -> R {
     let s = charseq_of(vm, args[1])?;
-    let Some(n) = payload_mut(vm, args[0]) else {
+    let Some(object) = vm.arena.get_mut(args[0].as_obj()) else {
         return Err(npe(vm));
     };
-    *n = Native::Str(s);
+    object.native = Some(Native::Str(s));
     Ok(JValue::Null)
 }
 
@@ -2370,40 +2358,205 @@ fn pdf_renderer_open_page(vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 // ---------------------------------------------------------------------------
-// android.icu.text stubs
+// android.icu.text: word boundaries, a substring search and a simple collator
 // ---------------------------------------------------------------------------
 
 fn break_iterator_instance(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Landroid/icu/text/BreakIterator;", Native::Opaque)
 }
 
-/// `BreakIterator.first()`: text boundaries are not computed; 0 = start.
-fn break_iterator_first(_vm: &mut Vm, _args: &[JValue]) -> R {
+fn break_iterator_text(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = search_text(vm, args[1], "text").unwrap_or_default();
+    let value = new_str(vm, &text);
+    vm.instance_field_set(args[0].as_obj(), "text", value);
+    vm.instance_field_set(args[0].as_obj(), "pos", JValue::Int(0));
+    Ok(JValue::Null)
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `(start, end, rule status)` of the segment that starts at `from`.
+fn word_segment(text: &str, from: usize) -> Option<(usize, usize, i32, bool)> {
+    let rest = text.get(from..)?;
+    let c = rest.chars().next()?;
+    let word = is_word_char(c);
+    let mut end = from + c.len_utf8();
+    if word {
+        for next in text[end..].chars() {
+            if !is_word_char(next) {
+                break;
+            }
+            end += next.len_utf8();
+        }
+    }
+    let status = if !word {
+        0 // WORD_NONE
+    } else if c.is_ascii_digit() || c.is_numeric() {
+        100 // WORD_NUMBER
+    } else if c as u32 >= 0x2E80 {
+        400 // WORD_IDEO
+    } else {
+        200 // WORD_LETTER
+    };
+    Some((end - (end - from), end, status, word))
+}
+
+fn break_iterator_first(vm: &mut Vm, args: &[JValue]) -> R {
+    vm.instance_field_set(args[0].as_obj(), "pos", JValue::Int(0));
     Ok(JValue::Int(0))
 }
 
-/// `BreakIterator.next()`: no boundary past the start (DONE = -1).
-fn break_iterator_next(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Int(-1))
+fn break_iterator_next(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(text) = search_text(vm, args[0], "text") else {
+        return Ok(JValue::Int(-1));
+    };
+    let pos = match vm.instance_field(args[0].as_obj(), "pos") {
+        Some(JValue::Int(pos)) => pos.max(0) as usize,
+        _ => 0,
+    };
+    let Some((end, status)) = word_segment(&text, pos).map(|(_, end, status, _)| (end, status)) else {
+        return Ok(JValue::Int(-1));
+    };
+    vm.instance_field_set(args[0].as_obj(), "pos", JValue::Int(end as i32));
+    vm.instance_field_set(args[0].as_obj(), "status", JValue::Int(status));
+    Ok(JValue::Int(end as i32))
+}
+
+fn break_iterator_status(vm: &mut Vm, args: &[JValue]) -> R {
+    match vm.instance_field(args[0].as_obj(), "status") {
+        Some(JValue::Int(status)) => Ok(JValue::Int(status)),
+        _ => Ok(JValue::Int(0)),
+    }
 }
 
 fn collator_instance(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Landroid/icu/text/Collator;", Native::Opaque)
+    alloc(vm, "Landroid/icu/text/RuleBasedCollator;", Native::Opaque)
+}
+
+fn collator_compare(vm: &mut Vm, args: &[JValue]) -> R {
+    let a = charseq_of(vm, args[1])?;
+    let b = charseq_of(vm, args[2])?;
+    let order = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(&b));
+    Ok(JValue::Int(match order {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }))
 }
 
 fn normalizer2_instance(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Landroid/icu/text/Normalizer2;", Native::Opaque)
 }
 
-/// `Normalizer2.normalize(CharSequence)`: without normalization, identity.
+/// `Normalizer2.normalize`: the casefold instance folds and normalises.
 fn normalizer2_normalize(vm: &mut Vm, args: &[JValue]) -> R {
-    let s = jstr(vm, args[1])?;
-    Ok(new_str(vm, &s))
+    use unicode_normalization::UnicodeNormalization;
+    let s = charseq_of(vm, args[1])?;
+    let out = s.nfkc().collect::<String>().to_lowercase();
+    Ok(new_str(vm, &out))
 }
 
-/// `SearchIterator.first()` / `next()`: no matches ever (DONE = -1).
-fn search_iterator_done(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Int(-1))
+fn search_text(vm: &Vm, inst: JValue, field: &str) -> Option<String> {
+    let JValue::Obj(id) = inst else {
+        return None;
+    };
+    match vm.instance_field(id, field) {
+        Some(JValue::Obj(text)) => match payload(vm, JValue::Obj(text)) {
+            Some(Native::Str(s)) => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn search_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let pattern = args.get(1).and_then(|v| jstr(vm, *v).ok()).unwrap_or_default();
+    let pattern = new_str(vm, &pattern);
+    let text = args.get(2).and_then(|v| search_text(vm, *v, "text")).unwrap_or_default();
+    let text = new_str(vm, &text);
+    let obj = args[0].as_obj();
+    vm.instance_field_set(obj, "pattern", pattern);
+    vm.instance_field_set(obj, "text", text);
+    vm.instance_field_set(obj, "pos", JValue::Int(0));
+    vm.instance_field_set(obj, "matched", JValue::Null);
+    vm.instance_field_set(obj, "overlap", JValue::Int(0));
+    Ok(JValue::Null)
+}
+
+fn search_set_pattern(vm: &mut Vm, args: &[JValue]) -> R {
+    let pattern = jstr(vm, args[1])?;
+    let value = new_str(vm, &pattern);
+    vm.instance_field_set(args[0].as_obj(), "pattern", value);
+    Ok(JValue::Null)
+}
+
+fn search_set_target(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = search_text(vm, args[1], "text").unwrap_or_default();
+    let value = new_str(vm, &text);
+    vm.instance_field_set(args[0].as_obj(), "text", value);
+    Ok(JValue::Null)
+}
+
+fn search_find(vm: &mut Vm, args: &[JValue], from: usize) -> R {
+    let Some(text) = search_text(vm, args[0], "text") else {
+        return Ok(JValue::Int(-1));
+    };
+    let Some(pattern) = search_text(vm, args[0], "pattern") else {
+        return Ok(JValue::Int(-1));
+    };
+    if pattern.is_empty() {
+        return Ok(JValue::Int(-1));
+    }
+    match text[from.min(text.len())..].find(&pattern) {
+        Some(at) => {
+            let start = from.min(text.len()) + at;
+            let matched = new_str(vm, &pattern);
+            vm.instance_field_set(args[0].as_obj(), "pos", JValue::Int(start as i32));
+            vm.instance_field_set(args[0].as_obj(), "matched", matched);
+            Ok(JValue::Int(start as i32))
+        }
+        None => {
+            vm.instance_field_set(args[0].as_obj(), "matched", JValue::Null);
+            Ok(JValue::Int(-1))
+        }
+    }
+}
+
+fn search_first(vm: &mut Vm, args: &[JValue]) -> R {
+    search_find(vm, args, 0)
+}
+
+fn search_next(vm: &mut Vm, args: &[JValue]) -> R {
+    let Some(text) = search_text(vm, args[0], "text") else {
+        return Ok(JValue::Int(-1));
+    };
+    let pattern_len = search_text(vm, args[0], "pattern").map_or(1, |p| p.len());
+    let pos = match vm.instance_field(args[0].as_obj(), "pos") {
+        Some(JValue::Int(pos)) => pos as usize,
+        _ => 0,
+    };
+    let overlap = matches!(vm.instance_field(args[0].as_obj(), "overlap"), Some(JValue::Int(v)) if v != 0);
+    let after = pos + if overlap { 1 } else { pattern_len };
+    if after > text.len() {
+        vm.instance_field_set(args[0].as_obj(), "matched", JValue::Null);
+        return Ok(JValue::Int(-1));
+    }
+    search_find(vm, args, after)
+}
+
+fn search_set_overlapping(vm: &mut Vm, args: &[JValue]) -> R {
+    let overlapping = bool_of(vm, args[1]);
+    vm.instance_field_set(args[0].as_obj(), "overlap", JValue::Int(i32::from(overlapping)));
+    Ok(JValue::Null)
+}
+
+fn search_matched(vm: &mut Vm, args: &[JValue]) -> R {
+    match vm.instance_field(args[0].as_obj(), "matched") {
+        Some(v) if !v.is_null_ref() => Ok(v),
+        _ => Ok(JValue::Null),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2973,6 +3126,7 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         ui_zero
     ),
     ne!("Landroid/text/Layout;", "getHeight", "()I", true, ui_zero),
+    ne!("Landroid/text/StaticLayout$Builder;", "setLineSpacing", "(FF)Landroid/text/StaticLayout$Builder;", true, static_layout_builder_set),
     ne!(
         "Landroid/text/StaticLayout$Builder;",
         "setBreakStrategy",
@@ -3173,6 +3327,11 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         intent_set_component
     ),
     // ---- android.util ----
+    ne!("Landroid/util/Log;", "v", "(Ljava/lang/String;Ljava/lang/String;)I", false, log_error),
+    ne!("Landroid/util/Log;", "v", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", false, log_error),
+    ne!("Landroid/util/Log;", "i", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", false, log_error),
+    ne!("Landroid/util/Log;", "w", "(Ljava/lang/String;Ljava/lang/String;)I", false, log_error),
+    ne!("Landroid/util/Log;", "w", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I", false, log_error),
     ne!(
         "Landroid/util/Log;",
         "e",
@@ -3235,84 +3394,84 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "<init>",
         "(Ljava/io/Reader;)V",
         true,
-        json_reader_init
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "hasNext",
         "()Z",
         true,
-        json_reader_has_next
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "nextString",
         "()Ljava/lang/String;",
         true,
-        json_reader_null
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "nextName",
         "()Ljava/lang/String;",
         true,
-        json_reader_null
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "peek",
         "()Landroid/util/JsonToken;",
         true,
-        json_reader_null
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "nextDouble",
         "()D",
         true,
-        json_reader_next_double
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "nextNull",
         "()V",
         true,
-        json_reader_noop
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "beginArray",
         "()V",
         true,
-        json_reader_noop
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "beginObject",
         "()V",
         true,
-        json_reader_noop
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "endArray",
         "()V",
         true,
-        json_reader_noop
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "endObject",
         "()V",
         true,
-        json_reader_noop
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/JsonReader;",
         "skipValue",
         "()V",
         true,
-        json_reader_noop
+        json_reader_unsupported
     ),
     ne!(
         "Landroid/util/LruCache;",
@@ -3483,14 +3642,14 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "getRuleStatus",
         "()I",
         true,
-        ui_zero
+        break_iterator_status
     ),
     ne!(
         "Landroid/icu/text/BreakIterator;",
         "setText",
         "(Ljava/text/CharacterIterator;)V",
         true,
-        ui_noop
+        break_iterator_text
     ),
     ne!(
         "Landroid/icu/text/Collator;",
@@ -3499,6 +3658,8 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         false,
         collator_instance
     ),
+    ne!("Landroid/icu/text/Collator;", "compare", "(Ljava/lang/String;Ljava/lang/String;)I", true, collator_compare),
+    ne!("Landroid/icu/text/RuleBasedCollator;", "compare", "(Ljava/lang/String;Ljava/lang/String;)I", true, collator_compare),
     ne!(
         "Landroid/icu/text/RuleBasedCollator;",
         "setCaseLevel",
@@ -3539,49 +3700,49 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "first",
         "()I",
         true,
-        search_iterator_done
+        search_first
     ),
     ne!(
         "Landroid/icu/text/SearchIterator;",
         "next",
         "()I",
         true,
-        search_iterator_done
+        search_next
     ),
     ne!(
         "Landroid/icu/text/SearchIterator;",
         "getMatchedText",
         "()Ljava/lang/String;",
         true,
-        ui_null
+        search_matched
     ),
     ne!(
         "Landroid/icu/text/SearchIterator;",
         "setOverlapping",
         "(Z)V",
         true,
-        ui_noop
+        search_set_overlapping
     ),
     ne!(
         "Landroid/icu/text/StringSearch;",
         "<init>",
         "(Ljava/lang/String;Ljava/text/CharacterIterator;Landroid/icu/text/RuleBasedCollator;)V",
         true,
-        ui_noop
+        search_init
     ),
     ne!(
         "Landroid/icu/text/StringSearch;",
         "setPattern",
         "(Ljava/lang/String;)V",
         true,
-        ui_noop
+        search_set_pattern
     ),
     ne!(
         "Landroid/icu/text/StringSearch;",
         "setTarget",
         "(Ljava/text/CharacterIterator;)V",
         true,
-        ui_noop
+        search_set_target
     ),
     // ---- android.text java.lang.CharSequence variants ----
     ne!(

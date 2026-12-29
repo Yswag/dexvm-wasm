@@ -127,13 +127,13 @@ fn field_index_for(vm: &Vm, descriptor: JValue, field_no: u32) -> Option<i32> {
         ..
     }) = payload(vm, descriptor)
     else {
-        if std::env::var("DEXVM_TRACE").is_ok() {
+        if crate::vm::trace_enabled() {
             eprintln!("PROTO map f{field_no}: no SerialDescriptor payload");
         }
         return Some((field_no as i32) - 1);
     };
 
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let name = match payload(vm, descriptor) {
             Some(Native::SerialDescriptor { name, .. }) => name.clone(),
             _ => String::new(),
@@ -320,7 +320,7 @@ pub(crate) fn p_decode_element_index(vm: &mut Vm, args: &[JValue]) -> PR {
                     *cur_field = Some(field_no);
                     *cur_val = Some(value.clone());
                 }
-                if std::env::var("DEXVM_TRACE").is_ok() {
+                if crate::vm::trace_enabled() {
                     let desc = match &value {
                         WireValue::Varint(i) => format!("varint({i})"),
                         WireValue::Fixed32(u) => format!("fixed32({u})"),
@@ -339,7 +339,7 @@ pub(crate) fn p_decode_element_index(vm: &mut Vm, args: &[JValue]) -> PR {
             }
             None => {
                 // Unknown field: skip it and keep scanning.
-                if std::env::var("DEXVM_TRACE").is_ok() {
+                if crate::vm::trace_enabled() {
                     eprintln!("PROTO decodeElementIndex SKIP unknown field {field_no}");
                 }
                 if let Some(cursor) = dec_cursor(vm, args[0]) {
@@ -355,7 +355,7 @@ fn p_decode_int_element(vm: &mut Vm, args: &[JValue]) -> PR {
         return Err(npe(vm));
     };
     let r = wire_to_int(&v);
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         eprintln!("PROTO int f{f} = {r}");
     }
     Ok(JValue::Int(r))
@@ -369,7 +369,7 @@ fn p_decode_long_element(vm: &mut Vm, args: &[JValue]) -> PR {
 }
 
 fn p_decode_boolean_element(vm: &mut Vm, args: &[JValue]) -> PR {
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         eprintln!("PROTO bool element");
     }
     let Some((_, v)) = take_current(vm, args[0]) else {
@@ -401,7 +401,7 @@ fn p_decode_string_element(vm: &mut Vm, args: &[JValue]) -> PR {
     match v {
         WireValue::Bytes(b) => {
             let s = String::from_utf8_lossy(&b).into_owned();
-            if std::env::var("DEXVM_TRACE").is_ok() {
+            if crate::vm::trace_enabled() {
                 eprintln!("PROTO string f{f} = {s:?}");
             }
             Ok(new_str(vm, &s))
@@ -519,20 +519,40 @@ fn wire_value_as(vm: &mut Vm, v: &WireValue, serializer: JValue) -> PR {
     match payload(vm, serializer) {
         Some(Native::PrimitiveSerializer(kind)) => {
             let kind = *kind;
-            return Ok(match kind {
-                crate::vm::object::PrimitiveSerializerKind::String => match v {
-                    WireValue::Bytes(b) => new_str(vm, &String::from_utf8_lossy(b)),
-                    _ => new_str(vm, ""),
+            let is_bool = vm
+                .class_desc_str(obj_class(vm, serializer.as_obj()))
+                .contains("BooleanSerializer");
+            // The value becomes a list element or a nullable property: boxed.
+            return match kind {
+                PrimitiveSerializerKind::String => match v {
+                    WireValue::Bytes(b) => Ok(new_str(vm, &String::from_utf8_lossy(b))),
+                    _ => Ok(new_str(vm, "")),
                 },
-                crate::vm::object::PrimitiveSerializerKind::Int => JValue::Int(wire_to_int(v)),
-                crate::vm::object::PrimitiveSerializerKind::Long => JValue::Long(wire_to_long(v)),
-                crate::vm::object::PrimitiveSerializerKind::Float => {
-                    JValue::Float(wire_to_double(v) as f32)
+                PrimitiveSerializerKind::Instant => match v {
+                    WireValue::Bytes(b) => {
+                        let text = String::from_utf8_lossy(b).into_owned();
+                        decode_instant(vm, &text)
+                    }
+                    _ => Err(npe(vm)),
+                },
+                PrimitiveSerializerKind::Int if is_bool => {
+                    let value = Native::BoolBox(wire_to_int(v) != 0);
+                    boxed(vm, "Ljava/lang/Boolean;", value)
                 }
-                crate::vm::object::PrimitiveSerializerKind::Double => {
-                    JValue::Double(wire_to_double(v))
+                PrimitiveSerializerKind::Int => {
+                    boxed(vm, "Ljava/lang/Integer;", Native::IntBox(wire_to_int(v)))
                 }
-            });
+                PrimitiveSerializerKind::Long => {
+                    boxed(vm, "Ljava/lang/Long;", Native::LongBox(wire_to_long(v)))
+                }
+                PrimitiveSerializerKind::Float => {
+                    let value = Native::FloatBox(wire_to_double(v) as f32);
+                    boxed(vm, "Ljava/lang/Float;", value)
+                }
+                PrimitiveSerializerKind::Double => {
+                    boxed(vm, "Ljava/lang/Double;", Native::DoubleBox(wire_to_double(v)))
+                }
+            };
         }
         _ => {}
     }
@@ -551,7 +571,7 @@ fn wire_value_as(vm: &mut Vm, v: &WireValue, serializer: JValue) -> PR {
 pub(crate) fn p_decode_serializable_element(vm: &mut Vm, args: &[JValue]) -> PR {
     let serializer = args[3];
 
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let kind = match payload(vm, serializer) {
             Some(Native::ArrayListSerializer { .. }) => "list",
             Some(Native::PrimitiveSerializer(_)) => "primitive",
@@ -705,8 +725,13 @@ fn pb_decode(vm: &mut Vm, args: &[JValue]) -> PR {
         )));
     };
 
+    if let Some(Native::ArrayListSerializer { child }) = payload(vm, serializer) {
+        let child = *child;
+        return decode_root_list(vm, &data, child);
+    }
+
     let fields = parse_wire(&data).map_err(|e| iae(vm, format!("invalid protobuf: {e}")))?;
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         eprintln!(
             "PROTO pb_decode data_len={} fields={} ser_class={}",
             data.len(),
@@ -741,6 +766,46 @@ fn pb_decode(vm: &mut Vm, args: &[JValue]) -> PR {
     invoke_deserialize(vm, serializer, decoder)
 }
 
+/// A list that is not a field: its size, then the elements without tags.
+fn decode_root_list(vm: &mut Vm, data: &[u8], child: JValue) -> PR {
+    let wire_type = match payload(vm, child) {
+        Some(Native::EnumSerializer { .. }) => 0,
+        Some(Native::PrimitiveSerializer(kind)) => match kind {
+            PrimitiveSerializerKind::Int | PrimitiveSerializerKind::Long => 0,
+            PrimitiveSerializerKind::Double => 1,
+            PrimitiveSerializerKind::Float => 5,
+            _ => 2,
+        },
+        _ => 2,
+    };
+    let Some((size, start)) = read_varint(data, 0) else {
+        return list_alloc(vm, Vec::new());
+    };
+    // Tag the elements to read them like a repeated field.
+    let mut tagged = Vec::with_capacity(data.len() * 2);
+    let mut at = start;
+    for _ in 0..size {
+        let end = match wire_type {
+            1 => Some(at + 8),
+            5 => Some(at + 4),
+            0 => read_varint(data, at).map(|(_, used)| at + used),
+            _ => read_varint(data, at).map(|(length, used)| at + used + length as usize),
+        };
+        let Some(element) = end.and_then(|end| data.get(at..end)) else {
+            return Err(iae(vm, "invalid protobuf: unexpected end of input"));
+        };
+        push_tag(&mut tagged, 1, wire_type);
+        tagged.extend_from_slice(element);
+        at += element.len();
+    }
+    let fields = parse_wire(&tagged).map_err(|e| iae(vm, format!("invalid protobuf: {e}")))?;
+    let mut items = Vec::with_capacity(fields.len());
+    for (_, value) in &fields {
+        items.push(wire_value_as(vm, value, child)?);
+    }
+    list_alloc(vm, items)
+}
+
 /// Instance form: `(this, serializer, bytes)`.
 pub(crate) fn pb_decode_instance(vm: &mut Vm, args: &[JValue]) -> PR {
     pb_decode(vm, args)
@@ -751,22 +816,287 @@ pub(crate) fn pb_decode_static(vm: &mut Vm, args: &[JValue]) -> PR {
     pb_decode(vm, args)
 }
 
-/// `encodeToByteArray` — not needed by any keiyoushi source flow we support;
-/// fail loudly rather than silently producing wrong bytes.
-pub(crate) fn pb_encode_unsupported(_vm: &mut Vm, _args: &[JValue]) -> PR {
-    Err(nat_fatal(JvmError::Resolution(
-        "ProtoBuf.encodeToByteArray is not supported".into(),
-    )))
+// ---------------------------------------------------------------------------
+// encoder
+// ---------------------------------------------------------------------------
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn push_tag(out: &mut Vec<u8>, field: u32, wire_type: u8) {
+    push_varint(out, u64::from(field) << 3 | u64::from(wire_type));
+}
+
+fn push_delimited(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    push_tag(out, field, 2);
+    push_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// The field number of an element: its `@ProtoNumber`, else its position.
+fn field_number_of(vm: &Vm, descriptor: JValue, index: i32) -> u32 {
+    let annotated = match payload(vm, descriptor) {
+        Some(Native::SerialDescriptor {
+            element_annotations,
+            ..
+        }) => element_annotations
+            .get(index as usize)
+            .and_then(|annotations| annotations.iter().find_map(|a| anno_field_number(vm, *a))),
+        _ => None,
+    };
+    annotated.unwrap_or(index + 1) as u32
+}
+
+/// `@ProtoType`: `SIGNED` is zigzag and `FIXED` fixed width.
+fn integer_type_of(vm: &mut Vm, descriptor: JValue, index: i32) -> Result<i32, NatErr> {
+    let annotations = match payload(vm, descriptor) {
+        Some(Native::SerialDescriptor {
+            element_annotations,
+            ..
+        }) => element_annotations.get(index as usize).cloned(),
+        _ => None,
+    };
+    let marker = vm
+        .ensure_class_by_desc("Lkotlinx/serialization/protobuf/ProtoType;")
+        .map_err(nat_fatal)?;
+    for annotation in annotations.unwrap_or_default() {
+        let class = obj_class(vm, annotation.as_obj());
+        if vm.is_assignable(class, marker).map_err(nat_fatal)? {
+            let sig = "()Lkotlinx/serialization/protobuf/ProtoIntegerType;";
+            let kind = inv_virt(vm, annotation, "type", sig, &[])?;
+            if let Some(Native::Enum { ordinal, .. }) = payload(vm, kind) {
+                return Ok(*ordinal);
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn encoder_append(vm: &mut Vm, encoder: JValue, bytes: &[u8]) -> PR {
+    match payload_mut(vm, encoder) {
+        Some(Native::ProtoEncoder(out)) => {
+            out.extend_from_slice(bytes);
+            Ok(JValue::Null)
+        }
+        _ => Err(npe(vm)),
+    }
+}
+
+fn e_begin_structure(_vm: &mut Vm, args: &[JValue]) -> PR {
+    Ok(args[0])
+}
+
+fn e_end_structure(_vm: &mut Vm, _args: &[JValue]) -> PR {
+    Ok(JValue::Null)
+}
+
+/// `encodeDefaults` is false in the default `ProtoBuf`.
+fn e_should_encode_default(_vm: &mut Vm, _args: &[JValue]) -> PR {
+    Ok(JValue::Int(0))
+}
+
+fn encode_integer(vm: &mut Vm, args: &[JValue], value: i64, wide: bool) -> PR {
+    let field = field_number_of(vm, args[1], int_of(vm, args[2]));
+    let kind = integer_type_of(vm, args[1], int_of(vm, args[2]))?;
+    let mut out = Vec::new();
+    match (kind, wide) {
+        (2, true) => {
+            push_tag(&mut out, field, 1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        (2, false) => {
+            push_tag(&mut out, field, 5);
+            out.extend_from_slice(&(value as i32).to_le_bytes());
+        }
+        (kind, _) => {
+            push_tag(&mut out, field, 0);
+            let zigzag = ((value << 1) ^ (value >> 63)) as u64;
+            push_varint(&mut out, if kind == 1 { zigzag } else { value as u64 });
+        }
+    }
+    encoder_append(vm, args[0], &out)
+}
+
+fn e_encode_int(vm: &mut Vm, args: &[JValue]) -> PR {
+    let value = i64::from(int_of(vm, args[3]));
+    encode_integer(vm, args, value, false)
+}
+
+fn e_encode_long(vm: &mut Vm, args: &[JValue]) -> PR {
+    let value = long_of(vm, args[3]);
+    encode_integer(vm, args, value, true)
+}
+
+fn e_encode_boolean(vm: &mut Vm, args: &[JValue]) -> PR {
+    let mut out = Vec::new();
+    push_tag(&mut out, field_number_of(vm, args[1], int_of(vm, args[2])), 0);
+    out.push(u8::from(bool_of(vm, args[3])));
+    encoder_append(vm, args[0], &out)
+}
+
+fn e_encode_float(vm: &mut Vm, args: &[JValue]) -> PR {
+    let mut out = Vec::new();
+    push_tag(&mut out, field_number_of(vm, args[1], int_of(vm, args[2])), 5);
+    out.extend_from_slice(&float_of(vm, args[3]).to_le_bytes());
+    encoder_append(vm, args[0], &out)
+}
+
+fn e_encode_double(vm: &mut Vm, args: &[JValue]) -> PR {
+    let mut out = Vec::new();
+    push_tag(&mut out, field_number_of(vm, args[1], int_of(vm, args[2])), 1);
+    out.extend_from_slice(&double_of(vm, args[3]).to_le_bytes());
+    encoder_append(vm, args[0], &out)
+}
+
+fn e_encode_string(vm: &mut Vm, args: &[JValue]) -> PR {
+    let value = jstr(vm, args[3])?;
+    let mut out = Vec::new();
+    let field = field_number_of(vm, args[1], int_of(vm, args[2]));
+    push_delimited(&mut out, field, value.as_bytes());
+    encoder_append(vm, args[0], &out)
+}
+
+fn e_encode_serializable(vm: &mut Vm, args: &[JValue]) -> PR {
+    let mut out = Vec::new();
+    let field = field_number_of(vm, args[1], int_of(vm, args[2]));
+    push_field(vm, &mut out, field, args[3], args[4])?;
+    encoder_append(vm, args[0], &out)
+}
+
+/// Writes one field; a list is a repeated field, a map a list of entries, and
+/// null is an absent field.
+fn push_field(
+    vm: &mut Vm,
+    out: &mut Vec<u8>,
+    field: u32,
+    serializer: JValue,
+    value: JValue,
+) -> Result<(), NatErr> {
+    if value.is_null_ref() {
+        return Ok(());
+    }
+    if let Some(bytes) = bytes_of(vm, value) {
+        push_delimited(out, field, &bytes);
+        return Ok(());
+    }
+    match payload(vm, serializer) {
+        Some(Native::NullableSerializer { inner }) => {
+            let inner = *inner;
+            push_field(vm, out, field, inner, value)
+        }
+        Some(Native::ArrayListSerializer { child }) => {
+            let child = *child;
+            for item in coll_elems(vm, value)? {
+                push_field(vm, out, field, child, item)?;
+            }
+            Ok(())
+        }
+        Some(Native::LinkedHashMapSerializer { key, value: values }) => {
+            let (keys, values) = (*key, *values);
+            for (key, value) in map_pairs(vm, value)? {
+                let mut entry = Vec::new();
+                push_field(vm, &mut entry, 1, keys, key)?;
+                push_field(vm, &mut entry, 2, values, value)?;
+                push_delimited(out, field, &entry);
+            }
+            Ok(())
+        }
+        Some(Native::EnumSerializer { values, .. }) => {
+            let index = values.iter().position(|constant| *constant == value);
+            push_tag(out, field, 0);
+            push_varint(out, index.unwrap_or(0) as u64);
+            Ok(())
+        }
+        Some(Native::PrimitiveSerializer(kind)) => {
+            match kind {
+                PrimitiveSerializerKind::String | PrimitiveSerializerKind::Instant => {
+                    let text = to_string_of(vm, value)?;
+                    push_delimited(out, field, text.as_bytes());
+                }
+                // Booleans share the kind of integers.
+                PrimitiveSerializerKind::Int | PrimitiveSerializerKind::Long => {
+                    push_tag(out, field, 0);
+                    let number = match payload(vm, value) {
+                        Some(Native::BoolBox(b)) => i64::from(*b),
+                        _ => long_of(vm, value),
+                    };
+                    push_varint(out, number as u64);
+                }
+                PrimitiveSerializerKind::Float => {
+                    push_tag(out, field, 5);
+                    out.extend_from_slice(&float_of(vm, value).to_le_bytes());
+                }
+                PrimitiveSerializerKind::Double => {
+                    push_tag(out, field, 1);
+                    out.extend_from_slice(&double_of(vm, value).to_le_bytes());
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let message = encode_message(vm, serializer, value)?;
+            push_delimited(out, field, &message);
+            Ok(())
+        }
+    }
+}
+
+fn encode_message(vm: &mut Vm, serializer: JValue, value: JValue) -> Result<Vec<u8>, NatErr> {
+    let encoder = alloc(vm, PROTO_ENCODER, Native::ProtoEncoder(Vec::new()))?;
+    let sig = "(Lkotlinx/serialization/encoding/Encoder;Ljava/lang/Object;)V";
+    inv_virt(vm, serializer, "serialize", sig, &[encoder, value])?;
+    match payload_mut(vm, encoder) {
+        Some(Native::ProtoEncoder(bytes)) => Ok(std::mem::take(bytes)),
+        _ => Err(npe(vm)),
+    }
+}
+
+fn pb_encode(vm: &mut Vm, args: &[JValue]) -> PR {
+    let bytes = match payload(vm, args[1]) {
+        Some(Native::ArrayListSerializer { child }) => {
+            let child = *child;
+            let items = coll_elems(vm, args[2])?;
+            let mut bytes = Vec::new();
+            push_varint(&mut bytes, items.len() as u64);
+            for item in items {
+                let mut field = Vec::new();
+                push_field(vm, &mut field, 1, child, item)?;
+                // Without the tag, one byte.
+                bytes.extend_from_slice(field.get(1..).unwrap_or(&[]));
+            }
+            bytes
+        }
+        _ => encode_message(vm, args[1], args[2])?,
+    };
+    let bytes: Vec<i8> = bytes.into_iter().map(|b| b as i8).collect();
+    alloc_arr(vm, "B", bytes.len(), move || ArrayData::Byte(bytes))
 }
 
 // ---------------------------------------------------------------------------
 // native table
 // ---------------------------------------------------------------------------
 
+pub(crate) const PROTO_ENCODER: &str = "Lkotlinx/serialization/protobuf/ProtoEncoder;";
 pub(crate) const PROTO_DECODER: &str = "Lkotlinx/serialization/protobuf/ProtoDecoder;";
 pub(crate) const PROTO_BUF: &str = "Lkotlinx/serialization/protobuf/ProtoBuf;";
 
 pub(crate) static PROTO_TABLE: &[NativeEntry] = &[
+    ne!(PROTO_ENCODER, "beginStructure", "(Lkotlinx/serialization/descriptors/SerialDescriptor;)Lkotlinx/serialization/encoding/CompositeEncoder;", true, e_begin_structure),
+    ne!(PROTO_ENCODER, "endStructure", "(Lkotlinx/serialization/descriptors/SerialDescriptor;)V", true, e_end_structure),
+    ne!(PROTO_ENCODER, "shouldEncodeElementDefault", "(Lkotlinx/serialization/descriptors/SerialDescriptor;I)Z", true, e_should_encode_default),
+    ne!(PROTO_ENCODER, "encodeIntElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;II)V", true, e_encode_int),
+    ne!(PROTO_ENCODER, "encodeLongElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;IJ)V", true, e_encode_long),
+    ne!(PROTO_ENCODER, "encodeBooleanElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;IZ)V", true, e_encode_boolean),
+    ne!(PROTO_ENCODER, "encodeFloatElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;IF)V", true, e_encode_float),
+    ne!(PROTO_ENCODER, "encodeDoubleElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;ID)V", true, e_encode_double),
+    ne!(PROTO_ENCODER, "encodeStringElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;ILjava/lang/String;)V", true, e_encode_string),
+    ne!(PROTO_ENCODER, "encodeSerializableElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;ILkotlinx/serialization/SerializationStrategy;Ljava/lang/Object;)V", true, e_encode_serializable),
+    ne!(PROTO_ENCODER, "encodeNullableSerializableElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;ILkotlinx/serialization/SerializationStrategy;Ljava/lang/Object;)V", true, e_encode_serializable),
     ne!(
         PROTO_DECODER,
         "beginStructure",
@@ -831,6 +1161,7 @@ pub(crate) static PROTO_TABLE: &[NativeEntry] = &[
         true,
         p_decode_bytes_element
     ),
+    ne!(PROTO_DECODER, "decodeNullableSerializableElement", "(Lkotlinx/serialization/descriptors/SerialDescriptor;ILkotlinx/serialization/DeserializationStrategy;Ljava/lang/Object;)Ljava/lang/Object;", true, p_decode_serializable_element),
     ne!(
         PROTO_DECODER,
         "decodeSerializableElement",
@@ -894,6 +1225,6 @@ pub(crate) static PROTO_TABLE: &[NativeEntry] = &[
         "encodeToByteArray",
         "(Lkotlinx/serialization/SerializationStrategy;Ljava/lang/Object;)[B",
         true,
-        pb_encode_unsupported
+        pb_encode
     ),
 ];

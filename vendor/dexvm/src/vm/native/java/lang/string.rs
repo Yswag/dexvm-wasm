@@ -111,6 +111,11 @@ pub(crate) fn encode_bytes(s: &str, charset: &str) -> Vec<i8> {
     if matches!(up.as_str(), "UTF-16LE" | "UTF16LE" | "UTF_16LE") {
         return s.encode_utf16().flat_map(|u| u.to_le_bytes()).map(|b| b as i8).collect();
     }
+    if matches!(up.as_str(), "UTF-16" | "UTF16" | "UTF_16") {
+        // Big endian behind a byte order mark.
+        let units = std::iter::once(0xFEFF).chain(s.encode_utf16());
+        return units.flat_map(u16::to_be_bytes).map(|b| b as i8).collect();
+    }
     if matches!(up.as_str(), "UTF-16BE" | "UTF16BE" | "UTF_16BE") {
         return s.encode_utf16().flat_map(|u| u.to_be_bytes()).map(|b| b as i8).collect();
     }
@@ -460,7 +465,7 @@ pub(crate) fn string_split(vm: &mut Vm, args: &[JValue]) -> R {
     } else {
         0
     };
-    let re = Regex::new(&re_str).map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
+    let re = compile_pattern(vm, &re_str, 0)?;
     let parts = split_java(&re, &s, limit);
     str_array(vm, parts)
 }
@@ -492,8 +497,7 @@ pub(crate) fn string_compare_to_ignore_case(vm: &mut Vm, args: &[JValue]) -> R {
 pub(crate) fn string_matches(vm: &mut Vm, args: &[JValue]) -> R {
     let s = jstr(vm, args[0])?;
     let re_str = jstr(vm, args[1])?;
-    let re = Regex::new(&format!("\\A(?:{re_str})\\z"))
-        .map_err(|e| iae(vm, format!("PatternSyntaxException: {e}")))?;
+    let re = compile_pattern(vm, &format!("\\A(?:{re_str})\\z"), 0)?;
     Ok(JValue::Int(i32::from(re.is_match(&s).unwrap_or(false))))
 }
 
@@ -515,137 +519,293 @@ pub(crate) fn string_intern(_vm: &mut Vm, args: &[JValue]) -> R {
     Ok(args[0])
 }
 
+/// One `%[index$][flags][width][.precision]conversion`.
+#[derive(Default)]
+struct FormatSpec {
+    index: Option<usize>,
+    flags: String,
+    width: usize,
+    precision: Option<usize>,
+    conversion: char,
+}
+
+impl FormatSpec {
+    /// Reads what follows a `%`.
+    fn read(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Self> {
+        let mut spec = FormatSpec::default();
+        let number = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+            let mut digits = String::new();
+            while let Some(c) = chars.next_if(char::is_ascii_digit) {
+                digits.push(c);
+            }
+            digits.parse::<usize>().ok()
+        };
+        // A leading 0 is a flag, any other number an index or the width.
+        if chars.peek().is_some_and(|c| ('1'..='9').contains(c)) {
+            let value = number(chars);
+            if chars.next_if_eq(&'$').is_some() {
+                spec.index = value;
+            } else {
+                spec.width = value?;
+            }
+        }
+        if spec.width == 0 {
+            while let Some(c) = chars.next_if(|c| "-#+ 0,(".contains(*c)) {
+                spec.flags.push(c);
+            }
+            spec.width = number(chars).unwrap_or(0);
+        }
+        if chars.next_if_eq(&'.').is_some() {
+            spec.precision = Some(number(chars)?);
+        }
+        spec.conversion = chars.next()?;
+        Some(spec)
+    }
+
+    fn has(&self, flag: char) -> bool {
+        self.flags.contains(flag)
+    }
+
+    /// Adds the sign, grouping and zero padding to the digits of a number.
+    fn number(&self, negative: bool, digits: String) -> String {
+        let digits = if self.has(',') { comma_group(digits) } else { digits };
+        let (prefix, suffix) = match negative {
+            true if self.has('(') => ("(", ")"),
+            true => ("-", ""),
+            false if self.has('+') => ("+", ""),
+            false if self.has(' ') => (" ", ""),
+            false => ("", ""),
+        };
+        let used = prefix.len() + digits.len() + suffix.len();
+        let zeros = if self.has('0') { self.width.saturating_sub(used) } else { 0 };
+        format!("{prefix}{}{digits}{suffix}", "0".repeat(zeros))
+    }
+}
+
+/// The shortest decimal digits of `value` and the position of the point.
+fn decimal_digits(value: f64) -> (Vec<u8>, i32) {
+    let text = format!("{:e}", value.abs());
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let digits = mantissa.bytes().filter(|b| *b != b'.').map(|b| b - b'0').collect();
+    (digits, exponent.parse::<i32>().unwrap_or(0) + 1)
+}
+
+/// Rounds half up to `keep` digits; may move the point.
+fn round_digits(digits: &mut Vec<u8>, point: &mut i32, keep: i32) {
+    if keep < 0 || keep as usize >= digits.len() {
+        if keep < 0 {
+            digits.clear();
+        }
+        return;
+    }
+    let up = digits[keep as usize] >= 5;
+    digits.truncate(keep as usize);
+    if up {
+        for digit in digits.iter_mut().rev() {
+            if *digit < 9 {
+                *digit += 1;
+                return;
+            }
+            *digit = 0;
+        }
+        digits.insert(0, 1);
+        *point += 1;
+    }
+}
+
+fn digit_text(digits: &[u8], from: i32, count: usize) -> String {
+    (from..from + count as i32)
+        .map(|at| {
+            let digit = usize::try_from(at).ok().and_then(|at| digits.get(at));
+            char::from(b'0' + digit.copied().unwrap_or(0))
+        })
+        .collect()
+}
+
+/// The digits of `%.{precision}f` for a finite value, without its sign.
+fn fixed_text(value: f64, precision: usize) -> String {
+    let (mut digits, mut point) = decimal_digits(value);
+    let keep = point + precision as i32;
+    round_digits(&mut digits, &mut point, keep);
+    let whole = if point > 0 { digit_text(&digits, 0, point as usize) } else { "0".into() };
+    if precision == 0 {
+        return whole;
+    }
+    format!("{whole}.{}", digit_text(&digits, point, precision))
+}
+
+/// The digits of `%.{precision}e` for a finite value, without its sign.
+fn scientific_text(value: f64, precision: usize) -> String {
+    let (mut digits, mut point) = decimal_digits(value);
+    round_digits(&mut digits, &mut point, precision as i32 + 1);
+    let exponent = if value == 0.0 { 0 } else { point - 1 };
+    let sign = if exponent < 0 { '-' } else { '+' };
+    let fraction = digit_text(&digits, 1, precision);
+    let dot = if precision == 0 { "" } else { "." };
+    let first = digit_text(&digits, 0, 1);
+    format!("{first}{dot}{fraction}e{sign}{:02}", exponent.abs())
+}
+
+/// Formats one argument, not yet padded to the width.
+fn format_argument(vm: &mut Vm, spec: &FormatSpec, arg: JValue) -> Result<String, NatErr> {
+    let conversion = spec.conversion.to_ascii_lowercase();
+    if conversion == 'b' {
+        return Ok(match payload(vm, arg) {
+            Some(Native::BoolBox(b)) => b.to_string(),
+            _ => (!arg.is_null_ref()).to_string(),
+        });
+    }
+    if arg.is_null() {
+        return Ok("null".into());
+    }
+    let mismatch = |vm: &mut Vm| {
+        let class = match arg {
+            JValue::Obj(id) => vm.class_desc_str(obj_class(vm, id)),
+            _ => "java.lang.Integer".into(),
+        };
+        let error = "Ljava/util/IllegalFormatConversionException;";
+        NatErr::Throw(vm.throwable_of(error, format!("{} != {class}", spec.conversion)))
+    };
+    // Integral arguments as value, width in bits.
+    let integral = match (arg, payload(vm, arg)) {
+        (JValue::Int(i), _) => Some((i64::from(i), 32)),
+        (JValue::Long(l), _) => Some((l, 64)),
+        (_, Some(Native::IntBox(i))) => Some((i64::from(*i), 32)),
+        (_, Some(Native::LongBox(l))) => Some((*l, 64)),
+        (_, Some(Native::ShortBox(s))) => Some((i64::from(*s), 16)),
+        (_, Some(Native::ByteBox(b))) => Some((i64::from(*b), 8)),
+        _ => None,
+    };
+    let big = match payload(vm, arg) {
+        Some(Native::BigInt(value)) => Some(value.clone()),
+        _ => None,
+    };
+    let floating = match (arg, payload(vm, arg)) {
+        (JValue::Double(d), _) => Some(d),
+        (_, Some(Native::DoubleBox(d))) => Some(*d),
+        // A float prints with its own digits, not with those of the double.
+        (JValue::Float(x), _) => fmt_f32(x).parse().ok(),
+        (_, Some(Native::FloatBox(x))) => fmt_f32(*x).parse().ok(),
+        (_, Some(Native::BigDecimal { .. })) => to_string_of(vm, arg)?.parse().ok(),
+        _ => None,
+    };
+    Ok(match conversion {
+        's' => {
+            let text = to_string_of(vm, arg)?;
+            match spec.precision {
+                Some(max) => text.chars().take(max).collect(),
+                None => text,
+            }
+        }
+        'h' => format!("{:x}", java_hash(vm, arg)),
+        'c' => match (integral, payload(vm, arg)) {
+            (_, Some(Native::CharBox(c))) => u16str(&[*c]),
+            (Some((code, _)), _) => char::from_u32(code as u32).map(String::from).unwrap_or_default(),
+            _ => return Err(mismatch(vm)),
+        },
+        'd' => match (integral, big) {
+            (Some((value, _)), _) => spec.number(value < 0, value.unsigned_abs().to_string()),
+            (_, Some(value)) => {
+                let text = value.to_string();
+                spec.number(text.starts_with('-'), text.trim_start_matches('-').to_string())
+            }
+            _ => return Err(mismatch(vm)),
+        },
+        'x' | 'o' => {
+            let digits = match (integral, big) {
+                (Some((value, bits)), _) => {
+                    let value = value as u64 & (u64::MAX >> (64 - bits));
+                    if conversion == 'x' { format!("{value:x}") } else { format!("{value:o}") }
+                }
+                (_, Some(value)) => value.to_str_radix(if conversion == 'x' { 16 } else { 8 }),
+                _ => return Err(mismatch(vm)),
+            };
+            let digits = match (spec.has('#'), conversion) {
+                (true, 'x') => format!("0x{digits}"),
+                (true, _) => format!("0{digits}"),
+                _ => digits,
+            };
+            let zeros = if spec.has('0') { spec.width.saturating_sub(digits.len()) } else { 0 };
+            format!("{}{digits}", "0".repeat(zeros))
+        }
+        'f' | 'e' | 'g' => {
+            let Some(value) = floating else {
+                return Err(mismatch(vm));
+            };
+            if !value.is_finite() {
+                return Ok(fmt_f64(value));
+            }
+            let precision = spec.precision.unwrap_or(6);
+            let digits = match conversion {
+                'f' => fixed_text(value, precision),
+                'e' => scientific_text(value, precision),
+                _ if value != 0.0 && !(1e-4..10f64.powi(precision as i32)).contains(&value.abs()) => {
+                    scientific_text(value, precision.max(1) - 1)
+                }
+                _ => {
+                    let point = decimal_digits(value).1.max(0) as usize;
+                    fixed_text(value, precision.max(1).saturating_sub(point))
+                }
+            };
+            spec.number(value.is_sign_negative(), digits)
+        }
+        other => {
+            let error = "Ljava/util/UnknownFormatConversionException;";
+            let message = format!("Conversion = '{other}'");
+            return Err(NatErr::Throw(vm.throwable_of(error, message)));
+        }
+    })
+}
+
 pub(crate) fn string_format(vm: &mut Vm, args: &[JValue]) -> R {
     let fmt_off = if args.len() >= 3 { 1 } else { 0 };
     let fmt = jstr(vm, args[fmt_off])?;
-    let varargs = args.get(fmt_off + 1).copied();
-    let items: Vec<JValue> = match varargs {
-        Some(JValue::Obj(id)) => match payload(vm, JValue::Obj(id)) {
-            Some(Native::Array(ArrayData::Obj(items))) => items.clone(),
-            _ => Vec::new(),
-        },
+    let items = match args.get(fmt_off + 1).and_then(|v| payload(vm, *v)) {
+        Some(Native::Array(ArrayData::Obj(items))) => items.clone(),
         _ => Vec::new(),
     };
-    let mut argi = 0usize;
+    let mut next = 0usize;
     let mut out = String::new();
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
-            i += 1;
             continue;
         }
-        i += 1;
-        if i >= chars.len() {
-            break;
-        }
-        match chars[i] {
-            '%' => {
-                out.push('%');
-                i += 1;
-            }
+        let Some(spec) = FormatSpec::read(&mut chars) else {
+            let error = "Ljava/util/UnknownFormatConversionException;";
+            return Err(NatErr::Throw(vm.throwable_of(error, "Conversion = '%'")));
+        };
+        let text = match spec.conversion {
             'n' => {
                 out.push('\n');
-                i += 1;
+                continue;
             }
+            '%' => "%".to_string(),
             _ => {
-                let mut explicit: Option<usize> = None;
-                let mut j = i;
-                if chars[j].is_ascii_digit() {
-                    let mut k = j;
-                    let mut n = String::new();
-                    while k < chars.len() && chars[k].is_ascii_digit() {
-                        n.push(chars[k]);
-                        k += 1;
+                let index = match spec.index {
+                    Some(index) => index.saturating_sub(1),
+                    None => {
+                        next += 1;
+                        next - 1
                     }
-                    if chars.get(k) == Some(&'$') {
-                        explicit = n.parse::<usize>().ok().map(|n| n.saturating_sub(1));
-                        j = k + 1;
-                    }
-                }
-                let mut flags = String::new();
-                while j < chars.len() && matches!(chars[j], '-' | '0' | '+' | ' ' | ',' | '(') {
-                    flags.push(chars[j]);
-                    j += 1;
-                }
-                let mut width_s = String::new();
-                while j < chars.len() && chars[j].is_ascii_digit() {
-                    width_s.push(chars[j]);
-                    j += 1;
-                }
-                let mut prec: Option<usize> = None;
-                if j < chars.len() && chars[j] == '.' {
-                    j += 1;
-                    let mut ps = String::new();
-                    while j < chars.len() && chars[j].is_ascii_digit() {
-                        ps.push(chars[j]);
-                        j += 1;
-                    }
-                    prec = ps.parse().ok();
-                }
-                if j >= chars.len() {
-                    break;
-                }
-                let conv = chars[j];
-                let width: usize = width_s.parse().unwrap_or(0);
-                let left = flags.contains('-');
-                let zero = flags.contains('0');
-                let plus = flags.contains('+');
-                let comma = flags.contains(',');
-                let idx = explicit.unwrap_or(argi);
-                let arg = items.get(idx).copied().unwrap_or(JValue::Null);
-                if explicit.is_none() {
-                    argi += 1;
-                }
-                let s = match conv.to_ascii_lowercase() {
-                    's' => to_string_of(vm, arg)?,
-                    'd' => {
-                        let n = long_of(vm, arg);
-                        let mut t = if comma {
-                            comma_group(n.to_string())
-                        } else {
-                            n.to_string()
-                        };
-                        if plus && n >= 0 {
-                            t.insert(0, '+');
-                        }
-                        t
-                    }
-                    'f' => match prec {
-                        Some(p) => format!("{:.p$}", double_of(vm, arg), p = p),
-                        None => format!("{:.6}", double_of(vm, arg)),
-                    },
-                    'x' => format!("{:x}", int_of(vm, arg) as u32),
-                    'b' => match payload(vm, arg) {
-                        Some(Native::BoolBox(b)) => b.to_string(),
-                        Some(Native::Str(s)) => s.eq_ignore_ascii_case("true").to_string(),
-                        _ if arg.is_null_ref() => "false".to_string(),
-                        _ => "true".to_string(),
-                    },
-                    'c' => char::from_u32(int_of(vm, arg) as u32)
-                        .map(String::from)
-                        .unwrap_or_default(),
-                    'e' => format!("{:e}", double_of(vm, arg)),
-                    'o' => format!("{:o}", int_of(vm, arg) as u32),
-                    _ => "?".to_string(),
                 };
-                if s.len() < width {
-                    let pad = width - s.len();
-                    let fill = if zero && !left { '0' } else { ' ' };
-                    if left {
-                        out.push_str(&s);
-                        out.extend(std::iter::repeat_n(fill, pad));
-                    } else {
-                        out.extend(std::iter::repeat_n(fill, pad));
-                        out.push_str(&s);
-                    }
-                } else {
-                    out.push_str(&s);
-                }
-                i = j + 1;
+                let Some(arg) = items.get(index).copied() else {
+                    let error = "Ljava/util/MissingFormatArgumentException;";
+                    let message = format!("Format specifier '%{}'", spec.conversion);
+                    return Err(NatErr::Throw(vm.throwable_of(error, message)));
+                };
+                format_argument(vm, &spec, arg)?
             }
+        };
+        let text = if spec.conversion.is_ascii_uppercase() { text.to_uppercase() } else { text };
+        let pad = " ".repeat(spec.width.saturating_sub(u16len(&text)));
+        if spec.has('-') {
+            out.push_str(&text);
+            out.push_str(&pad);
+        } else {
+            out.push_str(&pad);
+            out.push_str(&text);
         }
     }
     Ok(new_str(vm, &out))

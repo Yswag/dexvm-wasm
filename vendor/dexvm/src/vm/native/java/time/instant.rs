@@ -11,11 +11,8 @@ pub(crate) fn instant_to_epoch_milli(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn instant_at_zone(vm: &mut Vm, args: &[JValue]) -> R {
-    let millis = match payload(vm, args[0]) {
-        Some(Native::EpochMillis(m)) => *m,
-        _ => return Err(npe(vm)),
-    };
-    alloc(vm, "Ljava/time/ZonedDateTime;", Native::EpochMillis(millis))
+    let millis = instant_millis(vm, args[0])?;
+    super::zoned_date_time::zoned_alloc(vm, "Ljava/time/ZonedDateTime;", millis, args[1])
 }
 
 pub(crate) fn instant_of_epoch_milli(vm: &mut Vm, args: &[JValue]) -> R {
@@ -43,9 +40,10 @@ pub(crate) fn instant_of_epoch_second_nano(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn instant_parse(vm: &mut Vm, args: &[JValue]) -> R {
     let text = charseq_of(vm, args[0])?;
-    let millis = super::zoned_date_time::parse_pattern_millis(&text, "yyyy-MM-dd'T'HH:mm:ss")
-        .ok_or_else(|| NatErr::Throw(vm.err_iae(format!("unparseable instant: {text}"))))?;
-    alloc(vm, "Ljava/time/Instant;", Native::EpochMillis(millis))
+    match parse_iso_instant(&text) {
+        Some(millis) => alloc(vm, "Ljava/time/Instant;", Native::EpochMillis(millis)),
+        None => Err(super::date_time_formatter::parse_error(vm, &text)),
+    }
 }
 
 fn instant_now(vm: &mut Vm, _args: &[JValue]) -> R {
@@ -56,8 +54,26 @@ fn instant_now(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Ljava/time/Instant;", Native::EpochMillis(millis))
 }
 
+fn instant_millis(vm: &mut Vm, instant: JValue) -> Result<i64, NatErr> {
+    match payload(vm, instant) {
+        Some(Native::EpochMillis(m)) => Ok(*m),
+        _ => Err(npe(vm)),
+    }
+}
+
+fn instant_plus_millis(vm: &mut Vm, args: &[JValue]) -> R {
+    let millis = instant_millis(vm, args[0])?.saturating_add(long_of(vm, args[1]));
+    alloc(vm, "Ljava/time/Instant;", Native::EpochMillis(millis))
+}
+
+fn instant_get_epoch_second(vm: &mut Vm, args: &[JValue]) -> R {
+    Ok(JValue::Long(instant_millis(vm, args[0])?.div_euclid(1000)))
+}
+
 /// Native methods for Ljava/time/Instant;
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/time/Instant;", "plusMillis", "(J)Ljava/time/Instant;", true, instant_plus_millis),
+    ne!("Ljava/time/Instant;", "getEpochSecond", "()J", true, instant_get_epoch_second),
     ne!(
         "Ljava/time/Instant;",
         "now",

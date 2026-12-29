@@ -248,7 +248,10 @@ fn biginteger_int_value(vm: &mut Vm, args: &[JValue]) -> R {
 }
 fn biginteger_long_value(vm: &mut Vm, args: &[JValue]) -> R {
     let a = big_of(vm, args[0]).ok_or_else(|| npe(vm))?;
-    Ok(JValue::Long(a.to_i64().unwrap_or(0)))
+    // The low 64 bits.
+    Ok(JValue::Long(a.to_i64().unwrap_or_else(|| {
+        (&a & BigInt::from(u64::MAX)).to_u64().unwrap_or(0) as i64
+    })))
 }
 fn biginteger_double_value(vm: &mut Vm, args: &[JValue]) -> R {
     let a = big_of(vm, args[0]).ok_or_else(|| npe(vm))?;

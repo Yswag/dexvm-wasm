@@ -6,6 +6,7 @@ mod decimalformat;
 mod normalizer;
 mod parseposition;
 mod simpledateformat;
+mod stringcharacteriterator;
 
 pub(crate) use normalizer::{lazy_form_nfc, lazy_form_nfd, lazy_form_nfkc, lazy_form_nfkd};
 pub(crate) use simpledateformat::*;
@@ -18,4 +19,5 @@ pub(crate) const TEXT_TABLE: &[&[NativeEntry]] = &[
     normalizer::TABLE,
     parseposition::TABLE,
     simpledateformat::TABLE,
+    stringcharacteriterator::TABLE,
 ];

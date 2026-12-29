@@ -119,73 +119,19 @@ pub(crate) fn arrays_sort_prim(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn arrays_sort_obj(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = match payload(vm, args[0]) {
-        Some(Native::Array(data)) => (0..data.len()).map(|i| data.get(i)).collect::<Vec<_>>(),
-        _ => return Err(npe(vm)),
-    };
-    let mut items = items;
-    let mut err: Option<NatErr> = None;
-    items.sort_by(|a, b| match java_cmp(vm, *a, *b) {
-        Ok(o) => o,
-        Err(e) => {
-            err = Some(e);
-            Ordering::Equal
-        }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Array(dst) => {
-            for (i, v) in items.iter().enumerate() {
-                dst.set(i, *v);
-            }
-        }
-        _ => return Err(npe(vm)),
-    }
-    Ok(JValue::Null)
+    arrays_sort_obj_cmp(vm, &[args[0], JValue::Null])
 }
 
 pub(crate) fn arrays_sort_obj_cmp(vm: &mut Vm, args: &[JValue]) -> R {
-    let cmp = args[1];
-    let items = match payload(vm, args[0]) {
+    let mut items = match payload(vm, args[0]) {
         Some(Native::Array(data)) => (0..data.len()).map(|i| data.get(i)).collect::<Vec<_>>(),
         _ => return Err(npe(vm)),
     };
-    let mut items = items;
-    let mut err: Option<NatErr> = None;
-    items.sort_by(|a, b| {
-        match inv_virt(
-            vm,
-            cmp,
-            "compare",
-            "(Ljava/lang/Object;Ljava/lang/Object;)I",
-            &[*a, *b],
-        ) {
-            Ok(JValue::Int(i)) => i.cmp(&0),
-            Ok(_) => Ordering::Equal,
-            Err(e) => {
-                err = Some(e);
-                Ordering::Equal
-            }
+    sort_with(vm, &mut items, args[1])?;
+    if let Some(Native::Array(target)) = payload_mut(vm, args[0]) {
+        for (i, value) in items.into_iter().enumerate() {
+            target.set(i, value);
         }
-    });
-    if let Some(e) = err {
-        return Err(e);
-    }
-    let Some(n) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    match n {
-        Native::Array(dst) => {
-            for (i, v) in items.iter().enumerate() {
-                dst.set(i, *v);
-            }
-        }
-        _ => return Err(npe(vm)),
     }
     Ok(JValue::Null)
 }

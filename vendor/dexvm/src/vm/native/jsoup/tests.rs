@@ -13,7 +13,7 @@ fn with_vm<T>(f: impl FnOnce(&mut Vm) -> T) -> T {
 /// A bare document value (like `Jsoup.parse(html)`, minus the Response seam).
 fn doc_of(vm: &mut Vm, html: &str, base: Option<&str>) -> JValue {
     let mut d = JsoupDocRef::new(Document::from(html));
-    d.base = base.map(|x| x.to_string());
+    d.base = base.unwrap_or_default().to_string();
     alloc(vm, "Lorg/jsoup/nodes/Document;", Native::JsoupDoc(d)).unwrap()
 }
 
@@ -68,21 +68,23 @@ macro_rules! list_of {
 }
 
 #[test]
-fn normalize_attr_values_handles_multibyte_before_bracket() {
-    // Regression: the fragment was sliced with char indexes as byte
-    // offsets, panicking with "not a char boundary" on multibyte selectors
-    // (e.g. moetruyen search CSS).
-    let quoted = normalize_attr_values("a[href*=/truyện/]");
-    assert_eq!(quoted, "a[href*=\"/truyện/\"]");
-
-    let quoted_tail = normalize_attr_values("div.mới[data-x=y]");
-    assert_eq!(quoted_tail, "div.mới[data-x=\"y\"]");
-
-    let untouched = normalize_attr_values("p.title");
-    assert_eq!(untouched, "p.title");
-
-    let already_quoted = normalize_attr_values("a[href*=\"/truyện/\"]");
-    assert_eq!(already_quoted, "a[href*=\"/truyện/\"]");
+fn selectors_parse_like_jsoup() {
+    let doc = JsoupDocRef::new(Document::from(
+        r#"<a href="/truyện/1" data-x="Y">1</a><a href="/b">2</a><p class="mới">3</p><p id="1a">4</p>"#,
+    ));
+    let texts = |selector: &str| -> Vec<String> {
+        let ids = select_matches(&doc, doc.doc.root(), selector).unwrap();
+        ids.into_iter().map(|id| soup_text(node_ref_of(&doc.doc, id))).collect()
+    };
+    assert_eq!(texts("a[href*=/truyện/]"), ["1"]);
+    assert_eq!(texts("[data-x=y]"), ["1"]);
+    assert_eq!(texts("a[href~=^/[a-z]$]"), ["2"]);
+    assert_eq!(texts("p.mới, a"), ["1", "2", "3"]);
+    assert_eq!(texts("#1a"), ["4"]);
+    assert_eq!(texts("body > :nth-child(-n + 2)"), ["1", "2"]);
+    for bad in ["", "a:bogus", "a[", "a >", "div,", "a:eq(x)", ":has()", "[=x]"] {
+        assert!(select::parse(bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]
@@ -228,14 +230,14 @@ fn abs_attr_trims_leading_whitespace() {
 }
 
 #[test]
-fn abs_attr_without_base_stays_raw() {
+fn abs_attr_without_base_is_empty() {
     with_vm(|vm| {
         let html = r#"<a href="/manga/5">Title</a>"#;
         let doc = doc_of(vm, html, None);
         let sel_a = s(vm, "a");
         let a = element_select_first(vm, &[doc, sel_a]).unwrap();
         let sel_abs = s(vm, "abs:href");
-        assert_eq!(s_of!(vm, element_attr(vm, &[a, sel_abs])), "/manga/5");
+        assert_eq!(s_of!(vm, element_attr(vm, &[a, sel_abs])), "");
     });
 }
 
@@ -247,9 +249,7 @@ fn text_drops_script_style() {
         let sel_div = s(vm, "div");
         let div = element_select_first(vm, &[doc, sel_div]).unwrap();
         assert_eq!(s_of!(vm, element_text(vm, &[div])), "keep tail");
-        // own_text() is the raw immediate text: script/style nodes are kept
-        // and whitespace is preserved verbatim (dom_query semantics).
-        assert_eq!(s_of!(vm, element_own_text(vm, &[div])), "keep  ");
+        assert_eq!(s_of!(vm, element_own_text(vm, &[div])), "keep");
     });
 }
 
@@ -347,23 +347,6 @@ fn elements_each_text_and_attr() {
 }
 
 #[test]
-fn contains_normalization() {
-    assert_eq!(
-        normalize_contains(":contains(Manga) a"),
-        r#":contains("Manga") a"#
-    );
-    assert_eq!(
-        normalize_contains(":contains(\"Manga\") a"),
-        r#":contains("Manga") a"#
-    );
-    assert_eq!(normalize_contains("div > p"), "div > p");
-    assert_eq!(
-        normalize_contains("a:contains(x) b"),
-        r#"a:contains("x") b"#
-    );
-}
-
-#[test]
 #[cfg(feature = "okhttp")]
 fn parse_from_response_seam() {
     with_vm(|vm| {
@@ -391,6 +374,7 @@ fn parse_from_response_seam() {
                 body: Some(r#"<div class="x"><a href="/img/1">pix</a></div>"#.as_bytes().to_vec()),
                 request: req,
                 prior: JValue::Null,
+                links: Default::default(),
             },
         )
         .unwrap();
@@ -422,18 +406,19 @@ fn empty_selection() {
 
 #[test]
 fn contains_pseudo_applies_where_it_is_written() {
-    let doc = Document::from(
+    let doc = JsoupDocRef::new(Document::from(
         r#"<div id=root>
           <span><strong>Author:</strong><a>Ann</a></span>
           <span><strong>Genre:</strong><a>Action</a></span>
           <h3><i>icon</i>Popular  now</h3><p>one</p><p>two</p>
           <h3>Latest</h3>
         </div>"#,
-    );
+    ));
     let texts = |selector: &str| -> Vec<String> {
-        select_matches(&doc, doc.root(), selector)
+        select_matches(&doc, doc.doc.root(), selector)
+            .unwrap()
             .into_iter()
-            .map(|id| NodeRef::new(id, &doc.tree).text().to_string())
+            .map(|id| node_ref_of(&doc.doc, id).text().to_string())
             .collect()
     };
     assert_eq!(texts("span:has(> strong:contains(Author)) a"), ["Ann"]);
@@ -445,7 +430,6 @@ fn contains_pseudo_applies_where_it_is_written() {
         texts("strong:contains(Author), strong:contains(Genre)"),
         ["Author:", "Genre:"]
     );
-    assert!(!doc.html().contains("data-dexvm"));
 }
 
 #[test]

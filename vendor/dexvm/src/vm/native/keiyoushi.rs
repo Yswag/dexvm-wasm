@@ -24,7 +24,18 @@ pub struct HttpData {
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
+    // wasm: false when the client has its own CookieJar.
+    pub use_cookie_store: bool,
+}
+
+/// wasm: the host's cookie store, behind the app client's `CookieJar`.
+#[derive(Clone)]
+pub struct CookieStore {
+    /// `(name, value)` pairs to send to a URL.
+    pub load: Rc<dyn Fn(&str) -> Vec<(String, String)>>,
+    /// Stores one `Set-Cookie` value received from a URL.
+    pub save: Rc<dyn Fn(&str, &str)>,
 }
 
 /// The host HTTP callback output; becomes an `okhttp3.Response` object.
@@ -35,6 +46,9 @@ pub struct HttpResp {
     pub headers: Vec<(String, String)>,
     /// Raw response payload; text bodies arrive as UTF-8 bytes.
     pub body: Option<Vec<u8>>,
+    /// Where the response came from after redirects; empty when not reported.
+    // wasm:
+    pub final_url: String,
 }
 
 impl HttpResp {
@@ -44,6 +58,7 @@ impl HttpResp {
             message: "OK".into(),
             headers: Vec::new(),
             body: Some(body.into().into_bytes()),
+            final_url: String::new(),
         }
     }
     pub fn ok_bytes(bytes: Vec<u8>) -> Self {
@@ -52,6 +67,7 @@ impl HttpResp {
             message: "OK".into(),
             headers: Vec::new(),
             body: Some(bytes),
+            final_url: String::new(),
         }
     }
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -145,60 +161,11 @@ pub(crate) fn lazy_pkce_util_inst(vm: &mut Vm) -> JValue {
 // HTTP bridge
 // ---------------------------------------------------------------------------
 
+/// Runs a request the way the app's own client would.
 pub(crate) fn keiyoushi_execute(vm: &mut Vm, args: &[JValue]) -> R {
-    let (url, method, mut headers, body) = request_parts(vm, args[0])?;
-    check_network_url(vm, &url)?;
-    // wasm: mirror UserAgentInterceptor when defaultUserAgent is provided by host.
-    if let Some(ua) = vm.default_user_agent.as_ref().filter(|s| !s.is_empty()) {
-        if !headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("User-Agent") && !v.is_empty())
-        {
-            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("User-Agent"));
-            headers.push(("User-Agent".to_string(), ua.clone()));
-        }
-    }
-    if std::env::var("DEXVM_TRACE").is_ok() {
-        eprintln!("DEXVM_TRACE http-req {method} {url}");
-    }
-    let body_str = form_body_to_string(vm, &body);
-    let Some(http) = vm.http.clone() else {
-        return Err(uoe(vm, "no HTTP client registered for this SourceEngine"));
-    };
-    let resp = http(&HttpData {
-        url,
-        method,
-        headers,
-        body: body_str,
-    });
-    if std::env::var("DEXVM_TRACE").is_ok() {
-        let preview: String = resp
-            .body
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .take(60)
-            .map(|b| char::from(*b))
-            .collect();
-        eprintln!(
-            "DEXVM_TRACE http {} code={} body={}",
-            resp.code,
-            resp.message,
-            preview.escape_default().take(120).collect::<String>()
-        );
-    }
-    alloc(
-        vm,
-        RESPONSE,
-        Native::Response {
-            code: resp.code,
-            message: resp.message,
-            headers: resp.headers,
-            body: resp.body,
-            request: args[0],
-            prior: JValue::Null,
-        },
-    )
+    let client = opaque_inst(vm, "Lokhttp3/OkHttpClient;");
+    let call = okhttp_client_new_call(vm, &[client, args[0]])?;
+    okhttp_call_execute(vm, &[call])
 }
 
 pub(crate) fn check_network_url(vm: &mut Vm, url: &str) -> Result<(), NatErr> {
@@ -1063,7 +1030,7 @@ pub(crate) fn schapter_set_memo(vm: &mut Vm, args: &[JValue]) -> R {
 // ---- Page ----
 
 pub(crate) fn page_init(vm: &mut Vm, args: &[JValue]) -> R {
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         let pt = |v: &JValue| match v {
             JValue::Obj(o) => {
                 let n = vm.arena.objects[*o as usize].native.clone();
@@ -1152,7 +1119,7 @@ pub(crate) fn page_set_image_url(vm: &mut Vm, args: &[JValue]) -> R {
 // ---- MangasPage / FilterList ----
 
 pub(crate) fn mangas_page_init(vm: &mut Vm, args: &[JValue]) -> R {
-    if std::env::var("DEXVM_TRACE").is_ok() {
+    if crate::vm::trace_enabled() {
         eprintln!(
             "DEXVM_TRACE mangas_page_init: self={:?} mangas={:?} mangas_class={}",
             args[0],
@@ -1272,10 +1239,7 @@ pub(crate) fn filter_list_init(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn filter_list_init_list(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = match payload(vm, args[1]) {
-        Some(Native::List(items)) => items.clone(),
-        _ => return Err(npe(vm)),
-    };
+    let items = coll_elems(vm, args[1])?;
     let Some(n) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -1283,10 +1247,15 @@ pub(crate) fn filter_list_init_list(vm: &mut Vm, args: &[JValue]) -> R {
         Native::SFilterList(dst) => *dst = items,
         _ => return Err(npe(vm)),
     }
+    vm.instance_field_set(args[0].as_obj(), "list", args[1]);
     Ok(JValue::Null)
 }
 
+/// The list the constructor got: extensions pass list classes of their own.
 pub(crate) fn filter_list_get_filters(vm: &mut Vm, args: &[JValue]) -> R {
+    if let Some(list @ JValue::Obj(_)) = vm.instance_field(args[0].as_obj(), "list") {
+        return Ok(list);
+    }
     let items = match payload(vm, args[0]) {
         Some(Native::SFilterList(items)) => items.clone(),
         _ => return Err(npe(vm)),
@@ -1295,12 +1264,7 @@ pub(crate) fn filter_list_get_filters(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn filter_list_iterator(vm: &mut Vm, args: &[JValue]) -> R {
-    let list = args[0].as_obj();
-    alloc(
-        vm,
-        "Ljava/util/Iterator;",
-        Native::Iter(IterKind::List { list, idx: 0 }),
-    )
+    list_iterator(vm, args)
 }
 
 fn filter_list_is_empty(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1515,9 +1479,10 @@ fn filter_select_get_values(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::SFilter { options, .. }) => options.clone(),
         _ => return Err(npe(vm)),
     };
-    alloc_arr(vm, "Ljava/lang/Object;", options.len(), move || {
-        ArrayData::Obj(options)
-    })
+    // `Array<V>` is an `Array<String>` in practice, and code casts it to one.
+    let text = options.iter().all(|option| peek_str(vm, *option).is_some());
+    let element = if text { "Ljava/lang/String;" } else { "Ljava/lang/Object;" };
+    alloc_arr(vm, element, options.len(), move || ArrayData::Obj(options))
 }
 
 fn sort_selection_init(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2086,6 +2051,8 @@ pub const KEIYOUSHI_TABLE: &[NativeEntry] = &[
     ne!("Leu/kanade/tachiyomi/source/model/Filter$Select;", "getValues", "()[Ljava/lang/Object;", true, filter_select_get_values),
     ne!("Leu/kanade/tachiyomi/source/model/Filter$Select;", "setState", "(Ljava/lang/Object;)V", true, filter_select_set_state),
     ne!("Leu/kanade/tachiyomi/source/model/Filter$Sort$Selection;", "<init>", "(IZ)V", true, sort_selection_init),
+    ne!("Leu/kanade/tachiyomi/source/model/Filter$Sort$Selection;", "component1", "()I", true, sort_selection_get_index),
+    ne!("Leu/kanade/tachiyomi/source/model/Filter$Sort$Selection;", "component2", "()Z", true, sort_selection_get_ascending),
     ne!("Leu/kanade/tachiyomi/source/model/Filter$Sort$Selection;", "getIndex", "()I", true, sort_selection_get_index),
     ne!("Leu/kanade/tachiyomi/source/model/Filter$Sort$Selection;", "getAscending", "()Z", true, sort_selection_get_ascending),
     ne!("Leu/kanade/tachiyomi/source/model/Filter$Sort;", "<init>", "(Ljava/lang/String;[Ljava/lang/String;Leu/kanade/tachiyomi/source/model/Filter$Sort$Selection;)V", true, filter_sort_init),
@@ -2183,20 +2150,6 @@ pub const KEIYOUSHI_TABLE: &[NativeEntry] = &[
         "(Lokio/Sink;)Lokio/Sink;",
         false,
         crate::vm::native::serialization::zstd_identity
-    ),
-    ne!(
-        "Ltachiyomi/decoder/ImageDecoder;",
-        "getWidth",
-        "()I",
-        true,
-        crate::vm::native::serialization::image_decoder_get_dimension
-    ),
-    ne!(
-        "Ltachiyomi/decoder/ImageDecoder;",
-        "getHeight",
-        "()I",
-        true,
-        crate::vm::native::serialization::image_decoder_get_dimension
     ),
     ne!(
         "Ltachiyomi/decoder/ImageDecoder;",

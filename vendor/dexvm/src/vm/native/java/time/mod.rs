@@ -7,6 +7,7 @@ mod chrono_field;
 mod date_time_formatter;
 mod date_time_formatter_builder;
 mod instant;
+pub(crate) mod pattern;
 mod local_date;
 mod local_date_time;
 mod zone_id;
@@ -20,7 +21,7 @@ pub(crate) use chrono_unit::{
     weeks as lazy_chrono_unit_weeks, years as lazy_chrono_unit_years,
 };
 pub(crate) use date_time_formatter::{
-    lazy_basic_iso_date, lazy_iso_instant, lazy_iso_local_date, lazy_iso_local_date_time,
+    lazy_basic_iso_date, lazy_iso_date_time, lazy_iso_instant, lazy_iso_local_date, lazy_iso_local_date_time,
     lazy_iso_local_time, lazy_iso_offset_date, lazy_iso_offset_date_time, lazy_iso_offset_time,
     lazy_iso_ordinal_date, lazy_iso_week_date, lazy_iso_zoned_date_time, lazy_rfc_1123_date_time,
 };
@@ -42,6 +43,7 @@ pub(crate) use chrono_field::{
 /// All java.time native tables, grouped for `register`.
 pub(crate) const TIME_TABLE: &[&[NativeEntry]] = &[
     date_time_formatter::TABLE,
+    chrono_unit::TABLE,
     date_time_formatter_builder::TABLE,
     zone_id::TABLE,
     zone_offset::TABLE,

@@ -34,8 +34,12 @@ pub(crate) use arraylist::*;
 pub(crate) use hashmap::*;
 pub(crate) use hashset::*;
 pub(crate) use iterator::*;
+pub(crate) use map_entry::{entry_alloc, entry_pair};
 pub(crate) use locale::*;
 pub(crate) use reentrant_lock::*;
+pub(crate) use regex::pattern::{compile as compile_pattern, quote as quote_pattern};
+#[cfg(feature = "jsoup")]
+pub(crate) use regex::pattern::compile_plain as compile_java_regex;
 
 // ---------------------------------------------------------------------------
 // shared collection helpers
@@ -96,20 +100,11 @@ pub(crate) fn coll_elems(vm: &mut Vm, v: JValue) -> Result<Vec<JValue>, NatErr> 
                 let doc = doc.clone();
                 let ids = ids.clone();
                 ids.into_iter()
-                    .map(|id| {
-                        alloc(
-                            vm,
-                            "Lorg/jsoup/nodes/Element;",
-                            Native::JsoupElement {
-                                doc: doc.clone(),
-                                id,
-                            },
-                        )
-                    })
+                    .map(|id| crate::vm::native::jsoup::node_value(vm, &doc, id))
                     .collect()
             }
             _ => {
-                if std::env::var("DEXVM_TRACE").is_ok() {
+                if crate::vm::trace_enabled() {
                     let payload_desc = payload(vm, v)
                         .map(|p| {
                             let name = match p {
@@ -137,7 +132,7 @@ pub(crate) fn coll_elems(vm: &mut Vm, v: JValue) -> Result<Vec<JValue>, NatErr> 
                         }
                     );
                 }
-                Err(iae(vm, "not a collection"))
+                iterate_guest(vm, v)
             }
         },
         JValue::Null => Err(npe(vm)),
@@ -145,8 +140,46 @@ pub(crate) fn coll_elems(vm: &mut Vm, v: JValue) -> Result<Vec<JValue>, NatErr> 
     }
 }
 
+/// Drains the iterator of an `Iterable` the extension implements itself.
+fn iterate_guest(vm: &mut Vm, iterable: JValue) -> Result<Vec<JValue>, NatErr> {
+    let iface = vm
+        .ensure_class_by_desc("Ljava/lang/Iterable;")
+        .map_err(nat_fatal)?;
+    let class = obj_class(vm, iterable.as_obj());
+    if !vm.is_assignable(class, iface).map_err(nat_fatal)? {
+        return Err(iae(vm, "not a collection"));
+    }
+    let iterator = inv_virt(vm, iterable, "iterator", "()Ljava/util/Iterator;", &[])?;
+    let mut items = Vec::new();
+    loop {
+        let more = inv_virt(vm, iterator, "hasNext", "()Z", &[])?;
+        if int_of(vm, more) == 0 {
+            return Ok(items);
+        }
+        items.push(inv_virt(vm, iterator, "next", "()Ljava/lang/Object;", &[])?);
+    }
+}
+
+/// The entries of a map, including one the extension implements itself.
+pub(crate) fn map_pairs(vm: &mut Vm, map: JValue) -> Result<Vec<(JValue, JValue)>, NatErr> {
+    if let Some(Native::Map(entries)) = payload(vm, map) {
+        return Ok(entries.clone());
+    }
+    if map.is_null_ref() {
+        return Err(npe(vm));
+    }
+    let entries = inv_virt(vm, map, "entrySet", "()Ljava/util/Set;", &[])?;
+    let mut pairs = Vec::new();
+    for entry in coll_elems(vm, entries)? {
+        let key = inv_virt(vm, entry, "getKey", "()Ljava/lang/Object;", &[])?;
+        let value = inv_virt(vm, entry, "getValue", "()Ljava/lang/Object;", &[])?;
+        pairs.push((key, value));
+    }
+    Ok(pairs)
+}
+
 pub(crate) fn list_alloc(vm: &mut Vm, items: Vec<JValue>) -> Result<JValue, NatErr> {
-    if std::env::var("DEXVM_TRACE").is_ok()
+    if crate::vm::trace_enabled()
         && items.iter().any(|v| matches!(v, JValue::Int(i) if *i == 0))
     {
         eprintln!("DEXTRACE list_alloc WITH INT(0): {items:?}");

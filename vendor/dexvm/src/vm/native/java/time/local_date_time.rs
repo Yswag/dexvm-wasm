@@ -1,34 +1,40 @@
 //! java.time.LocalDateTime host shims. Represented the same way as
 //! ZonedDateTime — a UTC `Native::EpochMillis` payload, no real zone/offset.
 
-use super::zoned_date_time::parse_pattern_millis;
+use super::super::civil::{zone_offset_at, DAY_MS};
+use super::date_time_formatter::{parse_with, text_error};
 use crate::vm::native::*;
 
 pub(crate) fn ldt_parse(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = charseq_of(vm, args[0])?;
-    let millis = parse_pattern_millis(&text, "yyyy-MM-dd'T'HH:mm:ss")
-        .ok_or_else(|| NatErr::Throw(vm.err_iae(format!("unparseable date: {text}"))))?;
-    alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
+    let formatter = lazy_iso_local_date_time(vm);
+    ldt_parse_with_formatter(vm, &[args[0], formatter])
 }
 
 pub(crate) fn ldt_parse_with_formatter(vm: &mut Vm, args: &[JValue]) -> R {
-    let text = charseq_of(vm, args[0])?;
-    let pattern = match payload(vm, args[1]) {
-        Some(Native::DateFormatter { pattern, .. }) => pattern.clone(),
-        _ => "yyyy-MM-dd'T'HH:mm:ss".to_string(),
-    };
-    let millis = parse_pattern_millis(&text, &pattern)
-        .ok_or_else(|| NatErr::Throw(vm.err_iae(format!("unparseable date: {text}"))))?;
-    alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
+    let (fields, _, strict) = parse_with(vm, args[0], args[1])?;
+    match (fields.epoch_day(strict), fields.milli_of_day()) {
+        (Some(days), Some(time)) => {
+            let millis = days * DAY_MS + time;
+            alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
+        }
+        _ => Err(text_error(vm, args[0])),
+    }
 }
 
 pub(crate) fn ldt_at_zone(vm: &mut Vm, args: &[JValue]) -> R {
-    let millis = match payload(vm, args[0]) {
+    let local = match payload(vm, args[0]) {
         Some(Native::EpochMillis(m)) => *m,
         _ => return Err(npe(vm)),
     };
-    let millis = millis - super::zone_id::offset_of(vm, args[1]);
-    alloc(vm, "Ljava/time/ZonedDateTime;", Native::EpochMillis(millis))
+    let utc = local - super::zone_id::offset_of(vm, args[1], local);
+    super::zoned_date_time::zoned_alloc(vm, "Ljava/time/ZonedDateTime;", utc, args[1])
+}
+
+/// The wall clock in the zone that is the first argument, or in UTC.
+pub(super) fn local_now(vm: &Vm, args: &[JValue]) -> i64 {
+    let now = now_millis();
+    let zone = args.first().map(|zone| super::zone_id::id_of(vm, *zone));
+    now + zone.map_or(0, |zone| zone_offset_at(&zone, now))
 }
 
 fn ldt_get_year(vm: &mut Vm, args: &[JValue]) -> R {
@@ -40,14 +46,7 @@ fn ldt_get_year(vm: &mut Vm, args: &[JValue]) -> R {
 
 /// `LocalDateTime.now()` (any overload): the wall clock in the given zone, or UTC.
 pub(crate) fn ldt_now(vm: &mut Vm, args: &[JValue]) -> R {
-    let offset = args
-        .first()
-        .map_or(0, |zone| super::zone_id::offset_of(vm, *zone));
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-        + offset;
+    let millis = local_now(vm, args);
     alloc(vm, "Ljava/time/LocalDateTime;", Native::EpochMillis(millis))
 }
 

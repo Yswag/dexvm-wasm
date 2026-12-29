@@ -26,7 +26,7 @@ use crate::vm::object::Native;
 use crate::vm::value::JValue;
 use crate::vm::Vm;
 
-pub use crate::vm::native::keiyoushi::{HttpData, HttpResp};
+pub use crate::vm::native::keiyoushi::{CookieStore, HttpData, HttpResp};
 
 /// A live engine: one extension dex plus the host bridge.
 pub struct Keiyoushi {
@@ -34,6 +34,8 @@ pub struct Keiyoushi {
     // wasm: per-source cached JsonElement for direct KeiSource filter fetching
     // (`supportsFilterFetching` / `fetchFilterData()` / `getFilterList(JsonElement?)`).
     filter_data_cache: HashMap<i64, JValue>,
+    /// The dialog the host was told about, for `dialog_action`.
+    shown_dialog: Option<u32>,
 }
 
 /// A source instance (arena id stable for the context lifetime).
@@ -185,10 +187,23 @@ pub struct DialogActionOutcome {
 }
 
 impl Keiyoushi {
+    /// Collects garbage between operations; `held` are objects the caller keeps.
+    pub fn gc_if_large(&mut self, held: &[u32]) {
+        let mut held = held.to_vec();
+        held.extend(self.shown_dialog);
+        for value in self.filter_data_cache.values() {
+            if let JValue::Obj(id) = value {
+                held.push(*id);
+            }
+        }
+        self.ctx.vm().gc_if_large(&held);
+    }
+
     pub fn new(data: &[u8]) -> Result<Self, ContextError> {
         Ok(Keiyoushi {
             ctx: Context::new_with(data, SandboxOptions::allow_all())?,
             filter_data_cache: HashMap::new(),
+            shown_dialog: None,
         })
     }
 
@@ -205,6 +220,7 @@ impl Keiyoushi {
         Ok(Keiyoushi {
             ctx: Context::new_with_libraries(data, libraries, SandboxOptions::allow_all())?,
             filter_data_cache: HashMap::new(),
+            shown_dialog: None,
         })
     }
 
@@ -526,6 +542,7 @@ impl Keiyoushi {
     }
 
     fn read_dialog(&mut self, dialog_id: u32) -> Option<DialogInfo> {
+        self.shown_dialog = Some(dialog_id);
         fn is_password_input_type(input_type: i32) -> bool {
             let cls = input_type & 0x0f;
             let var = input_type & 0x0ff0;

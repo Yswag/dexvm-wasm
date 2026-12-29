@@ -1,7 +1,7 @@
 //! Engine registry + the `op` table.
 
 use dexvm::keiyoushi::{
-    Chapter, DialogInfo, FilterDef, FilterKind, FilterState, FilterValue, HttpData, HttpResp,
+    Chapter, DialogInfo, FilterDef, FilterKind, FilterState, FilterValue, CookieStore, HttpData, HttpResp,
     Keiyoushi, Manga, PageRef, SortState, Source,
 };
 use dexvm::vm::error::JvmError;
@@ -29,7 +29,6 @@ struct Captured {
     url: String,
     method: String,
     headers: Vec<(String, String)>,
-    body: Option<String>,
 }
 
 thread_local! {
@@ -76,7 +75,9 @@ fn on_http(req: &HttpData) -> HttpResp {
         .map(|(_, v)| v.trim())
         .collect::<Vec<_>>()
         .join("; ");
-    if existing_cookie.is_empty() {
+    if !req.use_cookie_store {
+        // The client's own CookieJar has already filled in the header.
+    } else if existing_cookie.is_empty() {
         if let Some(cookie) = crate::cookies::cookie_header(&req.url) {
             req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
             req.headers.push(("Cookie".to_string(), cookie));
@@ -92,7 +93,6 @@ fn on_http(req: &HttpData) -> HttpResp {
                 url: req.url.clone(),
                 method: req.method.clone(),
                 headers: req.headers.clone(),
-                body: req.body.clone(),
             })
         });
         // A capture run only wants the outgoing request; answer with an empty
@@ -102,13 +102,16 @@ fn on_http(req: &HttpData) -> HttpResp {
             message: "OK".into(),
             headers: Vec::new(),
             body: Some(Vec::new()),
+            final_url: String::new(),
         };
     }
     match crate::host::http_call(req) {
         Ok(r) => {
-            for (k, v) in &r.headers {
+            // After a redirect these are the headers of the last hop.
+            let from = if r.final_url.is_empty() { &req.url } else { &r.final_url };
+            for (k, v) in r.headers.iter().filter(|_| req.use_cookie_store) {
                 if k.eq_ignore_ascii_case("set-cookie") {
-                    crate::cookies::store_set_cookie(&req.url, v);
+                    crate::cookies::store_set_cookie(from, v);
                 }
             }
             LAST_CONTENT_TYPE.with(|c| {
@@ -122,9 +125,10 @@ fn on_http(req: &HttpData) -> HttpResp {
             LAST_HTTP_ERROR.with(|c| *c.borrow_mut() = Some(e.clone()));
             HttpResp {
                 code: 0,
-                message: "host-http-error".into(),
+                message: e,
                 headers: Vec::new(),
-                body: Some(format!("dexvm host http error: {e}").into_bytes()),
+                body: None,
+                final_url: String::new(),
             }
         }
     }
@@ -217,8 +221,12 @@ fn with_engine<T>(h: u32, f: impl FnOnce(&mut Engine) -> R<T>) -> R<T> {
         let mut v = e.borrow_mut();
         match v.get_mut(h as usize).and_then(|x| x.as_mut()) {
             Some(eng) => {
+                eng.k.ctx().vm().budget = dexvm::vm::OP_BUDGET;
                 let result = f(eng);
                 eng.k.ctx().vm().finish_main_loop();
+                let sources = eng.sources.iter().flatten().map(Source::inst);
+                let held: Vec<u32> = sources.chain(eng.pref_screens.values().copied()).collect();
+                eng.k.gc_if_large(&held);
                 result
             }
             None => Err(err("not_found", format!("no engine for handle {h}"))),
@@ -605,6 +613,14 @@ fn image_response(
             log::debug!("bridge: image newCall failed: {e}");
             e
         })?;
+    // Mihon fetches page images with `newCachelessCallWithProgress`.
+    if let JValue::Obj(id) = call {
+        if let Some(Native::Call { cacheless, .. }) =
+            k.ctx().vm().arena.objects[id as usize].native.as_mut()
+        {
+            *cacheless = true;
+        }
+    }
     k.ctx()
         .invoke_on(call.as_obj(), "execute", "()Lokhttp3/Response;", &[])
         .map_err(|e| {
@@ -962,6 +978,10 @@ fn op_open(req: &Value) -> R<Value> {    use base64::Engine as _;
     }
     let mut k = Keiyoushi::new(&data).map_err(|e| err("load", format!("cannot load extension: {e}")))?;
     k.set_http(on_http);
+    k.ctx().vm().cookie_store = Some(CookieStore {
+        load: std::rc::Rc::new(crate::cookies::cookie_pairs_for),
+        save: std::rc::Rc::new(crate::cookies::set_cookie),
+    });
     if crate::host::webview_available() {
         k.ctx().vm().webview = Some(std::rc::Rc::new(on_webview));
     }
@@ -1323,6 +1343,7 @@ fn op_image_request(e: &mut Engine, req: &Value) -> R<Value> {
     }
     DEFAULT_REFERER.with(|c| *c.borrow_mut() = base_url_of(&mut e.k, &src));
     CAPTURE.with(|c| *c.borrow_mut() = Some(Captured::default()));
+    e.k.ctx().vm().http_cache.read_only = true;
     // The chain stops at the first network touch: our capture hook records the
     // request as it leaves the interceptors and answers with an empty 200, so
     // decrypt/auth interceptors may throw here — the captured request is what
@@ -1333,6 +1354,7 @@ fn op_image_request(e: &mut Engine, req: &Value) -> R<Value> {
         let _ = e.k.image_data(&src, &url);
     }
     let cap = CAPTURE.with(|c| c.borrow_mut().take());
+    e.k.ctx().vm().http_cache.read_only = false;
     match cap {
         Some(c) if !c.url.is_empty() => Ok(json!({
             "url": c.url,

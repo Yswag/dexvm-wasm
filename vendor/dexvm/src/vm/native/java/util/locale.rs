@@ -91,9 +91,27 @@ pub(crate) fn locale_tag(vm: &mut Vm, v: JValue) -> String {
     }
 }
 
+/// `zh_TW` or, with a script, `zh_TW_#Hant`.
 pub(crate) fn locale_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     let tag = locale_tag(vm, args[0]);
-    Ok(new_str(vm, &tag))
+    let mut parts = tag.split(['_', '-']);
+    let language = parts.next().unwrap_or("").to_string();
+    let (mut country, mut script, mut variant) = (String::new(), String::new(), String::new());
+    for part in parts {
+        match part.len() {
+            4 if country.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                script = format!("_#{part}");
+            }
+            2 | 3 if country.is_empty() => country = part.to_ascii_uppercase(),
+            _ => variant = format!("_{part}"),
+        }
+    }
+    let country = if country.is_empty() && variant.is_empty() && script.is_empty() {
+        String::new()
+    } else {
+        format!("_{country}")
+    };
+    Ok(new_str(vm, &format!("{language}{country}{variant}{script}")))
 }
 
 pub(crate) fn locale_get_language(vm: &mut Vm, args: &[JValue]) -> R {
@@ -462,7 +480,45 @@ fn locale_get_iso_languages(vm: &mut Vm, _args: &[JValue]) -> R {
     })
 }
 
+/// ISO 639-1 codes, each followed by its ISO 639-2 code.
+const ISO3_LANGUAGES: &str = "\
+    aaaar ababk aeave afafr akaka amamh anarg arara asasm avava ayaym azaze babak bebel \
+    bgbul bhbih bibis bmbam bnben bobod brbre bsbos cacat ceche chcha cocos crcre csces \
+    cuchu cvchv cycym dadan dedeu dvdiv dzdzo eeewe elell eneng eoepo esspa etest eueus \
+    fafas ffful fifin fjfij fofao frfra fyfry gagle gdgla glglg gngrn guguj gvglv hahau \
+    heheb hihin hohmo hrhrv hthat huhun hyhye hzher iaina idind ieile igibo iiiii ikipk \
+    inind ioido isisl itita iuiku iwheb jajpn jiyid jvjav kakat kgkon kikik kjkua kkkaz \
+    klkal kmkhm knkan kokor krkau kskas kukur kvkom kwcor kykir lalat lbltz lglug lilim \
+    lnlin lolao ltlit lulub lvlav mgmlg mhmah mimri mkmkd mlmal mnmon momol mrmar msmsa \
+    mtmlt mymya nanau nbnob ndnde nenep ngndo nlnld nnnno nonor nrnbl nvnav nynya ococi \
+    ojoji omorm orori ososs papan pipli plpol pspus ptpor quque rmroh rnrun roron rurus \
+    rwkin sasan scsrd sdsnd sesme sgsag sisin skslk slslv smsmo snsna sosom sqsqi srsrp \
+    ssssw stsot susun svswe swswa tatam tetel tgtgk ththa titir tktuk tltgl tntsn toton \
+    trtur tstso tttat twtwi tytah uguig ukukr ururd uzuzb veven vivie vovol wawln wowol \
+    xhxho yiyid yoyor zazha zhzho zuzul \
+";
+
+fn locale_get_iso3_language(vm: &mut Vm, args: &[JValue]) -> R {
+    let language = locale_get_language(vm, args)?;
+    let language = jstr(vm, language)?;
+    if language.is_empty() || language.len() == 3 {
+        return Ok(new_str(vm, &language));
+    }
+    let iso3 = ISO3_LANGUAGES
+        .split_whitespace()
+        .find_map(|entry| entry.strip_prefix(language.as_str()).filter(|rest| rest.len() == 3));
+    match iso3 {
+        Some(iso3) => Ok(new_str(vm, iso3)),
+        None => {
+            let message = format!("Couldn't find 3-letter language code for {language}");
+            let class = "Ljava/util/MissingResourceException;";
+            Err(NatErr::Throw(vm.throwable_of(class, message)))
+        }
+    }
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!("Ljava/util/Locale;", "getISO3Language", "()Ljava/lang/String;", true, locale_get_iso3_language),
     ne!("Ljava/util/Locale;", "getISOLanguages", "()[Ljava/lang/String;", false, locale_get_iso_languages),
     ne!(
         "Ljava/util/Locale;",

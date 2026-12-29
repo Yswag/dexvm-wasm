@@ -12,6 +12,12 @@ use log::{debug, warn};
 
 use super::*;
 
+mod cache_control;
+mod call;
+mod cookie;
+mod multipart;
+pub(crate) use self::{cache_control::*, call::*, cookie::*, multipart::*};
+
 // ---------------------------------------------------------------------------
 
 // Bridge entry: executes the request through the registered HTTP callback
@@ -50,19 +56,19 @@ pub(crate) fn request_builder_url(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn request_builder_method(vm: &mut Vm, args: &[JValue]) -> R {
-    let m = match jstr(vm, args[1]) {
-        Ok(s) => s,
-        Err(_) => return Err(npe(vm)),
-    };
+    let name = jstr(vm, args[1])?.to_uppercase();
+    let has_body = !args[2].is_null_ref();
+    if has_body && matches!(name.as_str(), "GET" | "HEAD") {
+        return Err(iae(vm, format!("method {name} must not have a request body.")));
+    }
+    if !has_body && matches!(name.as_str(), "POST" | "PUT" | "PATCH" | "PROPPATCH" | "REPORT") {
+        return Err(iae(vm, format!("method {name} must have a request body.")));
+    }
     let Some(Native::RequestBuilder { method, body, .. }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    *method = m.to_uppercase();
-    *body = if m.eq_ignore_ascii_case("GET") {
-        None
-    } else {
-        Some(args[2])
-    };
+    *method = name;
+    *body = has_body.then_some(args[2]);
     Ok(args[0])
 }
 
@@ -71,6 +77,7 @@ fn builder_set_header(vm: &mut Vm, args: &[JValue], replace: bool) -> R {
         (Ok(n), Ok(v)) => (n, v),
         _ => return Err(npe(vm)),
     };
+    check_header(vm, &n, &v)?;
     let Some(Native::RequestBuilder { headers, .. }) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -139,35 +146,6 @@ pub(crate) fn request_builder_headers(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(args[0])
 }
 
-/// `Request$Builder.cacheControl(CacheControl)` — materializes the
-/// `Cache-Control` header the interceptor chain sees on the final request.
-pub(crate) fn request_builder_cache_control(vm: &mut Vm, args: &[JValue]) -> R {
-    let (max_age, no_cache) = match payload(vm, args[1]) {
-        Some(Native::CacheControl {
-            max_age, no_cache, ..
-        }) => (*max_age, *no_cache),
-        _ => return Err(npe(vm)),
-    };
-    let mut hdr = String::new();
-    if no_cache {
-        hdr.push_str("no-cache");
-    }
-    if max_age >= 0 {
-        if !hdr.is_empty() {
-            hdr.push_str(", ");
-        }
-        hdr.push_str(&format!("max-age={max_age}"));
-    }
-    match payload_mut(vm, args[0]) {
-        Some(Native::RequestBuilder { headers, .. }) if !hdr.is_empty() => {
-            headers.push(("Cache-Control".to_string(), hdr));
-        }
-        Some(Native::RequestBuilder { .. }) => {}
-        _ => return Err(npe(vm)),
-    }
-    Ok(args[0])
-}
-
 pub(crate) fn request_builder_tag2(vm: &mut Vm, args: &[JValue]) -> R {
     // wasm: Request.Builder.tag(type: Class<T> | KClass<T>, tag: T?).
     let key = request_tag_key(vm, args[1]).ok_or_else(|| npe(vm))?;
@@ -191,6 +169,9 @@ pub(crate) fn request_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
         ),
         _ => return Err(npe(vm)),
     };
+    if url.is_empty() {
+        return Err(NatErr::Throw(vm.throwable_of("Ljava/lang/IllegalStateException;", "url == null")));
+    }
     alloc(
         vm,
         REQUEST,
@@ -289,7 +270,7 @@ fn set_userinfo(vm: &mut Vm, args: &[JValue], is_username: bool, already_encoded
     let value = if already_encoded {
         value
     } else {
-        encode_query_component(&value, false, false)
+        canonicalize(&value, USERINFO_ILLEGAL, false, false)
     };
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -354,36 +335,30 @@ pub(crate) fn headers_builder_init(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(vm, "Lokhttp3/Headers$Builder;", Native::Headers(Vec::new()))
 }
 
-pub(crate) fn headers_builder_add(vm: &mut Vm, args: &[JValue]) -> R {
-    if std::env::var("DEXVM_TRACE").is_ok() {
-        eprintln!(
-            "DEXVM_TRACE headers_builder_add args={:?}",
-            args.iter()
-                .map(|v| match v {
-                    JValue::Obj(o) => vm
-                        .arena
-                        .objects
-                        .get(*o as usize)
-                        .map(|obj| if obj.native.is_some() {
-                            "obj(payload)".into()
-                        } else {
-                            "obj(no payload)".into()
-                        })
-                        .unwrap_or_else(|| "obj(gone)".into()),
-                    JValue::Null => "null".into(),
-                    other => format!("{other:?}"),
-                })
-                .collect::<Vec<_>>()
-        );
+/// OkHttp's `headersCheckName` and `headersCheckValue`.
+pub(crate) fn check_header(vm: &mut Vm, name: &str, value: &str) -> Result<(), NatErr> {
+    if name.is_empty() {
+        return Err(iae(vm, "name is empty"));
     }
-    let (n, s) = match (jstr(vm, args[1]), jstr(vm, args[2])) {
-        (Ok(n), Ok(v)) => (n, v.trim().to_string()),
-        _ => return Err(npe(vm)),
-    };
+    if let Some(c) = name.chars().find(|c| !('!'..='~').contains(c)) {
+        let code = c as u32;
+        return Err(iae(vm, format!("Unexpected char 0x{code:02x} in header name: {name}")));
+    }
+    if let Some(c) = value.chars().find(|c| *c != '\t' && !(' '..='~').contains(c)) {
+        let code = c as u32;
+        return Err(iae(vm, format!("Unexpected char 0x{code:02x} in {name} value")));
+    }
+    Ok(())
+}
+
+pub(crate) fn headers_builder_add(vm: &mut Vm, args: &[JValue]) -> R {
+    let name = jstr(vm, args[1])?;
+    let value = jstr(vm, args[2])?;
+    check_header(vm, &name, &value)?;
     let Some(Native::Headers(headers)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
-    headers.push((n, s));
+    headers.push((name, value.trim().to_string()));
     Ok(args[0])
 }
 
@@ -392,6 +367,7 @@ pub(crate) fn headers_builder_set(vm: &mut Vm, args: &[JValue]) -> R {
         (Ok(name), Ok(value)) => (name, value),
         _ => return Err(npe(vm)),
     };
+    check_header(vm, &name, &value)?;
     let Some(Native::Headers(headers)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -450,6 +426,17 @@ pub(crate) fn headers_get(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(v.unwrap_or(JValue::Null))
 }
 
+fn headers_get_date(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = headers_get(vm, args)?;
+    let millis = vm
+        .str_of_jvalue(value)
+        .and_then(|v| crate::vm::native::http_cache::parse_http_date(&v));
+    match millis {
+        Some(millis) => alloc(vm, "Ljava/util/Date;", Native::Date(millis)),
+        None => Ok(JValue::Null),
+    }
+}
+
 fn headers_values(vm: &mut Vm, args: &[JValue]) -> R {
     let name = jstr(vm, args[1])?;
     let Some(Native::Headers(headers)) = payload(vm, args[0]) else {
@@ -470,22 +457,9 @@ pub(crate) fn headers_to_string(vm: &mut Vm, args: &[JValue]) -> R {
     };
     let s = headers
         .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|(k, v)| format!("{k}: {v}\n"))
+        .collect::<String>();
     Ok(vm.alloc_string(&s))
-}
-
-pub(crate) fn cookie_companion_parse(vm: &mut Vm, args: &[JValue]) -> R {
-    let raw = match jstr(vm, args[2]) {
-        Ok(s) => s,
-        Err(_) => return Ok(JValue::Null),
-    };
-    let (name, value) = match raw.split_once('=') {
-        Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
-        None => (String::new(), raw),
-    };
-    alloc(vm, "Lokhttp3/Cookie;", Native::Cookie { name, value })
 }
 
 /// Splits a URL into (lowercased host, path). Path defaults to "/".
@@ -764,26 +738,53 @@ fn query_pairs(url: &str) -> Vec<QueryPair> {
         .unwrap_or_default()
 }
 
-/// Encodes one query name or value. `already_encoded` keeps valid `%XX`
-/// escapes as written; spaces become `%20`, or `+` for `query(String)`.
-fn encode_query_component(s: &str, plus_is_space: bool, already_encoded: bool) -> String {
-    let bytes = s.as_bytes();
+/// OkHttp's `canonicalize`: escapes `illegal`, controls and non-ASCII. With
+/// `already_encoded`, `%` stays as written.
+fn canonicalize(s: &str, illegal: &str, already_encoded: bool, plus_is_space: bool) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if already_encoded && b == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
-            out.push_str(&s[i..i + 3]);
-            i += 3;
-        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'*') {
-            out.push(b as char);
-            i += 1;
-        } else if b == b' ' && plus_is_space {
-            out.push('+');
-            i += 1;
+    for c in s.chars() {
+        if already_encoded && matches!(c, '\t' | '\n' | '\r' | '\x0c') {
+            continue;
+        }
+        if c == '+' && plus_is_space {
+            out.push_str(if already_encoded { "+" } else { "%2B" });
+        } else if c.is_ascii_control()
+            || !c.is_ascii()
+            || illegal.contains(c)
+            || (c == '%' && !already_encoded)
+        {
+            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
         } else {
-            out.push_str(&format!("%{b:02X}"));
-            i += 1;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// One query name or value.
+fn encode_query_component(s: &str, already_encoded: bool) -> String {
+    let illegal = if already_encoded {
+        " \"'<>#&="
+    } else {
+        " !\"#$&'(),/:;<=>?@[]\\^`{|}~"
+    };
+    canonicalize(s, illegal, already_encoded, true)
+}
+
+/// A whole query.
+fn encode_query(s: &str, already_encoded: bool) -> String {
+    canonicalize(s, " \"'<>#", already_encoded, true)
+}
+
+fn encode_fragment(s: &str, already_encoded: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_control() || (c == '%' && !already_encoded) {
+            out.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            out.push(c);
         }
     }
     out
@@ -905,10 +906,13 @@ pub(crate) fn http_url_port(vm: &mut Vm, args: &[JValue]) -> R {
 
 pub(crate) fn okhttp_client_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
     // The app's own client is opaque and only has the default interceptors.
-    let (interceptors, network_interceptors) = match args.first().and_then(|c| payload(vm, *c)) {
+    let client = args.first().copied().unwrap_or(JValue::Null);
+    let config = client_config(vm, client)?;
+    let (interceptors, network_interceptors) = match payload(vm, client) {
         Some(Native::OkHttpClient {
             interceptors,
             network_interceptors,
+            ..
         }) => (interceptors.clone(), network_interceptors.clone()),
         _ => (mihon_default_interceptors(vm)?, Vec::new()),
     };
@@ -919,6 +923,7 @@ pub(crate) fn okhttp_client_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
             interceptors,
             network_interceptors,
             exposed: [JValue::Null; 2],
+            config,
         },
     )
 }
@@ -1006,118 +1011,6 @@ pub(crate) fn user_agent_interceptor_intercept(vm: &mut Vm, args: &[JValue]) -> 
 
 pub(crate) fn compression_interceptor_init(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Null)
-}
-
-/// `Request.cacheControl()` — parses the request's `Cache-Control` header
-/// into a real CacheControl (max-age in seconds, -1 when absent).
-pub(crate) fn request_cache_control(vm: &mut Vm, args: &[JValue]) -> R {
-    let headers = match payload(vm, args[0]) {
-        Some(Native::Request { headers, .. }) => headers.clone(),
-        _ => return Err(npe(vm)),
-    };
-    let mut max_age = -1i64;
-    let mut no_cache = false;
-    for (k, v) in &headers {
-        if k.eq_ignore_ascii_case("Cache-Control") {
-            for part in v.split(',') {
-                let part = part.trim();
-                if part.eq_ignore_ascii_case("no-cache") || part.eq_ignore_ascii_case("no-store") {
-                    no_cache = true;
-                }
-                if let Some(rest) = part.strip_prefix("max-age=") {
-                    if let Ok(n) = rest.trim().parse::<i64>() {
-                        max_age = n;
-                    }
-                }
-            }
-        }
-    }
-    alloc(
-        vm,
-        "Lokhttp3/CacheControl;",
-        Native::CacheControl {
-            max_age,
-            no_cache,
-            no_store: match payload(vm, args[0]) {
-                Some(Native::CacheControlBuilder { no_store, .. }) => *no_store,
-                _ => false,
-            },
-            max_stale: match payload(vm, args[0]) {
-                Some(Native::CacheControlBuilder { max_stale, .. }) => *max_stale,
-                _ => 0,
-            },
-        },
-    )
-}
-
-pub(crate) fn cache_control_max_age_seconds(vm: &mut Vm, args: &[JValue]) -> R {
-    let max_age = match payload(vm, args[0]) {
-        Some(Native::CacheControl { max_age, .. }) => *max_age,
-        _ => return Err(npe(vm)),
-    };
-    Ok(JValue::Int(max_age as i32))
-}
-
-pub(crate) fn cache_control_no_cache(vm: &mut Vm, args: &[JValue]) -> R {
-    let no_cache = match payload(vm, args[0]) {
-        Some(Native::CacheControl { no_cache, .. }) => *no_cache,
-        _ => return Err(npe(vm)),
-    };
-    Ok(JValue::Int(i32::from(no_cache)))
-}
-
-/// `CacheControl$Builder.<init>()` — fresh builder, max-age in seconds.
-pub(crate) fn cache_control_builder_init(vm: &mut Vm, args: &[JValue]) -> R {
-    let state = Native::CacheControlBuilder {
-        max_age: -1,
-        no_cache: false,
-        no_store: false,
-        max_stale: -1,
-    };
-    if let Some(JValue::Obj(this)) = args.first().copied() {
-        vm.arena.objects[this as usize].native = Some(state);
-        Ok(JValue::Null)
-    } else {
-        alloc(vm, "Lokhttp3/CacheControl$Builder;", state)
-    }
-}
-
-/// `CacheControl$Builder.maxAge-LRDsOJo(J)` — kotlin.time.Duration is the
-/// inline long; the VM stores raw milliseconds, so translate to seconds.
-pub(crate) fn cache_control_builder_max_age(vm: &mut Vm, args: &[JValue]) -> R {
-    let millis = long_of(vm, args[1]);
-    match payload_mut(vm, args[0]) {
-        Some(Native::CacheControlBuilder { max_age, .. }) => *max_age = millis / 1000,
-        _ => return Err(npe(vm)),
-    }
-    Ok(args[0])
-}
-
-/// `CacheControl$Builder.build()` — materialize the parsed CacheControl.
-pub(crate) fn cache_control_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
-    let max_age = match payload(vm, args[0]) {
-        Some(Native::CacheControlBuilder { max_age, .. }) => *max_age,
-        _ => return Err(npe(vm)),
-    };
-    alloc(
-        vm,
-        "Lokhttp3/CacheControl;",
-        Native::CacheControl {
-            max_age,
-            no_cache: match payload(vm, args[0]) {
-                Some(Native::CacheControlBuilder { no_cache, .. }) => *no_cache,
-                _ => return Err(npe(vm)),
-            },
-            no_store: match payload(vm, args[0]) {
-                Some(Native::CacheControlBuilder { no_store, .. }) => *no_store,
-                _ => false,
-            },
-            max_stale: match payload(vm, args[0]) {
-                Some(Native::CacheControlBuilder { max_stale, .. }) => *max_stale,
-                _ => 0,
-            },
-        },
-    )
 }
 
 /// `Call.isCanceled()` — reads the real canceled flag on the Call.
@@ -1238,12 +1131,17 @@ pub(crate) fn okhttp_builder_network_interceptors(vm: &mut Vm, args: &[JValue]) 
 pub(crate) fn okhttp_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
     let interceptors = builder_list(vm, args[0], 0)?.clone();
     let network_interceptors = builder_list(vm, args[0], 1)?.clone();
+    let config = match payload(vm, args[0]) {
+        Some(Native::OkHttpBuilder { config, .. }) => config.clone(),
+        _ => return Err(npe(vm)),
+    };
     alloc(
         vm,
         "Lokhttp3/OkHttpClient;",
         Native::OkHttpClient {
             interceptors,
             network_interceptors,
+            config,
         },
     )
 }
@@ -1260,6 +1158,15 @@ pub(crate) fn lazy_response_body_companion(vm: &mut Vm) -> JValue {
 
 pub(crate) fn lazy_request_body_companion(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lokhttp3/RequestBody$Companion;")
+}
+
+/// `RequestBody.EMPTY`.
+pub(crate) fn lazy_empty_request_body(vm: &mut Vm) -> JValue {
+    let body = Native::RequestBody {
+        data: Vec::new(),
+        content_type: None,
+    };
+    alloc(vm, "Lokhttp3/RequestBody;", body).unwrap_or(JValue::Null)
 }
 
 pub(crate) fn lazy_headers_companion(vm: &mut Vm) -> JValue {
@@ -1302,34 +1209,6 @@ pub(crate) fn lazy_protocol(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lokhttp3/Protocol;")
 }
 
-pub(crate) fn lazy_cache_control_force_network(vm: &mut Vm) -> JValue {
-    alloc(
-        vm,
-        "Lokhttp3/CacheControl;",
-        Native::CacheControl {
-            max_age: -1,
-            no_cache: true,
-            no_store: false,
-            max_stale: -1,
-        },
-    )
-    .expect("CacheControl alloc")
-}
-
-pub(crate) fn lazy_cache_control_force_cache(vm: &mut Vm) -> JValue {
-    alloc(
-        vm,
-        "Lokhttp3/CacheControl;",
-        Native::CacheControl {
-            max_age: -1,
-            no_cache: false,
-            no_store: false,
-            max_stale: i64::MAX,
-        },
-    )
-    .expect("CacheControl alloc")
-}
-
 pub(crate) fn lazy_media_type_companion(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lokhttp3/MediaType$Companion;")
 }
@@ -1346,6 +1225,17 @@ pub(crate) fn okhttp_form_builder_add(vm: &mut Vm, args: &[JValue]) -> R {
     let (Some(name), Some(value)) = (jstr(vm, args[1]).ok(), jstr(vm, args[2]).ok()) else {
         return Err(npe(vm));
     };
+    let Some(Native::FormBody(fields)) = payload_mut(vm, args[0]) else {
+        return Err(npe(vm));
+    };
+    fields.push((form_encode_component(&name), form_encode_component(&value)));
+    Ok(args[0])
+}
+
+/// Like `add`, but `%xx` and `+` in the arguments are already encoded.
+fn okhttp_form_builder_add_encoded(vm: &mut Vm, args: &[JValue]) -> R {
+    let (name, value) = (jstr(vm, args[1])?, jstr(vm, args[2])?);
+    let (name, value) = (form_canonicalize(&name), form_canonicalize(&value));
     let Some(Native::FormBody(fields)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -1387,11 +1277,12 @@ pub(crate) fn okhttp_http_url_parse(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-/// OkHttp's canonical `HttpUrl` form: lowercase scheme and host, no default
-/// port, a `/` path when empty, dot segments resolved. `request_url` maps
-/// `ws`/`wss` to `http`/`https` like `Request.Builder.url(String)`.
+/// OkHttp's canonical `HttpUrl` form: lowercase scheme and ASCII host, no
+/// default port, a `/` path when empty, dot segments resolved, and each part
+/// escaped by its own rules. `request_url` maps `ws`/`wss` to `http`/`https`
+/// like `Request.Builder.url(String)`.
 fn canonical_http_url(raw: &str, request_url: bool) -> Option<String> {
-    let (scheme, rest) = raw.split_once("://")?;
+    let (scheme, rest) = raw.split_once(':')?;
     let mut scheme = scheme.to_ascii_lowercase();
     if request_url {
         match scheme.as_str() {
@@ -1403,18 +1294,17 @@ fn canonical_http_url(raw: &str, request_url: bool) -> Option<String> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let auth_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((user, host)) => (Some(user), host),
         None => (None, authority),
     };
-    if hostport.is_empty() || hostport.contains(|c: char| c.is_whitespace() || c == '\\') {
-        return None;
-    }
     let (host, port) = match hostport.strip_prefix('[') {
         Some(bracketed) => {
             let (host, tail) = bracketed.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
             let port = match tail.strip_prefix(':') {
                 Some(p) => Some(p),
                 None if tail.is_empty() => None,
@@ -1423,42 +1313,125 @@ fn canonical_http_url(raw: &str, request_url: bool) -> Option<String> {
             (format!("[{}]", host.to_ascii_lowercase()), port)
         }
         None => match hostport.split_once(':') {
-            Some((host, port)) => {
-                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                (host.to_ascii_lowercase(), Some(port))
-            }
-            None => (hostport.to_ascii_lowercase(), None),
+            Some((host, port)) => (canonical_host(host)?, Some(port)),
+            None => (canonical_host(hostport)?, None),
         },
     };
-    if host.is_empty() || host.contains(|c: char| c.is_whitespace() || matches!(c, ':' | '@' | '[' | ']')) && !host.starts_with('[') {
-        return None;
-    }
-    let default_port = if scheme == "https" { "443" } else { "80" };
-    let port = port.filter(|p| *p != default_port);
-    let mut canonical_auth = String::new();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = match port {
+        Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(port.parse::<u16>().ok().filter(|port| *port != 0)?)
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    let mut url = format!("{scheme}://");
     if let Some(user) = userinfo {
-        canonical_auth.push_str(user);
-        canonical_auth.push('@');
+        let encode = |s: &str| canonicalize(s, USERINFO_ILLEGAL, true, false);
+        match user.split_once(':') {
+            Some((user, secret)) => url.push_str(&format!("{}:{}@", encode(user), encode(secret))),
+            None => url.push_str(&format!("{}@", encode(user))),
+        }
     }
-    canonical_auth.push_str(&host);
-    if let Some(port) = port {
-        canonical_auth.push(':');
-        canonical_auth.push_str(port);
+    url.push_str(&host);
+    if let Some(port) = port.filter(|port| *port != default_port) {
+        url.push_str(&format!(":{port}"));
     }
     let rest = &rest[auth_end..];
     let (before_frag, fragment) = match rest.split_once('#') {
-        Some((before, fragment)) => (before, format!("#{fragment}")),
-        None => (rest, String::new()),
+        Some((before, fragment)) => (before, Some(fragment)),
+        None => (rest, None),
     };
     let (path, query) = match before_frag.split_once('?') {
-        Some((path, query)) => (path, format!("?{query}")),
-        None => (before_frag, String::new()),
+        Some((path, query)) => (path, Some(query)),
+        None => (before_frag, None),
     };
-    let path = if path.is_empty() { "/" } else { path };
-    let url = format!("{scheme}://{canonical_auth}{path}{query}{fragment}");
-    Some(okhttp_url_encode(&remove_dot_segments(&url)))
+    let path = path.replace('\\', "/");
+    url.push_str(if path.is_empty() { "/" } else { "" });
+    url.push_str(&canonicalize(&path, " \"<>^`{}|", true, false));
+    let mut url = remove_dot_segments(&url);
+    if let Some(query) = query {
+        url.push('?');
+        url.push_str(&encode_query(query, true));
+    }
+    if let Some(fragment) = fragment {
+        url.push('#');
+        url.push_str(&encode_fragment(fragment, true));
+    }
+    Some(url)
+}
+
+/// Lowercase ASCII form of a host name, or None when it is not one.
+fn canonical_host(host: &str) -> Option<String> {
+    let host = percent_decode(host, false);
+    if host.is_empty()
+        || host.contains(|c: char| c.is_control() || " #%/:?@[\\]\"<>^`{|}".contains(c))
+    {
+        return None;
+    }
+    let labels: Option<Vec<String>> = host
+        .replace(['\u{3002}', '\u{ff0e}', '\u{ff61}'], ".")
+        .to_lowercase()
+        .split('.')
+        .map(|label| {
+            if label.is_ascii() {
+                Some(label.to_string())
+            } else {
+                punycode(label).map(|p| format!("xn--{p}"))
+            }
+        })
+        .collect();
+    labels.map(|labels| labels.join("."))
+}
+
+/// RFC 3492.
+fn punycode(label: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    let digit = |d: u32| char::from(if d < 26 { b'a' + d as u8 } else { b'0' + (d - 26) as u8 });
+    let input: Vec<u32> = label.chars().map(u32::from).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = out.len() as u32;
+    if basic > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias, mut handled) = (128u32, 0u32, 72u32, basic);
+    while (handled as usize) < input.len() {
+        let next = *input.iter().filter(|c| **c >= n).min()?;
+        delta = delta.checked_add((next - n).checked_mul(handled + 1)?)?;
+        n = next;
+        for &c in &input {
+            if c < n {
+                delta += 1;
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = k.saturating_sub(bias).clamp(1, 26);
+                    if q < t {
+                        break;
+                    }
+                    out.push(digit(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(digit(q));
+                delta = if handled == basic { delta / 700 } else { delta / 2 };
+                delta += delta / (handled + 1);
+                k = 0;
+                while delta > 455 {
+                    delta /= BASE - 1;
+                    k += BASE;
+                }
+                bias = k + 36 * delta / (delta + 38);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(out)
 }
 
 /// okhttp percent-encodes characters that are illegal in a raw URL when
@@ -1553,8 +1526,8 @@ fn add_query_parameter_impl(vm: &mut Vm, args: &[JValue], already_encoded: bool)
     } else {
         Some(jstr(vm, args[2])?)
     };
-    let name = encode_query_component(&name, false, already_encoded);
-    let value = value.map(|v| encode_query_component(&v, false, already_encoded));
+    let name = encode_query_component(&name, already_encoded);
+    let value = value.map(|v| encode_query_component(&v, already_encoded));
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
     };
@@ -1585,17 +1558,11 @@ pub(crate) fn okhttp_http_url_builder_add_encoded_query(vm: &mut Vm, args: &[JVa
     add_query_parameter_impl(vm, args, true)
 }
 
+const USERINFO_ILLEGAL: &str = " \"':;<=>@[]^`{}|/\\?#";
+const PATH_ILLEGAL: &str = " \"<>^`{}|/\\?#";
+
 fn encode_path_segment(segment: &str) -> String {
-    let mut encoded = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            use std::fmt::Write as _;
-            write!(encoded, "%{byte:02X}").expect("writing to String cannot fail");
-        }
-    }
-    encoded
+    canonicalize(segment, PATH_ILLEGAL, false, false)
 }
 
 fn append_path_segment(url: &mut String, segment: &str) {
@@ -1689,12 +1656,11 @@ pub(crate) fn okhttp_http_url_builder_set_path_segment(vm: &mut Vm, args: &[JVal
     Ok(args[0])
 }
 
-pub(crate) fn okhttp_http_url_builder_fragment(vm: &mut Vm, args: &[JValue]) -> R {
-    // wasm: DEX `const/4 0` encodes null as Int(0); use is_null_ref().
+fn set_fragment(vm: &mut Vm, args: &[JValue], already_encoded: bool) -> R {
     let fragment = if args[1].is_null_ref() {
         None
     } else {
-        Some(jstr(vm, args[1])?)
+        Some(encode_fragment(&jstr(vm, args[1])?, already_encoded))
     };
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -1704,9 +1670,17 @@ pub(crate) fn okhttp_http_url_builder_fragment(vm: &mut Vm, args: &[JValue]) -> 
     }
     if let Some(fragment) = fragment {
         url.push('#');
-        url.push_str(&fragment.replace(' ', "%20"));
+        url.push_str(&fragment);
     }
     Ok(args[0])
+}
+
+pub(crate) fn okhttp_http_url_builder_fragment(vm: &mut Vm, args: &[JValue]) -> R {
+    set_fragment(vm, args, false)
+}
+
+fn builder_encoded_fragment(vm: &mut Vm, args: &[JValue]) -> R {
+    set_fragment(vm, args, true)
 }
 
 pub(crate) fn okhttp_request_builder_url(vm: &mut Vm, args: &[JValue]) -> R {
@@ -1727,7 +1701,10 @@ pub(crate) fn okhttp_http_url_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::HttpUrl(url)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    alloc(vm, "Lokhttp3/HttpUrl;", Native::HttpUrl(url.clone()))
+    match canonical_http_url(url, false) {
+        Some(url) => alloc(vm, "Lokhttp3/HttpUrl;", Native::HttpUrl(url)),
+        None => Err(NatErr::Throw(vm.throwable_of("Ljava/lang/IllegalStateException;", "host == null"))),
+    }
 }
 
 // wasm: OkHttp3 setQueryParameter replaces existing values for `name` and allows null value.
@@ -1738,8 +1715,8 @@ fn set_query_parameter_impl(vm: &mut Vm, args: &[JValue], already_encoded: bool)
     } else {
         Some(jstr(vm, args[2])?)
     };
-    let encoded_name = encode_query_component(&name, false, already_encoded);
-    let encoded_value = value.map(|v| encode_query_component(&v, false, already_encoded));
+    let encoded_name = encode_query_component(&name, already_encoded);
+    let encoded_value = value.map(|v| encode_query_component(&v, already_encoded));
     let wanted = percent_decode(&name, true);
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -1794,8 +1771,8 @@ fn http_url_parts(url: &str) -> Option<(String, String, String, String)> {
 }
 
 /// `HttpUrl.resolve(link)`.
-fn http_resolve(base: &str, link: &str) -> String {
-    okhttp_url_encode(&resolve_url(base, link.trim()))
+fn http_resolve(base: &str, link: &str) -> Option<String> {
+    canonical_http_url(&resolve_url(base, link.trim()), false)
 }
 
 /// Splits `?query#fragment`, `#fragment` or an empty suffix into the raw query
@@ -1814,7 +1791,7 @@ fn append_raw_path_segment(url: &mut String, segment: &str) {
     if !url.ends_with('/') {
         url.push('/');
     }
-    url.push_str(segment);
+    url.push_str(&canonicalize(segment, PATH_ILLEGAL, true, false));
     url.push_str(&suffix);
 }
 
@@ -1855,14 +1832,29 @@ pub(crate) fn response_body_companion_create_bytes(vm: &mut Vm, args: &[JValue])
     )
 }
 
+/// Bytes and media type of a body made from a string: the type's charset, or
+/// UTF-8, which is then added to the type.
+fn text_body(vm: &mut Vm, text: JValue, media_type: JValue) -> Result<(Vec<u8>, Option<String>), NatErr> {
+    let text = jstr(vm, text)?;
+    let Some(media_type) = media_type_of(vm, media_type) else {
+        return Ok((text.into_bytes(), None));
+    };
+    match media_type_charset_name(&media_type) {
+        Some(charset) => {
+            let bytes = encode_bytes(&text, &charset).into_iter().map(|b| b as u8).collect();
+            Ok((bytes, Some(media_type)))
+        }
+        None => Ok((text.into_bytes(), Some(format!("{media_type}; charset=utf-8")))),
+    }
+}
+
 pub(crate) fn response_body_companion_create_string(vm: &mut Vm, args: &[JValue]) -> R {
-    let s = jstr(vm, args[1])?;
-    let content_type = args.get(2).and_then(|&v| media_type_of(vm, v));
+    let (bytes, content_type) = text_body(vm, args[1], args[2])?;
     alloc(
         vm,
         "Lokhttp3/ResponseBody;",
         Native::RespBody {
-            bytes: s.into_bytes(),
+            bytes,
             content_type,
         },
     )
@@ -1878,112 +1870,10 @@ pub(crate) fn response_body_content_type(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
-pub(crate) fn cookie_name(vm: &mut Vm, args: &[JValue]) -> R {
-    let name = match payload(vm, args[0]) {
-        Some(Native::Cookie { name, .. }) => name.clone(),
-        _ => return Ok(JValue::Null),
-    };
-    Ok(vm.alloc_string(&name))
-}
-
-pub(crate) fn cookie_value(vm: &mut Vm, args: &[JValue]) -> R {
-    let value = match payload(vm, args[0]) {
-        Some(Native::Cookie { value, .. }) => value.clone(),
-        _ => return Ok(JValue::Null),
-    };
-    Ok(vm.alloc_string(&value))
-}
-
-pub(crate) fn cookie_to_string(vm: &mut Vm, args: &[JValue]) -> R {
-    let (name, value) = match payload(vm, args[0]) {
-        Some(Native::Cookie { name, value, .. }) => (name.clone(), value.clone()),
-        _ => (String::new(), String::new()),
-    };
-    Ok(vm.alloc_string(&format!("{name}={value}")))
-}
-
-pub(crate) fn cookie_expires_at(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Long(0))
-}
-
-pub(crate) fn cookie_matches(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Int(1))
-}
-
-pub(crate) fn cookie_builder_init(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(JValue::Obj(this)) = args.first().copied() else {
-        return Err(npe(vm));
-    };
-    vm.arena.objects[this as usize].native = Some(Native::Cookie {
-        name: String::new(),
-        value: String::new(),
-    });
-    Ok(JValue::Null)
-}
-
-fn cookie_builder_set(vm: &mut Vm, args: &[JValue], set_value: bool) -> R {
-    let s = jstr(vm, args[1])?;
-    let Some(Native::Cookie { name, value }) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    if set_value {
-        *value = s;
-    } else {
-        *name = s;
-    }
-    Ok(args[0])
-}
-
-pub(crate) fn cookie_builder_name(vm: &mut Vm, args: &[JValue]) -> R {
-    cookie_builder_set(vm, args, false)
-}
-
-pub(crate) fn cookie_builder_value(vm: &mut Vm, args: &[JValue]) -> R {
-    cookie_builder_set(vm, args, true)
-}
-
-pub(crate) fn cookie_builder_domain(_vm: &mut Vm, args: &[JValue]) -> R {
-    warn!("Cookie$Builder.domain(): cookie attributes are not modeled");
-    Ok(args[0])
-}
-
-pub(crate) fn cookie_builder_path(_vm: &mut Vm, args: &[JValue]) -> R {
-    warn!("Cookie$Builder.path(): cookie attributes are not modeled");
-    Ok(args[0])
-}
-
-pub(crate) fn cookie_builder_expires_at(_vm: &mut Vm, args: &[JValue]) -> R {
-    warn!("Cookie$Builder.expiresAt(): cookie attributes are not modeled");
-    Ok(args[0])
-}
-
-pub(crate) fn cookie_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
-    let (name, value) = match payload(vm, args[0]) {
-        Some(Native::Cookie { name, value }) => (name.clone(), value.clone()),
-        _ => (String::new(), String::new()),
-    };
-    alloc(vm, "Lokhttp3/Cookie;", Native::Cookie { name, value })
-}
-
-/// Cookie persistence is host-owned (see [`Context::set_host_headers`]);
-/// the in-VM jar stays empty.
-pub(crate) fn cookie_jar_load_for_request(vm: &mut Vm, _args: &[JValue]) -> R {
-    list_alloc(vm, Vec::new())
-}
-
-pub(crate) fn cookie_jar_save_from_response(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Null)
-}
-
-/// `OkHttpClient.cookieJar()` — Cookie persistence is host-owned, so the
-/// jar is an inert placeholder.
-pub(crate) fn okhttp_client_cookie_jar(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Lokhttp3/CookieJar;", Native::Opaque)
-}
-
 pub(crate) fn okhttp_client_interceptors(vm: &mut Vm, args: &[JValue]) -> R {
     let items = match payload(vm, args[0]) {
         Some(Native::OkHttpClient { interceptors, .. }) => interceptors.clone(),
+        Some(Native::Opaque) => mihon_default_interceptors(vm)?,
         _ => return Err(npe(vm)),
     };
     list_alloc(vm, items)
@@ -2055,14 +1945,7 @@ pub(crate) fn headers_iterator(vm: &mut Vm, args: &[JValue]) -> R {
         pairs.push(alloc(vm, "Lkotlin/Pair;", Native::Pair(ks, vs))?);
     }
     let list = list_alloc(vm, pairs)?;
-    alloc(
-        vm,
-        "Ljava/util/Iterator;",
-        Native::Iter(IterKind::List {
-            list: list.as_obj(),
-            idx: 0,
-        }),
-    )
+    list_iterator(vm, &[list])
 }
 
 pub(crate) fn headers_names(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2071,13 +1954,14 @@ pub(crate) fn headers_names(vm: &mut Vm, args: &[JValue]) -> R {
         _ => return Err(npe(vm)),
     };
     let mut seen: Vec<String> = Vec::new();
-    let mut names = Vec::new();
     for (k, _) in &headers {
         if !seen.iter().any(|s| s.eq_ignore_ascii_case(k)) {
             seen.push(k.clone());
-            names.push(vm.alloc_string(k));
         }
     }
+    // A TreeSet with CASE_INSENSITIVE_ORDER.
+    seen.sort_by_key(|name| name.to_lowercase());
+    let names = seen.iter().map(|name| vm.alloc_string(name)).collect();
     set_alloc(vm, names)
 }
 
@@ -2090,9 +1974,10 @@ pub(crate) fn headers_to_multimap(vm: &mut Vm, args: &[JValue]) -> R {
     for (k, v) in &headers {
         match groups.iter_mut().find(|(g, _)| g.eq_ignore_ascii_case(k)) {
             Some((_, vals)) => vals.push(v.clone()),
-            None => groups.push((k.clone(), vec![v.clone()])),
+            None => groups.push((k.to_ascii_lowercase(), vec![v.clone()])),
         }
     }
+    groups.sort();
     let mut pairs = Vec::new();
     for (k, vals) in groups {
         let items = vals.into_iter().map(|v| vm.alloc_string(&v)).collect();
@@ -2175,8 +2060,10 @@ pub(crate) fn http_url_resolve(vm: &mut Vm, args: &[JValue]) -> R {
         Ok(link) => link,
         Err(_) => return Ok(JValue::Null),
     };
-    let resolved = http_resolve(&base, &link);
-    alloc(vm, "Lokhttp3/HttpUrl;", Native::HttpUrl(resolved))
+    match http_resolve(&base, &link) {
+        Some(resolved) => alloc(vm, "Lokhttp3/HttpUrl;", Native::HttpUrl(resolved)),
+        None => Ok(JValue::Null),
+    }
 }
 
 pub(crate) fn http_url_new_builder_string(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2188,24 +2075,54 @@ pub(crate) fn http_url_new_builder_string(vm: &mut Vm, args: &[JValue]) -> R {
         Ok(link) => link,
         Err(_) => return Err(npe(vm)),
     };
-    let resolved = http_resolve(&base, &link);
-    alloc(vm, "Lokhttp3/HttpUrl$Builder;", Native::HttpUrl(resolved))
+    match http_resolve(&base, &link) {
+        Some(resolved) => alloc(vm, "Lokhttp3/HttpUrl$Builder;", Native::HttpUrl(resolved)),
+        None => Ok(JValue::Null),
+    }
 }
 
+/// `HttpUrl.toUri()`: java.net.URI is stricter about a few characters.
 pub(crate) fn http_url_uri(vm: &mut Vm, args: &[JValue]) -> R {
-    let s = match payload(vm, args[0]) {
+    let url = match payload(vm, args[0]) {
         Some(Native::HttpUrl(url)) => url.clone(),
         _ => return Err(npe(vm)),
     };
-    alloc(vm, "Ljava/net/URI;", Native::URI(s))
+    let Some((scheme, authority, path, suffix)) = http_url_parts(&url) else {
+        return Err(npe(vm));
+    };
+    let path = canonicalize(&path, "[]", true, false);
+    let mut uri = format!("{scheme}://{authority}{path}");
+    let (query, fragment) = split_query_fragment(&suffix);
+    if suffix.starts_with('?') {
+        uri.push('?');
+        uri.push_str(&canonicalize(&query, "\\^`{|}", true, true));
+    }
+    if let Some(fragment) = fragment.strip_prefix('#') {
+        uri.push('#');
+        uri.push_str(&canonicalize(fragment, " \"#<>\\^`{|}", true, false));
+    }
+    alloc(vm, "Ljava/net/URI;", Native::URI(uri))
 }
 
 pub(crate) fn http_url_url(vm: &mut Vm, args: &[JValue]) -> R {
-    match payload(vm, args[0]) {
-        Some(Native::HttpUrl(_)) => {}
+    let url = match payload(vm, args[0]) {
+        Some(Native::HttpUrl(url)) => url.clone(),
         _ => return Err(npe(vm)),
-    }
-    alloc(vm, "Ljava/net/URL;", Native::Opaque)
+    };
+    alloc(vm, "Ljava/net/URL;", Native::URI(url))
+}
+
+fn http_url_equals(vm: &mut Vm, args: &[JValue]) -> R {
+    let same = match (payload(vm, args[0]), payload(vm, args[1])) {
+        (Some(Native::HttpUrl(a)), Some(Native::HttpUrl(b))) => a == b,
+        _ => false,
+    };
+    Ok(JValue::Int(i32::from(same)))
+}
+
+fn http_url_hash_code(vm: &mut Vm, args: &[JValue]) -> R {
+    let text = http_url_to_string(vm, args)?;
+    Ok(JValue::Int(java_hash(vm, text)))
 }
 
 pub(crate) fn http_url_top_private_domain(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2362,11 +2279,7 @@ fn http_url_builder_set_query_impl(vm: &mut Vm, args: &[JValue], already_encoded
         None
     } else {
         let q = jstr(vm, args[1])?;
-        Some(if already_encoded {
-            encode_query_component(&q, false, true)
-        } else {
-            encode_query_component(&q, true, false)
-        })
+        Some(encode_query(&q, already_encoded))
     };
     let Some(Native::HttpUrl(url)) = payload_mut(vm, args[0]) else {
         return Err(npe(vm));
@@ -2706,7 +2619,8 @@ pub(crate) fn form_body_name(vm: &mut Vm, args: &[JValue]) -> R {
     let Some((name, _)) = fields.get(index as usize) else {
         return Err(ioobe(vm, index));
     };
-    Ok(vm.alloc_string(&name.clone()))
+    let name = percent_decode(name, true);
+    Ok(vm.alloc_string(&name))
 }
 
 pub(crate) fn form_body_value(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2717,18 +2631,15 @@ pub(crate) fn form_body_value(vm: &mut Vm, args: &[JValue]) -> R {
     let Some((_, value)) = fields.get(index as usize) else {
         return Err(ioobe(vm, index));
     };
-    Ok(vm.alloc_string(&value.clone()))
+    let value = percent_decode(value, true);
+    Ok(vm.alloc_string(&value))
 }
 
 pub(crate) fn form_body_content_length(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::FormBody(fields)) = payload(vm, args[0]) else {
         return Err(npe(vm));
     };
-    let len = fields
-        .iter()
-        .map(|(k, v)| k.len() + v.len() + 1)
-        .sum::<usize>()
-        .saturating_sub(1);
+    let len = form_encode(fields).len();
     Ok(JValue::Long(len as i64))
 }
 
@@ -2774,31 +2685,31 @@ pub(crate) fn form_encode_component(value: &str) -> String {
     out
 }
 
-pub(crate) fn request_body_write_to(vm: &mut Vm, args: &[JValue]) -> R {
-    let data = match payload(vm, args[0]) {
-        Some(Native::Str(s)) => s.as_bytes().to_vec(),
-        Some(Native::RespBody { bytes, .. }) => bytes.clone(),
-        Some(Native::RequestBody { data, .. }) => data.clone(),
-        Some(Native::FormBody(fields)) => fields
-            .iter()
-            .map(|(k, v)| format!("{}={}", form_encode_component(k), form_encode_component(v)))
-            .collect::<Vec<_>>()
-            .join("&")
-            .into_bytes(),
-        Some(other) => {
-            let kind = match other {
-                Native::Opaque => "Opaque",
-                Native::Str(_) => "Str",
-                Native::RespBody { .. } => "RespBody",
-                Native::RequestBody { .. } => "RequestBody",
-                Native::FormBody(_) => "FormBody",
-                _ => "other",
-            };
-            log::warn!("RequestBody.writeTo: unsupported payload {kind}");
-            return Err(npe(vm));
+/// Encodes what `addEncoded` was given and is not encoded yet.
+fn form_canonicalize(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for (index, c) in value.char_indices() {
+        let escape = value.as_bytes().get(index + 1..index + 3);
+        match c {
+            '+' => out.push('+'),
+            '%' if escape.is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) => out.push('%'),
+            c => out.push_str(&form_encode_component(c.encode_utf8(&mut [0; 4]))),
         }
-        None => return Err(npe(vm)),
-    };
+    }
+    out
+}
+
+/// `fields` hold encoded names and values.
+pub(crate) fn form_encode(fields: &[(String, String)]) -> String {
+    fields
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub(crate) fn request_body_write_to(vm: &mut Vm, args: &[JValue]) -> R {
+    let data = request_body_bytes(vm, &Some(args[0])).ok_or_else(|| npe(vm))?;
     match payload_mut(vm, args[1]) {
         Some(Native::OkioSink { bytes, .. }) => bytes.extend_from_slice(&data),
         Some(Native::OkioBuf { bytes, .. }) => bytes.extend_from_slice(&data),
@@ -2818,40 +2729,6 @@ pub(crate) fn request_body_companion_create_bytes(vm: &mut Vm, args: &[JValue]) 
             content_type,
         },
     )
-}
-
-pub(crate) fn cache_control_builder_no_cache(vm: &mut Vm, args: &[JValue]) -> R {
-    match payload_mut(vm, args[0]) {
-        Some(Native::CacheControlBuilder { no_cache, .. }) => *no_cache = true,
-        _ => return Err(npe(vm)),
-    }
-    Ok(args[0])
-}
-
-pub(crate) fn cache_control_builder_no_store(vm: &mut Vm, args: &[JValue]) -> R {
-    match payload_mut(vm, args[0]) {
-        Some(Native::CacheControlBuilder { no_store, .. }) => *no_store = true,
-        _ => return Err(npe(vm)),
-    }
-    Ok(args[0])
-}
-
-pub(crate) fn cache_control_builder_max_stale(vm: &mut Vm, args: &[JValue]) -> R {
-    let value = long_of(vm, args[1]).max(0);
-    match payload_mut(vm, args[0]) {
-        Some(Native::CacheControlBuilder { max_stale, .. }) => *max_stale = value,
-        _ => return Err(npe(vm)),
-    }
-    Ok(args[0])
-}
-
-pub(crate) fn cache_init(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(JValue::Obj(this)) = args.first().copied() else {
-        return Err(npe(vm));
-    };
-    vm.arena.objects[this as usize].native = Some(Native::Cache { closed: false });
-    warn!("Lokhttp3/Cache: on-disk response caching is not implemented");
-    Ok(JValue::Null)
 }
 
 pub(crate) fn dispatcher_init(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2886,14 +2763,6 @@ pub(crate) fn dispatcher_set_max_requests_per_host(vm: &mut Vm, args: &[JValue])
     Ok(JValue::Null)
 }
 
-pub(crate) fn cache_close(vm: &mut Vm, args: &[JValue]) -> R {
-    match payload_mut(vm, args[0]) {
-        Some(Native::Cache { closed }) => *closed = true,
-        _ => return Err(npe(vm)),
-    }
-    Ok(JValue::Null)
-}
-
 pub(crate) fn dns_lookup(vm: &mut Vm, _args: &[JValue]) -> R {
     warn!("Dns.lookup(): no InetAddresses are modeled; the host resolves via HttpUrl");
     list_alloc(vm, Vec::new())
@@ -2904,7 +2773,7 @@ pub(crate) fn close_quietly(_vm: &mut Vm, _args: &[JValue]) -> R {
 }
 
 pub(crate) fn credentials_basic_default(vm: &mut Vm, args: &[JValue]) -> R {
-    let (user, pass) = match (jstr(vm, args[1]), jstr(vm, args[2])) {
+    let (user, pass) = match (jstr(vm, args[0]), jstr(vm, args[1])) {
         (Ok(user), Ok(pass)) => (user, pass),
         _ => return Err(npe(vm)),
     };
@@ -2912,27 +2781,6 @@ pub(crate) fn credentials_basic_default(vm: &mut Vm, args: &[JValue]) -> R {
     use base64::Engine as _;
     let token = STANDARD.encode(format!("{user}:{pass}"));
     Ok(new_str(vm, &format!("Basic {token}")))
-}
-
-pub(crate) fn multipart_builder_init(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(JValue::Obj(this)) = args.first().copied() else {
-        return Err(npe(vm));
-    };
-    vm.arena.objects[this as usize].native = Some(Native::Opaque);
-    Ok(JValue::Null)
-}
-
-pub(crate) fn multipart_builder_add_form_data_part(_vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(args[0])
-}
-
-pub(crate) fn multipart_builder_set_type(_vm: &mut Vm, args: &[JValue]) -> R {
-    Ok(args[0])
-}
-
-pub(crate) fn multipart_builder_build(_vm: &mut Vm, _args: &[JValue]) -> R {
-    warn!("MultipartBody: multipart/form-data bodies are not forwarded to the host");
-    Ok(JValue::Null)
 }
 
 pub(crate) fn http_url_query(vm: &mut Vm, args: &[JValue]) -> R {
@@ -2952,62 +2800,42 @@ pub(crate) fn response_body_companion_create_source_default(vm: &mut Vm, args: &
 }
 
 pub(crate) fn request_body_companion_create_string_default(vm: &mut Vm, args: &[JValue]) -> R {
-    let content = jstr(vm, args[1])?;
-    let mask = int_of(vm, args[3]);
+    let media_type = if int_of(vm, args[3]) & 1 != 0 { JValue::Null } else { args[2] };
+    request_body_create_string(vm, &[args[0], args[1], media_type])
+}
+
+/// `ByteArray.toRequestBody(contentType = null, offset = 0, byteCount = size)`.
+pub(crate) fn request_body_companion_create_bytes_default(vm: &mut Vm, args: &[JValue]) -> R {
+    let bytes = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
+    let mask = int_of(vm, args[5]);
     let content_type = if mask & 1 != 0 {
         None
     } else {
         media_type_of(vm, args[2])
+    };
+    let offset = if mask & 2 != 0 { 0 } else { int_of(vm, args[3]) };
+    let count = if mask & 4 != 0 {
+        bytes.len() as i32
+    } else {
+        int_of(vm, args[4])
+    };
+    let end = offset.checked_add(count).filter(|end| *end as usize <= bytes.len());
+    let (Some(end), true) = (end, offset >= 0 && count >= 0) else {
+        return Err(NatErr::Throw(vm.throwable_of(
+            "Ljava/lang/ArrayIndexOutOfBoundsException;",
+            format!("length={}; offset={offset}; count={count}", bytes.len()),
+        )));
     };
     alloc(
         vm,
         "Lokhttp3/RequestBody;",
         Native::RequestBody {
-            data: content.into_bytes(),
+            data: bytes[offset as usize..end as usize].to_vec(),
             content_type,
         },
     )
 }
 
-pub(crate) fn request_body_companion_create_bytes_default(vm: &mut Vm, args: &[JValue]) -> R {
-    let bytes = bytes_of(vm, args[1]).ok_or_else(|| npe(vm))?;
-    let mask = int_of(vm, args[5]);
-    let offset = if mask & 4 != 0 {
-        0
-    } else {
-        int_of(vm, args[3])
-    };
-    let byte_count = if mask & 8 != 0 {
-        bytes.len().saturating_sub(offset.max(0) as usize)
-    } else {
-        int_of(vm, args[4]).max(0) as usize
-    };
-    let data: Vec<u8> = bytes
-        .iter()
-        .skip(offset.max(0) as usize)
-        .take(byte_count)
-        .copied()
-        .collect();
-    let mask = int_of(vm, args[5]);
-    let content_type = if mask & 1 != 0 {
-        None
-    } else {
-        media_type_of(vm, args[2])
-    };
-    alloc(
-        vm,
-        "Lokhttp3/RequestBody;",
-        Native::RequestBody { data, content_type },
-    )
-}
-
-// ---------------------------------------------------------------------------
-// okhttp3 native table
-// ---------------------------------------------------------------------------
-/// Lokhttp3/brotli/Brotli.INSTANCE & co (compression algorithms).
-pub fn lazy_cookie_jar(vm: &mut Vm) -> JValue {
-    opaque_inst(vm, "Lokhttp3/CookieJar;")
-}
 pub fn lazy_dns(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lokhttp3/Dns;")
 }
@@ -3021,282 +2849,7 @@ pub fn lazy_zstd_inst(vm: &mut Vm) -> JValue {
     opaque_inst(vm, "Lokhttp3/zstd/Zstd;")
 }
 
-#[cfg(feature = "okhttp")]
-pub(crate) fn okhttp_client_new_call(vm: &mut Vm, args: &[JValue]) -> R {
-    match payload(vm, args[0]) {
-        Some(Native::OkHttpClient { .. }) | Some(Native::Opaque) => {}
-        _ => return Err(npe(vm)),
-    };
-    alloc(
-        vm,
-        "Lokhttp3/Call;",
-        Native::Call {
-            request: args[1],
-            client: args[0],
-            canceled: false,
-        },
-    )
-}
-
-#[cfg(feature = "tachiyomi")]
-pub(crate) fn okhttp_call_execute(vm: &mut Vm, args: &[JValue]) -> R {
-    let call = args[0];
-    let (request, client) = match payload(vm, call) {
-        Some(Native::Call {
-            request,
-            client,
-            canceled,
-        }) => {
-            if *canceled {
-                return Err(ioe(vm, "Canceled"));
-            }
-            (*request, *client)
-        }
-        // legacy: Call payload was a bare Request
-        Some(Native::Request { .. }) => (call, JValue::Null),
-        _ => return Err(npe(vm)),
-    };
-    let interceptors = match payload(vm, client) {
-        Some(Native::OkHttpClient {
-            interceptors,
-            network_interceptors,
-            ..
-        }) => {
-            let mut v = interceptors.clone();
-            v.extend(network_interceptors.clone());
-            v
-        }
-        _ => Vec::new(),
-    };
-    if interceptors.is_empty() {
-        return host_execute(vm, request);
-    }
-    let chain = alloc(
-        vm,
-        "Lokhttp3/Interceptor$Chain;",
-        Native::Chain {
-            interceptors,
-            pos: 1,
-            request,
-            call,
-        },
-    )?;
-    let first = match payload(vm, chain) {
-        Some(Native::Chain { interceptors, .. }) => interceptors[0],
-        _ => unreachable!(),
-    };
-    let resp = vm
-        .invoke_virtual_args(
-            first,
-            "intercept",
-            "(Lokhttp3/Interceptor$Chain;)Lokhttp3/Response;",
-            vec![chain],
-        )
-        .map_err(nat_fatal)?;
-    Ok(resp)
-}
-
-#[cfg(feature = "tachiyomi")]
-fn okhttp_call_enqueue(vm: &mut Vm, args: &[JValue]) -> R {
-    let call = args[0];
-    let callback = args[1];
-    match okhttp_call_execute(vm, &[call]) {
-        Ok(response) => {
-            inv_virt(
-                vm,
-                callback,
-                "onResponse",
-                "(Lokhttp3/Call;Lokhttp3/Response;)V",
-                &[call, response],
-            )?;
-        }
-        Err(NatErr::Throw(error)) => {
-            inv_virt(
-                vm,
-                callback,
-                "onFailure",
-                "(Lokhttp3/Call;Ljava/io/IOException;)V",
-                &[call, JValue::Obj(error)],
-            )?;
-        }
-        Err(error) => return Err(error),
-    }
-    Ok(JValue::Null)
-}
-
-/// Runs the real host HTTP request for `request` and wraps it as a Response.
-/// Before dispatch, the registered host header resolver (see
-/// [`Context::set_host_headers`](crate::Context::set_host_headers)) supplies
-/// the User-Agent and Cookie header values for the request host, unless the
-/// request already sets them.
-fn host_execute(vm: &mut Vm, request: JValue) -> R {
-    let (url, method, mut headers, body) = request_parts(vm, request)?;
-    let url = okhttp_url_encode(&url);
-    crate::vm::native::keiyoushi::check_network_url(vm, &url)?;
-    let host = url_host_and_path(&url).0;
-    if let Some(resolve) = &vm.host_headers {
-        let (ua, cookie) = resolve(&host);
-        if std::env::var("DEXVM_TRACE").is_ok() {
-            eprintln!(
-                "DEXVM_TRACE host_headers host={host} ua={:?} cookie={:?}",
-                ua.is_some(),
-                cookie.as_deref().map(|c| c.len())
-            );
-        }
-        if let Some(ua) = ua {
-            if !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
-            {
-                headers.push(("User-Agent".to_string(), ua));
-            }
-        }
-        if let Some(cookie) = cookie {
-            if !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("Cookie"))
-            {
-                headers.push(("Cookie".to_string(), cookie));
-            }
-        }
-    }
-    // wasm: mirror UserAgentInterceptor for default Opaque clients when
-    // defaultUserAgent is provided by the host.
-    if let Some(ua) = vm.default_user_agent.as_ref().filter(|s| !s.is_empty()) {
-        if !headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("User-Agent") && !v.is_empty())
-        {
-            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("User-Agent"));
-            headers.push(("User-Agent".to_string(), ua.clone()));
-        }
-    }
-    debug!("DBG HOST fetch {method} {url} hdrs={}", headers.len());
-    let body_str = form_body_to_string(vm, &body);
-    if let Some(JValue::Obj(id)) = body.as_ref() {
-        if matches!(vm.arena.get(*id).and_then(|o| o.native.as_ref()), Some(Native::FormBody(_)))
-            && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
-        {
-            headers.push((
-                "Content-Type".to_string(),
-                "application/x-www-form-urlencoded".to_string(),
-            ));
-        }
-        if let Some(Native::RequestBody { content_type, .. }) =
-            vm.arena.get(*id).and_then(|o| o.native.as_ref())
-        {
-            if let Some(mt) = content_type {
-                if !headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
-                {
-                    headers.push(("Content-Type".to_string(), mt.clone()));
-                }
-            }
-        }
-    }
-    if std::env::var("DEXVM_TRACE").is_ok() {
-        eprintln!(
-            "DEXVM_TRACE host_execute {method} {url}\n  hdrs={headers:?}\n  body={body_str:?}"
-        );
-    }
-    let Some(http) = vm.http.clone() else {
-        return Err(uoe(vm, "no HTTP client registered for this SourceEngine"));
-    };
-    let resp = http(&crate::vm::native::keiyoushi::HttpData {
-        url,
-        method,
-        headers,
-        body: body_str,
-    });
-    if std::env::var("DEXVM_TRACE").is_ok() {
-        let preview: String = resp
-            .body
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .take(60)
-            .map(|b| char::from(*b))
-            .collect();
-        eprintln!(
-            "DEXVM_TRACE http {} code={} set-cookie={:?} body={}",
-            resp.code,
-            resp.message,
-            resp.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                .map(|(_, v)| v.clone()),
-            preview.escape_default().take(120).collect::<String>()
-        );
-    }
-    alloc(
-        vm,
-        RESPONSE,
-        Native::Response {
-            code: resp.code,
-            message: resp.message,
-            headers: resp.headers,
-            body: resp.body,
-            request,
-            prior: JValue::Null,
-        },
-    )
-}
-
-// ---------------------------------------------------------------------------
-// interceptor chains
-// ---------------------------------------------------------------------------
-
 const INTERCEPT_SIG: &str = "(Lokhttp3/Interceptor$Chain;)Lokhttp3/Response;";
-
-pub(crate) fn chain_request(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::Chain { request, .. }) = payload(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    Ok(*request)
-}
-
-pub(crate) fn chain_call(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::Chain { call, .. }) = payload(vm, args[0]) else {
-        return Err(npe(vm));
-    };
-    Ok(*call)
-}
-
-pub(crate) fn chain_connection(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Null)
-}
-
-/// `Chain.proceed(request)`. `pos` is the interceptor after the one holding
-/// the chain; each step gets a chain of its own, so an interceptor can proceed
-/// again (a retry) and still go through everything behind it.
-pub(crate) fn chain_proceed(vm: &mut Vm, args: &[JValue]) -> R {
-    let request = args[1];
-    let (interceptors, pos, call) = match payload(vm, args[0]) {
-        Some(Native::Chain {
-            interceptors,
-            pos,
-            call,
-            ..
-        }) => (interceptors.clone(), *pos, *call),
-        _ => return Err(npe(vm)),
-    };
-    let Some(&interceptor) = interceptors.get(pos) else {
-        return host_execute(vm, request);
-    };
-    let next = alloc(
-        vm,
-        "Lokhttp3/Interceptor$Chain;",
-        Native::Chain {
-            interceptors,
-            pos: pos + 1,
-            request,
-            call,
-        },
-    )?;
-    vm.invoke_virtual_args(interceptor, "intercept", INTERCEPT_SIG, vec![next])
-        .map_err(nat_fatal)
-}
 
 pub(crate) fn response_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
     let Some(Native::Response {
@@ -3306,17 +2859,19 @@ pub(crate) fn response_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
         body,
         request,
         prior,
+        links,
     }) = payload(vm, args[0])
     else {
         return Err(npe(vm));
     };
-    let (code, message, headers, body_bytes, request, prior) = (
+    let (code, message, headers, body_bytes, request, prior, links) = (
         *code,
         message.clone(),
         headers.clone(),
         body.clone(),
         *request,
         *prior,
+        *links,
     );
     // wasm: OkHttp Response.newBuilder() preserves body and priorResponse!
     let content_type = headers
@@ -3346,6 +2901,7 @@ pub(crate) fn response_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
             body: body_obj,
             request: Some(request),
             prior: prior_opt,
+            links,
         },
     )
 }
@@ -3361,6 +2917,7 @@ pub(crate) fn response_builder_init(vm: &mut Vm, _args: &[JValue]) -> R {
             body: None,
             request: None,
             prior: None,
+            links: Default::default(),
         },
     )
 }
@@ -3421,15 +2978,11 @@ pub(crate) fn response_builder_message(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn request_body_create_string(vm: &mut Vm, args: &[JValue]) -> R {
-    let content = jstr(vm, args[1])?;
-    let content_type = media_type_of(vm, args[2]);
+    let (data, content_type) = text_body(vm, args[1], args[2])?;
     alloc(
         vm,
         "Lokhttp3/RequestBody;",
-        Native::RequestBody {
-            data: content.into_bytes(),
-            content_type,
-        },
+        Native::RequestBody { data, content_type },
     )
 }
 
@@ -3439,7 +2992,7 @@ pub(crate) fn request_builder_post(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 pub(crate) fn response_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
-    let (code, message, headers, body, request, prior) = match payload(vm, args[0]) {
+    let (code, message, headers, body, request, prior, links) = match payload(vm, args[0]) {
         Some(Native::ResponseBuilder {
             code,
             message,
@@ -3447,6 +3000,7 @@ pub(crate) fn response_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
             body,
             request,
             prior,
+            links,
         }) => (
             *code,
             message.clone(),
@@ -3454,6 +3008,7 @@ pub(crate) fn response_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
             *body,
             *request,
             *prior,
+            *links,
         ),
         _ => return Err(npe(vm)),
     };
@@ -3475,33 +3030,21 @@ pub(crate) fn response_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
             body,
             request: request.unwrap_or(JValue::Null),
             prior: prior.unwrap_or(JValue::Null),
+            links,
         },
     )
 }
 
 pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
-    #[cfg(feature = "okhttp")]
-    ne!("Lokhttp3/OkHttpClient;", "newCall", "(Lokhttp3/Request;)Lokhttp3/Call;", true, okhttp_client_new_call),
-    #[cfg(feature = "tachiyomi")]
-    ne!("Lokhttp3/Call;", "execute", "()Lokhttp3/Response;", true, okhttp_call_execute),
-    #[cfg(feature = "tachiyomi")]
-    ne!("Lokhttp3/Call;", "enqueue", "(Lokhttp3/Callback;)V", true, okhttp_call_enqueue),
     ne!("Lokhttp3/Request$Builder;", "<init>", "()V", true, request_builder_init),
     ne!("Lokhttp3/Request$Builder;", "url", "(Ljava/lang/String;)Lokhttp3/Request$Builder;", true, request_builder_url),
     ne!("Lokhttp3/Request$Builder;", "method", "(Ljava/lang/String;Lokhttp3/RequestBody;)Lokhttp3/Request$Builder;", true, request_builder_method),
     ne!("Lokhttp3/Request$Builder;", "header", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Request$Builder;", true, request_builder_header),
     ne!("Lokhttp3/Request$Builder;", "addHeader", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/Request$Builder;", true, request_builder_add_header),
     ne!("Lokhttp3/Request$Builder;", "headers", "(Lokhttp3/Headers;)Lokhttp3/Request$Builder;", true, request_builder_headers),
-    ne!("Lokhttp3/Request$Builder;", "cacheControl", "(Lokhttp3/CacheControl;)Lokhttp3/Request$Builder;", true, request_builder_cache_control),
     ne!("Lokhttp3/Request$Builder;", "tag", "(Ljava/lang/Class;)Lokhttp3/Request$Builder;", true, request_builder_tag),
     ne!("Lokhttp3/Request$Builder;", "tag", "(Ljava/lang/Class;Ljava/lang/Object;)Lokhttp3/Request$Builder;", true, request_builder_tag2),
     ne!("Lokhttp3/Request$Builder;", "build", "()Lokhttp3/Request;", true, request_builder_build),
-    ne!("Lokhttp3/Request;", "cacheControl", "()Lokhttp3/CacheControl;", true, request_cache_control),
-    ne!("Lokhttp3/CacheControl;", "maxAgeSeconds", "()I", true, cache_control_max_age_seconds),
-    ne!("Lokhttp3/CacheControl;", "noCache", "()Z", true, cache_control_no_cache),
-    ne!("Lokhttp3/CacheControl$Builder;", "<init>", "()V", true, cache_control_builder_init),
-    ne!("Lokhttp3/CacheControl$Builder;", "maxAge-LRDsOJo", "(J)Lokhttp3/CacheControl$Builder;", true, cache_control_builder_max_age),
-    ne!("Lokhttp3/CacheControl$Builder;", "build", "()Lokhttp3/CacheControl;", true, cache_control_builder_build),
     ne!("Lokhttp3/Request;", "newBuilder", "()Lokhttp3/Request$Builder;", true, request_new_builder),
     ne!("Lokhttp3/Request;", "url", "()Lokhttp3/HttpUrl;", true, request_url),
     ne!("Lokhttp3/Request;", "method", "()Ljava/lang/String;", true, request_method),
@@ -3516,9 +3059,9 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/Headers;", "newBuilder", "()Lokhttp3/Headers$Builder;", true, headers_new_builder),
     ne!("Lokhttp3/Headers;", "size", "()I", true, headers_size),
     ne!("Lokhttp3/Headers;", "get", "(Ljava/lang/String;)Ljava/lang/String;", true, headers_get),
+    ne!("Lokhttp3/Headers;", "getDate", "(Ljava/lang/String;)Ljava/util/Date;", true, headers_get_date),
     ne!("Lokhttp3/Headers;", "values", "(Ljava/lang/String;)Ljava/util/List;", true, headers_values),
     ne!("Lokhttp3/Headers;", "toString", "()Ljava/lang/String;", true, headers_to_string),
-    ne!("Lokhttp3/Cookie$Companion;", "parse", "(Lokhttp3/HttpUrl;Ljava/lang/String;)Lokhttp3/Cookie;", true, cookie_companion_parse),
     ne!("Lokhttp3/Response;", "code", "()I", true, response_code),
     ne!("Lokhttp3/Response;", "message", "()Ljava/lang/String;", true, response_message),
     ne!("Lokhttp3/Response;", "isSuccessful", "()Z", true, response_is_successful),
@@ -3534,16 +3077,12 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/ResponseBody;", "contentLength", "()J", true, response_body_len),
     ne!("Lokhttp3/ResponseBody;", "close", "()V", true, response_close),
     ne!("Lokhttp3/ResponseBody;", "source", "()Lokio/BufferedSource;", true, okio_source_response_body),
-    ne!("Lokhttp3/Interceptor$Chain;", "request", "()Lokhttp3/Request;", true, chain_request),
-    ne!("Lokhttp3/Interceptor$Chain;", "proceed", "(Lokhttp3/Request;)Lokhttp3/Response;", true, chain_proceed),
-    ne!("Lokhttp3/Interceptor$Chain;", "call", "()Lokhttp3/Call;", true, chain_call),
     ne!("Lokhttp3/Call;", "isCanceled", "()Z", true, call_is_canceled),
     ne!("Lokhttp3/Call;", "cancel", "()V", true, call_cancel),
     ne!("Lokhttp3/Call;", "timeout", "()Lokhttp3/Timeout;", true, call_timeout),
     ne!("Lokhttp3/Timeout;", "timeout", "(J)Lokhttp3/Timeout;", true, timeout_timeout),
     ne!("Lokhttp3/Timeout;", "timeoutMillis", "()J", true, timeout_timeout_millis),
     ne!("Lokhttp3/Response;", "priorResponse", "()Lokhttp3/Response;", true, response_prior_response),
-    ne!("Lokhttp3/Interceptor$Chain;", "connection", "()Lokhttp3/Connection;", true, chain_connection),
     ne!("Lokhttp3/Response;", "newBuilder", "()Lokhttp3/Response$Builder;", true, response_new_builder),
     ne!("Lokhttp3/Response$Builder;", "<init>", "()V", true, response_builder_init),
     ne!("Lokhttp3/Response$Builder;", "body", "(Lokhttp3/ResponseBody;)Lokhttp3/Response$Builder;", true, response_builder_body),
@@ -3558,6 +3097,8 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/CompressionInterceptor;", "<init>", "([Lokhttp3/CompressionInterceptor$DecompressionAlgorithm;)V", true, compression_interceptor_init),
     ne!("Lokhttp3/CompressionInterceptor;", "intercept", INTERCEPT_SIG, true, interceptor_pass_through),
     ne!("Lokhttp3/brotli/BrotliInterceptor;", "intercept", INTERCEPT_SIG, true, interceptor_pass_through),
+    ne!("Lokhttp3/HttpUrl;", "equals", "(Ljava/lang/Object;)Z", true, http_url_equals),
+    ne!("Lokhttp3/HttpUrl;", "hashCode", "()I", true, http_url_hash_code),
     ne!("Lokhttp3/HttpUrl;", "scheme", "()Ljava/lang/String;", true, http_url_scheme),
     ne!("Lokhttp3/HttpUrl;", "queryParameter", "(Ljava/lang/String;)Ljava/lang/String;", true, http_url_query_parameter),
     ne!("Lokhttp3/HttpUrl;", "pathSegments", "()Ljava/util/List;", true, http_url_path_segments),
@@ -3589,7 +3130,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/HttpUrl$Builder;", "setPathSegment", "(ILjava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_set_path_segment),
     ne!("Lokhttp3/HttpUrl$Builder;", "fragment", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_fragment),
     // wasm:
-    ne!("Lokhttp3/HttpUrl$Builder;", "encodedFragment", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, okhttp_http_url_builder_fragment),
+    ne!("Lokhttp3/HttpUrl$Builder;", "encodedFragment", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, builder_encoded_fragment),
     // wasm:
     ne!("Lokhttp3/HttpUrl$Builder;", "username", "(Ljava/lang/String;)Lokhttp3/HttpUrl$Builder;", true, url_builder_username),
     // wasm:
@@ -3613,20 +3154,6 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/RequestBody$Companion;", "create", "([BLokhttp3/MediaType;)Lokhttp3/RequestBody;", true, request_body_companion_create_bytes),
     ne!("Lokhttp3/RequestBody$Companion;", "create$default", "(Lokhttp3/RequestBody$Companion;[BLokhttp3/MediaType;IIILjava/lang/Object;)Lokhttp3/RequestBody;", false, request_body_companion_create_bytes_default),
     ne!("Lokhttp3/RequestBody$Companion;", "create$default", "(Lokhttp3/RequestBody$Companion;Ljava/lang/String;Lokhttp3/MediaType;ILjava/lang/Object;)Lokhttp3/RequestBody;", false, request_body_companion_create_string_default),
-    ne!("Lokhttp3/Cookie;", "name", "()Ljava/lang/String;", true, cookie_name),
-    ne!("Lokhttp3/Cookie;", "value", "()Ljava/lang/String;", true, cookie_value),
-    ne!("Lokhttp3/Cookie;", "toString", "()Ljava/lang/String;", true, cookie_to_string),
-    ne!("Lokhttp3/Cookie;", "expiresAt", "()J", true, cookie_expires_at),
-    ne!("Lokhttp3/Cookie;", "matches", "(Lokhttp3/HttpUrl;)Z", true, cookie_matches),
-    ne!("Lokhttp3/CookieJar;", "loadForRequest", "(Lokhttp3/HttpUrl;)Ljava/util/List;", true, cookie_jar_load_for_request),
-    ne!("Lokhttp3/CookieJar;", "saveFromResponse", "(Lokhttp3/HttpUrl;Ljava/util/List;)V", true, cookie_jar_save_from_response),
-    ne!("Lokhttp3/Cookie$Builder;", "<init>", "()V", true, cookie_builder_init),
-    ne!("Lokhttp3/Cookie$Builder;", "build", "()Lokhttp3/Cookie;", true, cookie_builder_build),
-    ne!("Lokhttp3/Cookie$Builder;", "name", "(Ljava/lang/String;)Lokhttp3/Cookie$Builder;", true, cookie_builder_name),
-    ne!("Lokhttp3/Cookie$Builder;", "value", "(Ljava/lang/String;)Lokhttp3/Cookie$Builder;", true, cookie_builder_value),
-    ne!("Lokhttp3/Cookie$Builder;", "domain", "(Ljava/lang/String;)Lokhttp3/Cookie$Builder;", true, cookie_builder_domain),
-    ne!("Lokhttp3/Cookie$Builder;", "path", "(Ljava/lang/String;)Lokhttp3/Cookie$Builder;", true, cookie_builder_path),
-    ne!("Lokhttp3/Cookie$Builder;", "expiresAt", "(J)Lokhttp3/Cookie$Builder;", true, cookie_builder_expires_at),
     ne!("Lokhttp3/Headers$Companion;", "of", "([Ljava/lang/String;)Lokhttp3/Headers;", true, headers_companion_of_array),
     ne!("Lokhttp3/Headers$Companion;", "of", "(Ljava/util/Map;)Lokhttp3/Headers;", true, headers_companion_of_map),
     ne!("Lokhttp3/Headers$Builder;", "add", "(Ljava/lang/String;)Lokhttp3/Headers$Builder;", true, headers_builder_add_line),
@@ -3634,34 +3161,23 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/Headers;", "iterator", "()Ljava/util/Iterator;", true, headers_iterator),
     ne!("Lokhttp3/Headers;", "names", "()Ljava/util/Set;", true, headers_names),
     ne!("Lokhttp3/Headers;", "toMultimap", "()Ljava/util/Map;", true, headers_to_multimap),
-    ne!("Lokhttp3/MultipartBody$Builder;", "<init>", "(Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V", true, multipart_builder_init),
-    ne!("Lokhttp3/MultipartBody$Builder;", "addFormDataPart", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/MultipartBody$Builder;", true, multipart_builder_add_form_data_part),
-    ne!("Lokhttp3/MultipartBody$Builder;", "setType", "(Lokhttp3/MediaType;)Lokhttp3/MultipartBody$Builder;", true, multipart_builder_set_type),
-    ne!("Lokhttp3/MultipartBody$Builder;", "build", "()Lokhttp3/MultipartBody;", true, multipart_builder_build),
     ne!("Lokhttp3/Credentials;", "basic$default", "(Ljava/lang/String;Ljava/lang/String;Ljava/nio/charset/Charset;ILjava/lang/Object;)Ljava/lang/String;", false, credentials_basic_default),
-    ne!("Lokhttp3/Cache;", "<init>", "(Ljava/io/File;J)V", true, cache_init),
-    ne!("Lokhttp3/Cache;", "close", "()V", true, cache_close),
     ne!("Lokhttp3/Dispatcher;", "<init>", "()V", true, dispatcher_init),
     ne!("Lokhttp3/Dispatcher;", "setMaxRequests", "(I)V", true, dispatcher_set_max_requests),
     ne!("Lokhttp3/Dispatcher;", "setMaxRequestsPerHost", "(I)V", true, dispatcher_set_max_requests_per_host),
     ne!("Lokhttp3/Dns;", "lookup", "(Ljava/lang/String;)Ljava/util/List;", true, dns_lookup),
     ne!("Lokhttp3/internal/_UtilCommonKt;", "closeQuietly", "(Ljava/io/Closeable;)V", false, close_quietly),
-    ne!("Lokhttp3/OkHttpClient;", "cookieJar", "()Lokhttp3/CookieJar;", true, okhttp_client_cookie_jar),
     ne!("Lokhttp3/OkHttpClient;", "interceptors", "()Ljava/util/List;", true, okhttp_client_interceptors),
+    ne!("Lokhttp3/OkHttpClient$Builder;", "pingInterval-LRDsOJo", "(J)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "readTimeout-LRDsOJo", "(J)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "connectTimeout-LRDsOJo", "(J)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "writeTimeout-LRDsOJo", "(J)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "callTimeout-LRDsOJo", "(J)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
-    ne!("Lokhttp3/OkHttpClient$Builder;", "followRedirects", "(Z)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
-    ne!("Lokhttp3/OkHttpClient$Builder;", "followSslRedirects", "(Z)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "retryOnConnectionFailure", "(Z)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "hostnameVerifier", "(Ljavax/net/ssl/HostnameVerifier;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "sslSocketFactory", "(Ljavax/net/ssl/SSLSocketFactory;Ljavax/net/ssl/X509TrustManager;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
-    ne!("Lokhttp3/OkHttpClient$Builder;", "cookieJar", "(Lokhttp3/CookieJar;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "dns", "(Lokhttp3/Dns;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
-    ne!("Lokhttp3/OkHttpClient$Builder;", "cache", "(Lokhttp3/Cache;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "dispatcher", "(Lokhttp3/Dispatcher;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
-    ne!("Lokhttp3/OkHttpClient$Builder;", "authenticator", "(Lokhttp3/Authenticator;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/OkHttpClient$Builder;", "protocols", "(Ljava/util/List;)Lokhttp3/OkHttpClient$Builder;", true, okhttp_builder_self),
     ne!("Lokhttp3/Response$Builder;", "protocol", "(Lokhttp3/Protocol;)Lokhttp3/Response$Builder;", true, response_builder_protocol),
     ne!("Lokhttp3/Response$Builder;", "removeHeader", "(Ljava/lang/String;)Lokhttp3/Response$Builder;", true, response_builder_remove_header),
@@ -3712,7 +3228,7 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/Request$Builder;", "delete$default", "(Lokhttp3/Request$Builder;Lokhttp3/RequestBody;ILjava/lang/Object;)Lokhttp3/Request$Builder;", false, request_builder_delete_default),
     ne!("Lokhttp3/Request$Builder;", "tag", "(Ljava/lang/Object;)Lokhttp3/Request$Builder;", true, request_builder_tag),
     ne!("Lokhttp3/Request$Builder;", "tag", "(Lkotlin/reflect/KClass;Ljava/lang/Object;)Lokhttp3/Request$Builder;", true, request_builder_tag2),
-    ne!("Lokhttp3/FormBody$Builder;", "addEncoded", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/FormBody$Builder;", true, okhttp_form_builder_add),
+    ne!("Lokhttp3/FormBody$Builder;", "addEncoded", "(Ljava/lang/String;Ljava/lang/String;)Lokhttp3/FormBody$Builder;", true, okhttp_form_builder_add_encoded),
     ne!("Lokhttp3/Connection;", "protocol", "()Lokhttp3/Protocol;", true, connection_protocol),
     ne!("Lokhttp3/FormBody;", "value", "(I)Ljava/lang/String;", true, form_body_value),
     ne!("Lokhttp3/FormBody;", "name", "(I)Ljava/lang/String;", true, form_body_name),
@@ -3722,10 +3238,6 @@ pub(crate) const OKHTTP_TABLE: &[NativeEntry] = &[
     ne!("Lokhttp3/RequestBody;", "contentLength", "()J", true, request_body_content_length),
     ne!("Lokhttp3/RequestBody;", "contentType", "()Lokhttp3/MediaType;", true, request_body_content_type),
     ne!("Lokhttp3/RequestBody;", "writeTo", "(Lokio/BufferedSink;)V", true, request_body_write_to),
-    ne!("Lokhttp3/CacheControl$Builder;", "maxStale-LRDsOJo", "(J)Lokhttp3/CacheControl$Builder;", true, cache_control_builder_max_stale),
-    ne!("Lokhttp3/CacheControl$Builder;", "maxStale", "(ILjava/util/concurrent/TimeUnit;)Lokhttp3/CacheControl$Builder;", true, cache_control_builder_max_stale),
-    ne!("Lokhttp3/CacheControl$Builder;", "noCache", "()Lokhttp3/CacheControl$Builder;", true, cache_control_builder_no_cache),
-    ne!("Lokhttp3/CacheControl$Builder;", "noStore", "()Lokhttp3/CacheControl$Builder;", true, cache_control_builder_no_store),
 ];
 
 #[cfg(test)]
@@ -3750,9 +3262,9 @@ mod url_audit_tests {
 
     #[test]
     fn query_components_are_encoded_and_decoded() {
-        assert_eq!(encode_query_component("a b&c=d#e", false, false), "a%20b%26c%3Dd%23e");
-        assert_eq!(encode_query_component("a=b c", true, false), "a%3Db+c");
-        assert_eq!(encode_query_component("a%20b", false, true), "a%20b");
+        assert_eq!(encode_query_component("a b&c=d#e+~", false), "a%20b%26c%3Dd%23e%2B%7E");
+        assert_eq!(encode_query_component("a%20b+/c&", true), "a%20b+/c%26");
+        assert_eq!(encode_query("a=b c&d|e+%", false), "a=b%20c&d|e%2B%25");
         assert_eq!(percent_decode("a%20b+c", true), "a b c");
         assert_eq!(percent_decode("a+b%20c", false), "a+b c");
         let (q, f) = split_query_fragment("#f");
