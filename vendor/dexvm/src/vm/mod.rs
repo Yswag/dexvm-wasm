@@ -4,6 +4,7 @@ pub mod class;
 pub mod crypto;
 pub mod error;
 pub mod interpret;
+pub mod main_loop;
 pub mod native;
 pub mod object;
 pub mod value;
@@ -290,6 +291,10 @@ pub struct Vm {
     pub continuation_completions: HashMap<u32, JValue>,
     pub running_pending_job: bool,
     pub pending_suspend: Option<(JValue, u64)>,
+    // wasm: main-thread queue, and the host bridge behind android.webkit.WebView
+    // (`None` when the host has no browser).
+    pub main_loop: main_loop::MainLoop,
+    pub webview: Option<main_loop::WebViewCall>,
     /// Real host directory backing `Context.getCacheDir()` (created on first
     /// use so extension cache logic runs against a genuine filesystem).
     pub cache_root: Option<String>,
@@ -394,6 +399,8 @@ impl Vm {
             continuation_completions: HashMap::new(),
             running_pending_job: false,
             pending_suspend: None,
+            main_loop: main_loop::MainLoop::default(),
+            webview: None,
             host_natives: Vec::new(),
             perms: crate::permission::Permissions::new(),
         };
@@ -1254,6 +1261,9 @@ impl Vm {
         }
         if let Some(dlg) = self.last_shown_dialog {
             seed(dlg, &mut marks, &mut stack);
+        }
+        for e in self.main_loop.roots() {
+            seed(e, &mut marks, &mut stack);
         }
         for &e in extra {
             seed(e, &mut marks, &mut stack);

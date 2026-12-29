@@ -29,6 +29,7 @@ const vm = await createDexvm({
   http: (reqJson) => proxySync(reqJson), // synchronous, returns JSON
   log: (level, msg) => {},              // optional
   evalJs: (src) => evalSync(src),       // optional, for app.cash.quickjs
+  webview: (reqJson) => respJson,       // optional, for android.webkit.WebView
   sleep: (ms) => sleepSync(ms),         // optional synchronous sleep (replaces busy-wait)
 });
 
@@ -107,6 +108,8 @@ u64 http(const u8 *req, usize len);      // {url, method, headers: [[k,v]], body
                                          // -> {status, headers, bodyBase64, finalUrl} | {error}
 void log(u32 level, const u8 *ptr, usize len);
 u64 eval_js(const u8 *ptr, usize len);   // only used by the quickjs replacement
+u64 webview(const u8 *req, usize len);   // see "WebView"
+u32 has_webview(void);                   // 1 if createDexvm got a `webview`, else 0
 ```
 
 `http` must be synchronous. A `{ error }` reply becomes a `code: 0` response and
@@ -203,6 +206,51 @@ preserves the default no-UA behavior.
 `set` takes `[[host, name, value], …]`, `import` takes an `exportPrefs`-shaped
 object, `get` returns `{ cookie: "a=b; c=d" }` (or `null`), and `clear` empties
 it. This is how a host-side WebView challenge can hand cookies back to the VM.
+
+## WebView
+
+`createDexvm({ webview })` runs `android.webkit.WebView` on a real page owned by
+the host. Like `http` it is synchronous: JSON string in, JSON string (or object)
+out. Any operation may answer `{ error }`, which the extension sees as an
+`IOException`.
+
+| op | arguments | returns |
+|---|---|---|
+| `create` | `userAgent` (or null), `blockImages`, `intercept`, `cookies` | `{ id }` |
+| `load` | `id`, and `url`, `headers` or `baseUrl`, `html` | `{}` |
+| `eval` | `id`, `callId`, `script` | `{}`; the value arrives as an event |
+| `wait` | `id`, `timeoutMs` (at most 5000) | `{ events: [...] }`, empty on timeout |
+| `reply` | `id`, `requestId`, `response` (null lets the request through) | `{}` |
+| `destroy` | `id` | `{}` |
+
+`create` is sent with the first load, since settings are written after the
+constructor. Every page is destroyed by the time the operation returns.
+`headers` is `[[name, value], ...]`, as in `http`.
+
+`cookies` uses the detailed `cookies` format, `httpOnly` included. `create`
+carries the whole jar; `load`, `eval` and `reply` carry only what has changed
+since the page last got it, and leave the field out when nothing has. On Android
+the page and OkHttp share one store, so write these before acting. A deleted or
+expired cookie comes as an entry with an empty `value` and `expires: 0`.
+
+`reply.response` is `{ status, headers, mimeType, encoding, bodyBase64 }`.
+`mimeType` and `encoding` are null when unknown. A null `bodyBase64` means the
+load must fail; an empty string is an empty body. When the main frame fails this
+way, send `error` and no `pageFinished`.
+
+Events are objects with a `type`, dispatched in order:
+
+| type | fields |
+|---|---|
+| `pageStarted`, `pageFinished` | `url` |
+| `evalResult` | `callId`, `json` (the value as JSON text, `"null"` for undefined) |
+| `request` | `requestId`, `url`, `method`, `headers`, `isForMainFrame`; answered with `reply` |
+| `error` | `url`, `code`, `message`, `isForMainFrame` |
+| `cookies` | `cookies` (detailed format), only what the page itself changed, `expires: 0` for deletions; merged before the rest of its batch |
+| `gone` | `didCrash` |
+
+The VM calls `http` while handling an event, so events that come up meanwhile
+have to be queued for the next `wait`.
 
 ## Upstream changes
 

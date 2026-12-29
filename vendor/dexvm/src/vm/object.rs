@@ -642,6 +642,9 @@ pub enum Native {
     OkHttpBuilder {
         interceptors: Vec<JValue>,
         network_interceptors: Vec<JValue>,
+        /// The lists `interceptors()`/`networkInterceptors()` handed out. They
+        /// are live in OkHttp, so once handed out they replace the fields above.
+        exposed: [JValue; 2],
     },
     /// wasm: eu.kanade.tachiyomi.network.interceptor.RateLimitInterceptor state.
     RateLimiter {
@@ -1249,8 +1252,13 @@ impl Native {
             Native::OkHttpBuilder {
                 interceptors,
                 network_interceptors,
+                exposed,
+            } => {
+                push_all(interceptors, out);
+                push_all(network_interceptors, out);
+                push_all(exposed, out);
             }
-            | Native::OkHttpClient {
+            Native::OkHttpClient {
                 interceptors,
                 network_interceptors,
             } => {

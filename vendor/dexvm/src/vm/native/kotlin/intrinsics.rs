@@ -2,6 +2,10 @@
 use crate::vm::native::*;
 
 fn are_equal(vm: &mut Vm, args: &[JValue]) -> R {
+    // Null comes as `Null` or as `Int(0)`, depending on where it was made.
+    if args[0].is_null_ref() && args[1].is_null_ref() {
+        return Ok(JValue::Int(1));
+    }
     Ok(JValue::Int(i32::from(java_equals(vm, args[0], args[1])?)))
 }
 fn are_equal_double(vm: &mut Vm, args: &[JValue]) -> R {

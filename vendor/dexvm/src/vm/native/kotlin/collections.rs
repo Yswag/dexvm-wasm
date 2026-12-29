@@ -1926,6 +1926,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/collections/CollectionsKt;", "any", "(Ljava/lang/Iterable;)Z", false, collections_any),
     ne!("Lkotlin/collections/CollectionsKt;", "windowed$default", "(Ljava/lang/Iterable;IIZILjava/lang/Object;)Ljava/util/List;", false, collections_windowed_default),
     ne!("Lkotlin/collections/CollectionsKt;", "toHashSet", "(Ljava/lang/Iterable;)Ljava/util/HashSet;", false, setskt_to_set),
+    ne!("Lkotlin/collections/ArraysKt;", "toHashSet", "([Ljava/lang/Object;)Ljava/util/HashSet;", false, setskt_to_set),
     ne!("Lkotlin/collections/CollectionsKt;", "toSortedSet", "(Ljava/lang/Iterable;)Ljava/util/SortedSet;", false, collections_to_sorted_set),
     ne!("Lkotlin/collections/CollectionsKt;", "toMutableSet", "(Ljava/lang/Iterable;)Ljava/util/Set;", false, setskt_to_set),
     ne!("Lkotlin/collections/CollectionsKt;", "firstOrNull", "(Ljava/lang/Iterable;)Ljava/lang/Object;", false, collections_first_or_null),

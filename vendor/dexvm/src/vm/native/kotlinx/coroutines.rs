@@ -1,5 +1,6 @@
 //! kotlinx.coroutines host shims.
 
+use crate::vm::main_loop::{on_thread, wait_until, with_deadline};
 use crate::vm::native::*;
 
 pub(crate) fn coroutine_scope_create(vm: &mut Vm, _args: &[JValue]) -> R {
@@ -31,42 +32,49 @@ pub(crate) fn coroutines_run_blocking(vm: &mut Vm, args: &[JValue]) -> R {
         &[JValue::Null, JValue::Null],
     )
 }
-/// wasm: `withTimeout(Duration)` — no timer interrupts execution, so the
-/// timeout is detected after the block returns by comparing host elapsed time
-/// against the positive timeout (nested `delay()` sleeps advance host time).
+/// wasm: `withTimeout(Duration)`. Waits inside the block (`join`, `await`) end
+/// when the timeout passes; other code is not interrupted, so the elapsed time
+/// is also checked after the block returns.
 pub(crate) fn coroutines_with_timeout(vm: &mut Vm, args: &[JValue]) -> R {
     let timeout_ms = long_of(vm, args[0]);
     let start = Vm::monotonic_ms();
-    let result = inv_virt(
-        vm,
-        args[1],
-        "invoke",
-        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-        &[JValue::Null, args[2]],
-    );
-    if timeout_ms > 0 && Vm::monotonic_ms().saturating_sub(start) > timeout_ms as u64 {
+    let block = |vm: &mut Vm| {
+        inv_virt(
+            vm,
+            args[1],
+            "invoke",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+            &[JValue::Null, args[2]],
+        )
+    };
+    if timeout_ms <= 0 {
+        return block(vm);
+    }
+    let result = with_deadline(vm, timeout_ms as u64, block);
+    if matches!(result, Ok(None)) || Vm::monotonic_ms().saturating_sub(start) > timeout_ms as u64 {
         let error = vm.throwable_of(
             "Lkotlinx/coroutines/TimeoutCancellationException;",
             format!("Timed out waiting for {timeout_ms} ms"),
         );
         return Err(NatErr::Throw(error));
     }
-    result
+    result.map(|value| value.unwrap_or(JValue::Null))
 }
 /// wasm: `withTimeoutOrNull(Duration)`. A non-positive timeout yields null
-/// immediately; a positive timeout returns null when the block's measured host
-/// elapsed time exceeds it. The block's own exceptions propagate otherwise.
+/// immediately; a positive one yields null when it ends a wait inside the
+/// block, or when the block took longer than that. The block's own exceptions
+/// propagate otherwise.
 pub(crate) fn coroutines_with_timeout_or_null(vm: &mut Vm, args: &[JValue]) -> R {
     let timeout_ms = long_of(vm, args[0]);
     if timeout_ms <= 0 {
         return Ok(JValue::Null);
     }
     let start = Vm::monotonic_ms();
-    let result = coroutines_scope(vm, &args[1..]);
+    let result = with_deadline(vm, timeout_ms as u64, |vm| coroutines_scope(vm, &args[1..]));
     if Vm::monotonic_ms().saturating_sub(start) > timeout_ms as u64 {
         return Ok(JValue::Null);
     }
-    result
+    result.map(|value| value.unwrap_or(JValue::Null))
 }
 pub(crate) fn completable_deferred_default(vm: &mut Vm, _args: &[JValue]) -> R {
     alloc(
@@ -567,7 +575,14 @@ pub(crate) fn coroutines_scope(vm: &mut Vm, args: &[JValue]) -> R {
     run_structured_scope(vm, args[0], args[1], false)
 }
 pub(crate) fn coroutines_with_context(vm: &mut Vm, args: &[JValue]) -> R {
-    run_structured_scope(vm, args[1], args[2], false)
+    let on_main = match vm.object_class(args[0]).map(|c| vm.class_desc_str(c)) {
+        Some(class) if class == "kotlinx.coroutines.MainCoroutineDispatcher" => true,
+        Some(class) if class == "kotlinx.coroutines.CoroutineDispatcher" => false,
+        _ => vm.main_loop.on_main,
+    };
+    on_thread(vm, on_main, |vm| {
+        run_structured_scope(vm, args[1], args[2], false)
+    })
 }
 pub(crate) fn coroutines_async_default(vm: &mut Vm, args: &[JValue]) -> R {
     // Run the body eagerly (extensions rely on immediate execution), but
@@ -593,7 +608,28 @@ pub(crate) fn coroutines_async_default(vm: &mut Vm, args: &[JValue]) -> R {
         },
     )
 }
+/// Pumps the main thread until the deferred is completed.
+fn wait_for_deferred(vm: &mut Vm, deferred: JValue) -> Result<(), NatErr> {
+    let completed = wait_until(vm, |vm| {
+        !matches!(
+            payload(vm, deferred),
+            Some(Native::Deferred {
+                completed: false,
+                ..
+            })
+        )
+    })?;
+    if completed {
+        Ok(())
+    } else {
+        Err(NatErr::Throw(vm.err_ise(
+            "Deferred was never completed and nothing is left that could complete it",
+        )))
+    }
+}
+
 pub(crate) fn deferred_await(vm: &mut Vm, args: &[JValue]) -> R {
+    wait_for_deferred(vm, args[0])?;
     match payload(vm, args[0]) {
         Some(Native::Deferred { value, error, .. }) => {
             if let JValue::Obj(id) = *error {
@@ -650,9 +686,10 @@ pub(crate) fn deferred_complete_exceptionally(vm: &mut Vm, args: &[JValue]) -> R
     Ok(JValue::Int(1))
 }
 
-/// wasm: `CompletableDeferred.join`. The VM is synchronous, so join is a
-/// no-op; unlike `await`, it never reports the stored error.
-pub(crate) fn deferred_join(vm: &mut Vm, _args: &[JValue]) -> R {
+/// wasm: `CompletableDeferred.join`: like `await`, without reporting the
+/// stored error.
+pub(crate) fn deferred_join(vm: &mut Vm, args: &[JValue]) -> R {
+    wait_for_deferred(vm, args[0])?;
     Ok(lazy_unit_instance(vm))
 }
 
@@ -811,6 +848,7 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlinx/coroutines/CompletableJob;", "join", "(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;", true, job_join),
     ne!("Lkotlinx/coroutines/CoroutineScopeKt;", "cancel$default", "(Lkotlinx/coroutines/CoroutineScope;Ljava/util/concurrent/CancellationException;ILjava/lang/Object;)V", false, coroutines_job_cancel_default),
     ne!("Lkotlinx/coroutines/CoroutineScopeKt;", "cancel$default", "(Lkotlinx/coroutines/CoroutineScope;Ljava/lang/Throwable;ILjava/lang/Object;)V", false, coroutines_job_cancel_default),
+    ne!("Lkotlinx/coroutines/CoroutineScopeKt;", "cancel$default", "(Lkotlinx/coroutines/CoroutineScope;Ljava/lang/String;Ljava/lang/Throwable;ILjava/lang/Object;)V", false, coroutines_job_cancel_default),
     ne!("Lkotlinx/coroutines/CoroutineScopeKt;", "isActive", "(Lkotlinx/coroutines/CoroutineScope;)Z", false, coroutines_is_active),
     ne!("Lkotlinx/coroutines/MainCoroutineDispatcher;", "getImmediate", "()Lkotlinx/coroutines/MainCoroutineDispatcher;", true, coroutines_get_immediate),
     ne!("Lkotlinx/coroutines/DelayKt;", "delay", "(JLkotlin/coroutines/Continuation;)Ljava/lang/Object;", false, coroutines_delay),

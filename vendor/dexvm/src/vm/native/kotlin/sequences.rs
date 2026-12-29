@@ -409,7 +409,7 @@ fn seq_to_vec(vm: &mut Vm, seq: JValue) -> Result<Vec<JValue>, NatErr> {
     Ok(out)
 }
 
-fn sequence_to_list(vm: &mut Vm, args: &[JValue]) -> R {
+pub(super) fn sequence_to_list(vm: &mut Vm, args: &[JValue]) -> R {
     let values = seq_to_vec(vm, args[0])?;
     list_alloc(vm, values)
 }

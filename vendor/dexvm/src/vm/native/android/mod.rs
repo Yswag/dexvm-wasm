@@ -7,6 +7,7 @@ use super::*;
 use crate::permission::{FilesystemPermission, Permission};
 
 pub(crate) mod graphics;
+pub(crate) mod webview;
 
 /// wasm: `android.os.Build.VERSION.RELEASE` / `CODENAME`.
 pub(crate) fn lazy_build_release(vm: &mut Vm) -> JValue {
@@ -1303,14 +1304,14 @@ fn view_self(_vm: &mut Vm, args: &[JValue]) -> R {
     Ok(args[0])
 }
 
-/// `View.post(Runnable)` / `Handler.post(Runnable)` / `Handler.postDelayed`:
-/// the host runs the runnable synchronously (there is no UI thread).
+/// `View.post(Runnable)` / `Handler.post(Runnable)`: the runnable runs right
+/// away as main-thread code (there is no UI thread to hand it to).
 fn runnable_post(vm: &mut Vm, args: &[JValue]) -> R {
     // wasm: DEX `const/4 0` encodes null as Int(0); use is_null_ref().
     if args[1].is_null_ref() {
         return Err(npe(vm));
     }
-    inv_virt(vm, args[1], "run", "()V", &[])?;
+    crate::vm::main_loop::on_thread(vm, true, |vm| inv_virt(vm, args[1], "run", "()V", &[]))?;
     Ok(JValue::Int(1))
 }
 
@@ -1340,11 +1341,6 @@ fn toast_show(vm: &mut Vm, args: &[JValue]) -> R {
 // ---------------------------------------------------------------------------
 // android.os / Looper / Handler
 // ---------------------------------------------------------------------------
-
-/// `Looper.getMainLooper()` / `Looper.myLooper()`.
-fn looper_instance(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Landroid/os/Looper;", Native::Opaque)
-}
 
 /// `ParcelFileDescriptor.open(File, int)`: opaque handle (pdf renderers are
 /// stubbed anyway).
@@ -1475,54 +1471,9 @@ fn locale_list_size(vm: &mut Vm, args: &[JValue]) -> R {
 }
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 DexVM/0.1";
 
-fn webview_init(_vm: &mut Vm, _args: &[JValue]) -> R {
-    log::warn!("WebView is not implemented on the headless host");
-    Ok(JValue::Null)
-}
-
-/// `WebView.getWebViewClassLoader()` — a headless placeholder loader.
-fn webview_class_loader(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Ljava/lang/ClassLoader;", Native::Opaque)
-}
-
-fn webview_load_url(vm: &mut Vm, args: &[JValue]) -> R {
-    let url = jstr(vm, args[1]).unwrap_or_default();
-    log::warn!("WebView.loadUrl is a no-op on the headless host (url={url})");
-    Ok(JValue::Null)
-}
-
-fn webview_load_data(vm: &mut Vm, args: &[JValue]) -> R {
-    let data = jstr(vm, args[1]).unwrap_or_default();
-    log::warn!(
-        "WebView.loadDataWithBaseURL is a no-op on the headless host (len={})",
-        data.len()
-    );
-    Ok(JValue::Null)
-}
-
-fn webview_evaluate_js(_vm: &mut Vm, _args: &[JValue]) -> R {
-    log::warn!("WebView.evaluateJavascript is a no-op on the headless host");
-    Ok(JValue::Null)
-}
-
-fn webview_add_js_interface(_vm: &mut Vm, _args: &[JValue]) -> R {
-    log::warn!("WebView.addJavascriptInterface is a no-op on the headless host");
-    Ok(JValue::Null)
-}
-
-/// `WebView.getSettings() -> WebSettings`.
-fn web_settings_instance(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Landroid/webkit/WebSettings;", Native::Opaque)
-}
-
 /// `WebSettings.getUserAgentString()` / `getDefaultUserAgent(Context)`.
 fn default_user_agent(vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(new_str(vm, DEFAULT_USER_AGENT))
-}
-
-/// `WebResourceRequest.getRequestHeaders() -> Map`.
-fn web_request_headers(vm: &mut Vm, _args: &[JValue]) -> R {
-    alloc(vm, "Ljava/util/HashMap;", Native::Map(Vec::new()))
 }
 
 /// `ConsoleMessage$MessageLevel.values()`: the real five levels.
@@ -1648,6 +1599,11 @@ fn uri_string_of(vm: &mut Vm, v: JValue) -> Result<String, NatErr> {
         Some(Native::URI(s)) => Ok(s.clone()),
         _ => Err(npe(vm)),
     }
+}
+
+fn uri_to_string(vm: &mut Vm, args: &[JValue]) -> R {
+    let uri = uri_string_of(vm, args[0])?;
+    Ok(new_str(vm, &uri))
 }
 
 /// Mutable access to a `Uri$Builder`'s accumulated string; fresh objects
@@ -2455,6 +2411,7 @@ fn search_iterator_done(_vm: &mut Vm, _args: &[JValue]) -> R {
 // ---------------------------------------------------------------------------
 
 pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
+    ne!("Landroid/net/Uri;", "toString", "()Ljava/lang/String;", true, uri_to_string),
     ne!(
         "Landroid/content/Intent;",
         "<init>",
@@ -2902,48 +2859,6 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
     ne!("Landroid/widget/Toast;", "show", "()V", true, toast_show),
     // ---- android.os ----
     ne!(
-        "Landroid/os/Looper;",
-        "getMainLooper",
-        "()Landroid/os/Looper;",
-        false,
-        looper_instance
-    ),
-    ne!(
-        "Landroid/os/Looper;",
-        "myLooper",
-        "()Landroid/os/Looper;",
-        false,
-        looper_instance
-    ),
-    ne!(
-        "Landroid/os/Handler;",
-        "<init>",
-        "(Landroid/os/Looper;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/os/Handler;",
-        "post",
-        "(Ljava/lang/Runnable;)Z",
-        true,
-        runnable_post
-    ),
-    ne!(
-        "Landroid/os/Handler;",
-        "postDelayed",
-        "(Ljava/lang/Runnable;J)Z",
-        true,
-        runnable_post
-    ),
-    ne!(
-        "Landroid/os/Handler;",
-        "removeCallbacks",
-        "(Ljava/lang/Runnable;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
         "Landroid/os/ParcelFileDescriptor;",
         "open",
         "(Ljava/io/File;I)Landroid/os/ParcelFileDescriptor;",
@@ -2952,267 +2867,11 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
     ),
     // ---- android.webkit ----
     ne!(
-        "Landroid/webkit/WebView;",
-        "<init>",
-        "(Landroid/content/Context;)V",
-        true,
-        webview_init
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "getSettings",
-        "()Landroid/webkit/WebSettings;",
-        true,
-        web_settings_instance
-    ),
-    // wasm: null is what Android reports when no WebView is installed.
-    ne!("Landroid/webkit/WebView;", "getCurrentWebViewPackage", "()Landroid/content/pm/PackageInfo;", false, ui_null),
-    ne!("Landroid/webkit/WebView;", "destroy", "()V", true, ui_noop),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "getWebViewClassLoader",
-        "()Ljava/lang/ClassLoader;",
-        false,
-        webview_class_loader
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "stopLoading",
-        "()V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "evaluateJavascript",
-        "(Ljava/lang/String;Landroid/webkit/ValueCallback;)V",
-        true,
-        webview_evaluate_js
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "loadDataWithBaseURL",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-        true,
-        webview_load_data
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "loadUrl",
-        "(Ljava/lang/String;)V",
-        true,
-        webview_load_url
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "loadUrl",
-        "(Ljava/lang/String;Ljava/util/Map;)V",
-        true,
-        webview_load_url
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "addJavascriptInterface",
-        "(Ljava/lang/Object;Ljava/lang/String;)V",
-        true,
-        webview_add_js_interface
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "removeJavascriptInterface",
-        "(Ljava/lang/String;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "setWebViewClient",
-        "(Landroid/webkit/WebViewClient;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "setWebChromeClient",
-        "(Landroid/webkit/WebChromeClient;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "setLayoutParams",
-        "(Landroid/view/ViewGroup$LayoutParams;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "setLayerType",
-        "(ILandroid/graphics/Paint;)V",
-        true,
-        ui_noop
-    ),
-    ne!("Landroid/webkit/WebView;", "onResume", "()V", true, ui_noop),
-    ne!(
-        "Landroid/webkit/WebView;",
-        "resumeTimers",
-        "()V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebViewClient;",
-        "<init>",
-        "()V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebViewClient;",
-        "shouldInterceptRequest",
-        "(Landroid/webkit/WebView;Landroid/webkit/WebResourceRequest;)Landroid/webkit/WebResourceResponse;",
-        true,
-        ui_null
-    ),
-    ne!(
-        "Landroid/webkit/WebViewClient;",
-        "onPageFinished",
-        "(Landroid/webkit/WebView;Ljava/lang/String;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebViewClient;",
-        "onPageStarted",
-        "(Landroid/webkit/WebView;Ljava/lang/String;Landroid/graphics/Bitmap;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
         "Landroid/webkit/WebChromeClient;",
         "<init>",
         "()V",
         true,
         ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setJavaScriptEnabled",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setDomStorageEnabled",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setBlockNetworkImage",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setMixedContentMode",
-        "(I)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setUserAgentString",
-        "(Ljava/lang/String;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setLoadWithOverviewMode",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setUseWideViewPort",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setDatabaseEnabled",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setBlockNetworkLoads",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "setLoadsImagesAutomatically",
-        "(Z)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getUserAgentString",
-        "()Ljava/lang/String;",
-        true,
-        default_user_agent
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getBlockNetworkImage",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getDomStorageEnabled",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getJavaScriptEnabled",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getLoadWithOverviewMode",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getUseWideViewPort",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebSettings;",
-        "getDefaultUserAgent",
-        "(Landroid/content/Context;)Ljava/lang/String;",
-        false,
-        default_user_agent
     ),
     ne!(
         "Landroid/webkit/ConsoleMessage$MessageLevel;",
@@ -3248,62 +2907,6 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         "()Ljava/lang/String;",
         true,
         ui_empty_string
-    ),
-    ne!(
-        "Landroid/webkit/RenderProcessGoneDetail;",
-        "didCrash",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceRequest;",
-        "getUrl",
-        "()Landroid/net/Uri;",
-        true,
-        ui_null
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceRequest;",
-        "getRequestHeaders",
-        "()Ljava/util/Map;",
-        true,
-        web_request_headers
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceRequest;",
-        "getMethod",
-        "()Ljava/lang/String;",
-        true,
-        ui_empty_string
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceRequest;",
-        "isForMainFrame",
-        "()Z",
-        true,
-        ui_false
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceResponse;",
-        "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/io/InputStream;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceResponse;",
-        "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/util/Map;Ljava/io/InputStream;)V",
-        true,
-        ui_noop
-    ),
-    ne!(
-        "Landroid/webkit/WebResourceResponse;",
-        "getStatusCode",
-        "()I",
-        true,
-        ui_zero
     ),
     ne!(
         "Landroid/webkit/SslErrorHandler;",
@@ -3591,6 +3194,7 @@ pub(crate) const ANDROID_TABLE: &[NativeEntry] = &[
         false,
         log_error
     ),
+    ne!("Landroid/util/Log;", "i", "(Ljava/lang/String;Ljava/lang/String;)I", false, log_error),
     ne!(
         "Landroid/util/Log;",
         "wtf",

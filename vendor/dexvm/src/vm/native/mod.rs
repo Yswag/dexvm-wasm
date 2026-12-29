@@ -422,6 +422,8 @@ pub(crate) fn native_tables() -> Vec<&'static [NativeEntry]> {
     #[cfg(feature = "android")]
     out.push(android::graphics::GRAPHICS_TABLE);
     #[cfg(feature = "android")]
+    out.push(android::webview::WEBVIEW_TABLE);
+    #[cfg(feature = "android")]
     out.push(androidx::preference::TABLE);
     #[cfg(feature = "tachiyomi")]
     out.push(keiyoushi::KEIYOUSHI_TABLE);
@@ -481,7 +483,6 @@ pub(crate) fn nfe(vm: &mut Vm, m: impl Into<String>) -> NatErr {
 pub(crate) fn fnf(vm: &mut Vm, m: impl Into<String>) -> NatErr {
     NatErr::Throw(vm.err_fnf(m))
 }
-#[cfg(any(feature = "android", feature = "okhttp", feature = "tachiyomi"))]
 pub(crate) fn ioe(vm: &mut Vm, m: impl Into<String>) -> NatErr {
     NatErr::Throw(vm.err_ioe(m))
 }

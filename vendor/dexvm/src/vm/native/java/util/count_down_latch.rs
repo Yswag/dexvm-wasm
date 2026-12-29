@@ -1,3 +1,4 @@
+use crate::vm::main_loop::{wait_until, with_deadline};
 use crate::vm::native::*;
 
 pub(crate) fn latch_init(vm: &mut Vm, args: &[JValue]) -> R {
@@ -35,8 +36,23 @@ pub(crate) fn latch_await(vm: &mut Vm, args: &[JValue]) -> R {
         let dur = crate::vm::native::java::util::reentrant_lock::time_unit_duration(
             vm, timeout, args[2],
         );
-        if !dur.is_zero() {
-            std::thread::sleep(dur);
+        // Handler tasks and WebView callbacks may be what counts it down.
+        let started = Vm::monotonic_ms();
+        if vm.main_loop.has_work() {
+            let latch = args[0];
+            let millis = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+            let done = with_deadline(vm, millis, |vm| {
+                wait_until(vm, |vm| {
+                    matches!(payload(vm, latch), Some(Native::CountDownLatch(0)))
+                })
+            })?;
+            if done == Some(true) {
+                return Ok(JValue::Int(1));
+            }
+        }
+        let waited = std::time::Duration::from_millis(Vm::monotonic_ms() - started);
+        if let Some(left) = dur.checked_sub(waited).filter(|d| !d.is_zero()) {
+            std::thread::sleep(left);
         }
     }
     Ok(JValue::Int(0))

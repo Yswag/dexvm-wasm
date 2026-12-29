@@ -41,6 +41,8 @@ thread_local! {
     // mihon's own client ends up sending one. While an image op is running we
     // fill it in when the extension's request does not.
     static DEFAULT_REFERER: RefCell<Option<String>> = const { RefCell::new(None) };
+    // The jar as the WebView pages last saw it.
+    static PAGE_COOKIES: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
 }
 
 // ---------------------------------------------------------------------------
@@ -128,6 +130,44 @@ fn on_http(req: &HttpData) -> HttpResp {
     }
 }
 
+/// The callback behind `Vm::webview`. On Android the page and OkHttp share one
+/// cookie store. Here `create` carries the whole jar, later operations what has
+/// changed since, and the page's `cookies` events are merged before the guest
+/// sees anything else from the same batch.
+fn on_webview(mut req: Value) -> Result<Value, String> {
+    let op = s(&req, "op");
+    let jar = crate::cookies::export_detailed();
+    if !matches!(op.as_str(), "wait" | "destroy") {
+        let mut changes = PAGE_COOKIES.with(|c| crate::cookies::changes(&c.borrow(), &jar));
+        if op == "create" {
+            // Pages share a persistent store, so what an earlier page got and
+            // the jar has since lost still has to be deleted there.
+            changes.retain(|change| change["expires"] == 0);
+            changes.extend(jar.iter().cloned());
+        }
+        if op == "create" || !changes.is_empty() {
+            req["cookies"] = json!(changes);
+        }
+        let reply = crate::host::webview_call(&req)?;
+        PAGE_COOKIES.with(|c| *c.borrow_mut() = jar);
+        return Ok(reply);
+    }
+    let mut reply = crate::host::webview_call(&req)?;
+    if let Some(events) = reply.get_mut("events").and_then(|e| e.as_array_mut()) {
+        events.retain(|event| {
+            let is_cookies = event["type"] == "cookies";
+            if is_cookies {
+                crate::cookies::import(&event["cookies"]);
+            }
+            !is_cookies
+        });
+        // What the page itself wrote need not go back to it.
+        let written = crate::cookies::changes(&jar, &crate::cookies::export_detailed());
+        PAGE_COOKIES.with(|c| crate::cookies::apply_changes(&mut c.borrow_mut(), &written));
+    }
+    Ok(reply)
+}
+
 fn take_http_error() -> Option<String> {
     LAST_HTTP_ERROR.with(|c| c.borrow_mut().take())
 }
@@ -176,7 +216,11 @@ fn with_engine<T>(h: u32, f: impl FnOnce(&mut Engine) -> R<T>) -> R<T> {
     ENGINES.with(|e| {
         let mut v = e.borrow_mut();
         match v.get_mut(h as usize).and_then(|x| x.as_mut()) {
-            Some(eng) => f(eng),
+            Some(eng) => {
+                let result = f(eng);
+                eng.k.ctx().vm().finish_main_loop();
+                result
+            }
             None => Err(err("not_found", format!("no engine for handle {h}"))),
         }
     })
@@ -918,6 +962,9 @@ fn op_open(req: &Value) -> R<Value> {    use base64::Engine as _;
     }
     let mut k = Keiyoushi::new(&data).map_err(|e| err("load", format!("cannot load extension: {e}")))?;
     k.set_http(on_http);
+    if crate::host::webview_available() {
+        k.ctx().vm().webview = Some(std::rc::Rc::new(on_webview));
+    }
     if let Some(ua) = req
         .get("defaultUserAgent")
         .and_then(|v| v.as_str())

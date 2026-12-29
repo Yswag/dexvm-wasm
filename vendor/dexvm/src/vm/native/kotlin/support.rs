@@ -276,6 +276,13 @@ pub(super) fn comparisons_max_of(vm: &mut Vm, args: &[JValue]) -> R {
     }
 }
 
+pub(super) fn comparisons_min_of(vm: &mut Vm, args: &[JValue]) -> R {
+    match java_cmp(vm, args[0], args[1])? {
+        Ordering::Greater => Ok(args[1]),
+        _ => Ok(args[0]),
+    }
+}
+
 pub(super) fn comparisons_max_of3(vm: &mut Vm, args: &[JValue]) -> R {
     let mut best = args[0];
     for v in [args[1], args[2]] {
@@ -371,6 +378,8 @@ pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Lkotlin/math/MathKt;", "roundToLong", "(D)J", false, mathkt_round_to_long_double),
     ne!("Lkotlin/math/MathKt;", "truncate", "(D)D", false, mathkt_truncate),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "maxOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_max_of),
+    ne!("Lkotlin/jvm/internal/TypeIntrinsics;", "asMutableCollection", "(Ljava/lang/Object;)Ljava/util/Collection;", false, boxing_identity),
+    ne!("Lkotlin/comparisons/ComparisonsKt;", "minOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_min_of),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "maxOf", "(Ljava/lang/Comparable;Ljava/lang/Comparable;Ljava/lang/Comparable;)Ljava/lang/Comparable;", false, comparisons_max_of3),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "compareValues", "(Ljava/lang/Comparable;Ljava/lang/Comparable;)I", false, comparisons_compare_values),
     ne!("Lkotlin/comparisons/ComparisonsKt;", "compareBy", "([Lkotlin/jvm/functions/Function1;)Ljava/util/Comparator;", false, comparisons_compare_by),

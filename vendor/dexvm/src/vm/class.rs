@@ -162,6 +162,12 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
         ACC_INTERFACE | ACC_ABSTRACT
     ),
     shim!(
+        "Ljava/lang/Runnable;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    shim!(
         "Ljava/lang/Iterable;",
         None,
         &[],
@@ -3170,6 +3176,20 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     #[cfg(feature = "kotlin")]
     shim!(
+        "Lkotlin/properties/ReadOnlyProperty;",
+        None,
+        &[],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
+        "Lkotlin/properties/ReadWriteProperty;",
+        None,
+        &["Lkotlin/properties/ReadOnlyProperty;"],
+        ACC_INTERFACE | ACC_ABSTRACT
+    ),
+    #[cfg(feature = "kotlin")]
+    shim!(
         "Lkotlin/reflect/KProperty;",
         None,
         &["Lkotlin/reflect/KCallable;"],
@@ -3773,7 +3793,7 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     #[cfg(feature = "android")]
     shim!(
         "Landroid/webkit/WebView;",
-        Some("Ljava/lang/Object;"),
+        Some("Landroid/view/ViewGroup;"),
         &[],
         0
     ),
@@ -5437,13 +5457,13 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
     ),
     shim!(
         "Ljava/util/concurrent/CopyOnWriteArraySet;",
-        Some("Ljava/util/concurrent/CopyOnWriteArrayList;"),
+        Some("Ljava/util/HashSet;"),
         &[],
         0
     ),
     shim!(
         "Ljava/util/concurrent/ConcurrentHashMap$KeySetView;",
-        Some("Ljava/util/AbstractSet;"),
+        Some("Ljava/util/HashSet;"),
         &[],
         0
     ),
@@ -5575,6 +5595,14 @@ pub static SHIM_CLASSES: &[ShimDef] = &[
             ("widthPixels", "I"),
             ("heightPixels", "I"),
         ]
+    ),
+    shim!(
+        "Landroid/graphics/Point;",
+        Some("Ljava/lang/Object;"),
+        &[],
+        0,
+        [],
+        fields = [("x", "I"), ("y", "I")]
     ),
     shim!(
         "Landroid/app/Application$ActivityLifecycleCallbacks;",

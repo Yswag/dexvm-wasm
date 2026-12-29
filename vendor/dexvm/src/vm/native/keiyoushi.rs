@@ -1881,10 +1881,7 @@ fn attach_rate_limiter(
             timestamps: Vec::new(),
         },
     )?;
-    if let Some(Native::OkHttpBuilder { interceptors, .. }) = payload_mut(vm, builder) {
-        interceptors.push(interceptor);
-    }
-    Ok(builder)
+    crate::vm::native::okhttp::okhttp_builder_add_interceptor(vm, &[builder, interceptor])
 }
 
 pub(crate) fn rate_limit_time_unit(vm: &mut Vm, args: &[JValue]) -> R {

@@ -308,6 +308,7 @@ pub(crate) fn class_for_name(vm: &mut Vm, args: &[JValue]) -> R {
             ))),
         )));
     }
+    let requested = name.clone();
     let desc = if name.starts_with('[') {
         name
     } else if name.ends_with("[]") {
@@ -325,7 +326,15 @@ pub(crate) fn class_for_name(vm: &mut Vm, args: &[JValue]) -> R {
     } else {
         format!("L{};", name.replace('.', "/"))
     };
-    let class = vm.ensure_class_by_desc(&desc).map_err(nat_fatal)?;
+    let class = match vm.ensure_class_by_desc(&desc) {
+        Ok(class) => class,
+        Err(JvmError::Resolution(_)) => {
+            return Err(NatErr::Throw(
+                vm.throwable_of("Ljava/lang/ClassNotFoundException;", requested),
+            ))
+        }
+        Err(e) => return Err(nat_fatal(e)),
+    };
     vm.class_obj(class).map_err(nat_fatal)
 }
 pub(crate) fn class_is_assignable_from(vm: &mut Vm, args: &[JValue]) -> R {

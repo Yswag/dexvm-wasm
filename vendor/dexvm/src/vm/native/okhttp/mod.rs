@@ -903,14 +903,22 @@ pub(crate) fn http_url_port(vm: &mut Vm, args: &[JValue]) -> R {
 // OkHttpClient / FormBody / HttpUrl / builder shims
 // ---------------------------------------------------------------------------
 
-pub(crate) fn okhttp_client_new_builder(vm: &mut Vm, _args: &[JValue]) -> R {
-    let interceptors = mihon_default_interceptors(vm)?;
+pub(crate) fn okhttp_client_new_builder(vm: &mut Vm, args: &[JValue]) -> R {
+    // The app's own client is opaque and only has the default interceptors.
+    let (interceptors, network_interceptors) = match args.first().and_then(|c| payload(vm, *c)) {
+        Some(Native::OkHttpClient {
+            interceptors,
+            network_interceptors,
+        }) => (interceptors.clone(), network_interceptors.clone()),
+        _ => (mihon_default_interceptors(vm)?, Vec::new()),
+    };
     alloc(
         vm,
         "Lokhttp3/OkHttpClient$Builder;",
         Native::OkHttpBuilder {
             interceptors,
-            network_interceptors: Vec::new(),
+            network_interceptors,
+            exposed: [JValue::Null; 2],
         },
     )
 }
@@ -1175,53 +1183,61 @@ pub(crate) fn response_builder_prior_response(vm: &mut Vm, args: &[JValue]) -> R
     Ok(args[0])
 }
 
-pub(crate) fn okhttp_builder_add_interceptor(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::OkHttpBuilder { interceptors, .. }) = payload_mut(vm, args[0]) else {
-        return Err(npe(vm));
+/// The builder's current interceptor (0) or network interceptor (1) list.
+fn builder_list(vm: &mut Vm, builder: JValue, which: usize) -> Result<&mut Vec<JValue>, NatErr> {
+    let exposed = match payload(vm, builder) {
+        Some(Native::OkHttpBuilder { exposed, .. }) => exposed[which],
+        _ => return Err(npe(vm)),
     };
-    interceptors.push(args[1]);
+    let owner = if exposed.is_null_ref() { builder } else { exposed };
+    let error = npe(vm);
+    match payload_mut(vm, owner) {
+        Some(Native::List(items)) => Ok(items),
+        Some(Native::OkHttpBuilder { interceptors, .. }) if which == 0 => Ok(interceptors),
+        Some(Native::OkHttpBuilder {
+            network_interceptors,
+            ..
+        }) => Ok(network_interceptors),
+        _ => Err(error),
+    }
+}
+
+/// `interceptors()` / `networkInterceptors()`: a live, mutable list.
+fn builder_expose(vm: &mut Vm, builder: JValue, which: usize) -> R {
+    if let Some(Native::OkHttpBuilder { exposed, .. }) = payload(vm, builder) {
+        if !exposed[which].is_null_ref() {
+            return Ok(exposed[which]);
+        }
+    }
+    let items = builder_list(vm, builder, which)?.clone();
+    let list = list_alloc(vm, items)?;
+    if let Some(Native::OkHttpBuilder { exposed, .. }) = payload_mut(vm, builder) {
+        exposed[which] = list;
+    }
+    Ok(list)
+}
+
+pub(crate) fn okhttp_builder_add_interceptor(vm: &mut Vm, args: &[JValue]) -> R {
+    builder_list(vm, args[0], 0)?.push(args[1]);
     Ok(args[0])
 }
 
 pub(crate) fn okhttp_builder_add_network_interceptor(vm: &mut Vm, args: &[JValue]) -> R {
-    let Some(Native::OkHttpBuilder {
-        network_interceptors,
-        ..
-    }) = payload_mut(vm, args[0])
-    else {
-        return Err(npe(vm));
-    };
-    network_interceptors.push(args[1]);
+    builder_list(vm, args[0], 1)?.push(args[1]);
     Ok(args[0])
 }
 
 pub(crate) fn okhttp_builder_interceptors(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = match payload(vm, args[0]) {
-        Some(Native::OkHttpBuilder { interceptors, .. }) => interceptors.clone(),
-        _ => return Err(npe(vm)),
-    };
-    list_alloc(vm, items)
+    builder_expose(vm, args[0], 0)
 }
 
 pub(crate) fn okhttp_builder_network_interceptors(vm: &mut Vm, args: &[JValue]) -> R {
-    let items = match payload(vm, args[0]) {
-        Some(Native::OkHttpBuilder {
-            network_interceptors,
-            ..
-        }) => network_interceptors.clone(),
-        _ => return Err(npe(vm)),
-    };
-    list_alloc(vm, items)
+    builder_expose(vm, args[0], 1)
 }
 
 pub(crate) fn okhttp_builder_build(vm: &mut Vm, args: &[JValue]) -> R {
-    let (interceptors, network_interceptors) = match payload(vm, args[0]) {
-        Some(Native::OkHttpBuilder {
-            interceptors,
-            network_interceptors,
-        }) => (interceptors.clone(), network_interceptors.clone()),
-        _ => return Err(npe(vm)),
-    };
+    let interceptors = builder_list(vm, args[0], 0)?.clone();
+    let network_interceptors = builder_list(vm, args[0], 1)?.clone();
     alloc(
         vm,
         "Lokhttp3/OkHttpClient;",
@@ -2661,10 +2677,7 @@ fn media_type_charset_impl(vm: &mut Vm, args: &[JValue], default: JValue) -> R {
     if let Some(name) = media_type_charset_name(&mt) {
         return alloc(vm, "Ljava/nio/charset/Charset;", Native::Str(name));
     }
-    if !default.is_null_ref() {
-        return Ok(default);
-    }
-    alloc(vm, "Ljava/nio/charset/Charset;", Native::Str("UTF-8".into()))
+    Ok(default)
 }
 
 pub(crate) fn media_type_charset(vm: &mut Vm, args: &[JValue]) -> R {
@@ -3063,7 +3076,7 @@ pub(crate) fn okhttp_call_execute(vm: &mut Vm, args: &[JValue]) -> R {
         "Lokhttp3/Interceptor$Chain;",
         Native::Chain {
             interceptors,
-            pos: 0,
+            pos: 1,
             request,
             call,
         },
@@ -3254,38 +3267,35 @@ pub(crate) fn chain_connection(_vm: &mut Vm, _args: &[JValue]) -> R {
     Ok(JValue::Null)
 }
 
+/// `Chain.proceed(request)`. `pos` is the interceptor after the one holding
+/// the chain; each step gets a chain of its own, so an interceptor can proceed
+/// again (a retry) and still go through everything behind it.
 pub(crate) fn chain_proceed(vm: &mut Vm, args: &[JValue]) -> R {
     let request = args[1];
-    let mut next = None;
-    {
-        let Some(Native::Chain {
+    let (interceptors, pos, call) = match payload(vm, args[0]) {
+        Some(Native::Chain {
             interceptors,
             pos,
-            request: rq,
+            call,
             ..
-        }) = payload_mut(vm, args[0])
-        else {
-            return Err(npe(vm));
-        };
-        *rq = request;
-        if *pos < interceptors.len() {
-            next = Some(interceptors[*pos]);
-            *pos += 1;
-        }
-    }
-    if next.is_some() {
-        let cls = match next {
-            Some(JValue::Obj(o)) => vm.class_desc_str(vm.object_class(JValue::Obj(o)).unwrap_or(0)),
-            _ => String::new(),
-        };
-        debug!("DBG chain.proceed -> {cls}");
-    }
-    match next {
-        Some(interceptor) => vm
-            .invoke_virtual_args(interceptor, "intercept", INTERCEPT_SIG, vec![args[0]])
-            .map_err(nat_fatal),
-        None => host_execute(vm, request),
-    }
+        }) => (interceptors.clone(), *pos, *call),
+        _ => return Err(npe(vm)),
+    };
+    let Some(&interceptor) = interceptors.get(pos) else {
+        return host_execute(vm, request);
+    };
+    let next = alloc(
+        vm,
+        "Lokhttp3/Interceptor$Chain;",
+        Native::Chain {
+            interceptors,
+            pos: pos + 1,
+            request,
+            call,
+        },
+    )?;
+    vm.invoke_virtual_args(interceptor, "intercept", INTERCEPT_SIG, vec![next])
+        .map_err(nat_fatal)
 }
 
 pub(crate) fn response_new_builder(vm: &mut Vm, args: &[JValue]) -> R {

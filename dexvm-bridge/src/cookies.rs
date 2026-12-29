@@ -23,6 +23,7 @@ struct Cookie {
     host_only: bool,
     path: String,
     secure: bool,
+    http_only: bool,
     /// Unix epoch seconds, or None for a session cookie.
     expires: Option<i64>,
 }
@@ -206,6 +207,7 @@ fn upsert_cookie(jar: &mut Vec<Cookie>, cookie: Cookie) {
         existing.value = cookie.value;
         existing.host_only = cookie.host_only;
         existing.secure = cookie.secure;
+        existing.http_only = cookie.http_only;
         existing.expires = cookie.expires;
         return;
     }
@@ -302,6 +304,7 @@ struct CookieAttrs {
     domain: Option<String>,
     path: Option<String>,
     secure: bool,
+    http_only: bool,
     max_age: Option<i64>,
     expires: Option<i64>,
 }
@@ -310,6 +313,7 @@ fn parse_attrs(attrs: &[&str]) -> CookieAttrs {
     let mut domain = None;
     let mut path = None;
     let mut secure = false;
+    let mut http_only = false;
     let mut max_age = None;
     let mut expires = None;
     for attr in attrs {
@@ -338,6 +342,8 @@ fn parse_attrs(attrs: &[&str]) -> CookieAttrs {
             }
         } else if k.eq_ignore_ascii_case("secure") {
             secure = true;
+        } else if k.eq_ignore_ascii_case("httponly") {
+            http_only = true;
         } else if k.eq_ignore_ascii_case("max-age") {
             if let Some(v) = v {
                 if let Ok(secs) = v.parse::<i64>() {
@@ -356,6 +362,7 @@ fn parse_attrs(attrs: &[&str]) -> CookieAttrs {
         domain,
         path,
         secure,
+        http_only,
         max_age,
         expires,
     }
@@ -493,6 +500,7 @@ pub fn store_set_cookie(request_url: &str, set_cookie: &str) {
         domain,
         path,
         secure,
+        http_only,
         max_age,
         expires,
     } = parse_attrs(&attrs);
@@ -551,6 +559,7 @@ pub fn store_set_cookie(request_url: &str, set_cookie: &str) {
                 host_only,
                 path,
                 secure,
+                http_only,
                 expires: expires_at,
             },
         );
@@ -584,6 +593,7 @@ pub fn set_cookie_pair(host: &str, name: &str, value: &str) {
                 host_only,
                 path: "/".to_string(),
                 secure: false,
+                http_only: false,
                 expires: None,
             },
         );
@@ -625,12 +635,12 @@ pub fn export() -> serde_json::Value {
 
 /// Detailed export preserving every RFC 6265 attribute so a serialized jar
 /// can be restored exactly after a worker recycle.
-pub fn export_detailed() -> serde_json::Value {
+pub fn export_detailed() -> Vec<serde_json::Value> {
     let now = now_secs();
     JAR.with(|jar| {
         let mut jar = jar.borrow_mut();
         purge_expired(&mut jar, now);
-        let items: Vec<serde_json::Value> = jar
+        jar
             .iter()
             .map(|c| {
                 serde_json::json!({
@@ -640,12 +650,44 @@ pub fn export_detailed() -> serde_json::Value {
                     "hostOnly": c.host_only,
                     "path": c.path,
                     "secure": c.secure,
+                    "httpOnly": c.http_only,
                     "expires": c.expires,
                 })
             })
-            .collect();
-        serde_json::Value::Array(items)
+            .collect()
     })
+}
+
+fn same_cookie(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    ["name", "domain", "hostOnly", "path"]
+        .iter()
+        .all(|key| a[*key] == b[*key])
+}
+
+/// The detailed entries that turn one export into another. Deletions come
+/// first, as the old entry with an empty value and `expires: 0`.
+pub fn changes(before: &[serde_json::Value], after: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let deleted = before
+        .iter()
+        .filter(|old| !after.iter().any(|new| same_cookie(old, new)))
+        .map(|old| {
+            let mut entry = old.clone();
+            entry["value"] = "".into();
+            entry["expires"] = 0.into();
+            entry
+        });
+    let written = after.iter().filter(|new| !before.contains(new)).cloned();
+    deleted.chain(written).collect()
+}
+
+/// Applies [`changes`] to an export.
+pub fn apply_changes(jar: &mut Vec<serde_json::Value>, changes: &[serde_json::Value]) {
+    for change in changes {
+        jar.retain(|cookie| !same_cookie(cookie, change));
+        if change["expires"] != 0 {
+            jar.push(change.clone());
+        }
+    }
 }
 
 fn import_detailed_entry(entry: &serde_json::Value) {
@@ -683,6 +725,10 @@ fn import_detailed_entry(entry: &serde_json::Value) {
         .get("secure")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let http_only = obj
+        .get("httpOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let expires = match obj.get("expires") {
         Some(serde_json::Value::Number(n)) => n.as_i64(),
         _ => None,
@@ -694,6 +740,15 @@ fn import_detailed_entry(entry: &serde_json::Value) {
         .to_string();
     let now = now_secs();
     if expires.is_some_and(|e| e <= now) {
+        // An expired entry is how a deletion is written.
+        JAR.with(|jar| {
+            jar.borrow_mut().retain(|c| {
+                c.name != name
+                    || c.domain != domain
+                    || c.path != path
+                    || c.host_only != host_only
+            })
+        });
         return;
     }
     JAR.with(|jar| {
@@ -708,6 +763,7 @@ fn import_detailed_entry(entry: &serde_json::Value) {
                 host_only,
                 path,
                 secure,
+                http_only,
                 expires,
             },
         );

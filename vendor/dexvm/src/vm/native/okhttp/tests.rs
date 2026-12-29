@@ -499,6 +499,7 @@ mod chain_tests {
                 Native::OkHttpBuilder {
                     interceptors: Vec::new(),
                     network_interceptors: Vec::new(),
+                    exposed: [JValue::Null; 2],
                 },
             )
             .unwrap();
@@ -545,6 +546,7 @@ mod chain_tests {
                 Native::OkHttpBuilder {
                     interceptors: Vec::new(),
                     network_interceptors: Vec::new(),
+                    exposed: [JValue::Null; 2],
                 },
             )
             .unwrap();

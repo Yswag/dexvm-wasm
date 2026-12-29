@@ -1,6 +1,6 @@
 //! Host imports provided by `dexvm-host.js` (module name `host`).
 //!
-//! All three imports are synchronous. The host returns a packed `u64`
+//! All imports are synchronous. The host returns a packed `u64`
 //! (`ptr << 32 | len`) pointing at memory it allocated through our `alloc`
 //! export; we copy the bytes out and free them through `dealloc`.
 
@@ -14,6 +14,8 @@ extern "C" {
     fn http(req_ptr: *const u8, req_len: usize) -> u64;
     fn log(level: u32, ptr: *const u8, len: usize);
     fn eval_js(ptr: *const u8, len: usize) -> u64;
+    fn webview(req_ptr: *const u8, req_len: usize) -> u64;
+    fn has_webview() -> u32;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,9 +29,15 @@ mod stubs {
     pub unsafe fn eval_js(_p: *const u8, _l: usize) -> u64 {
         0
     }
+    pub unsafe fn webview(_p: *const u8, _l: usize) -> u64 {
+        0
+    }
+    pub unsafe fn has_webview() -> u32 {
+        0
+    }
 }
 #[cfg(not(target_arch = "wasm32"))]
-use stubs::{eval_js, http, log};
+use stubs::{eval_js, has_webview, http, log, webview};
 
 fn unpack(v: u64) -> (u32, u32) {
     ((v >> 32) as u32, (v & 0xffff_ffff) as u32)
@@ -114,5 +122,25 @@ pub fn host_eval(src: &str) -> Result<Value, String> {
             .and_then(|e| e.as_str())
             .unwrap_or("eval_js failed")
             .to_string())
+    }
+}
+
+/// Whether the loader was given a `webview` function.
+pub fn webview_available() -> bool {
+    unsafe { has_webview() != 0 }
+}
+
+/// One `webview` operation (see README "WebView"); `{error}` becomes `Err`.
+pub fn webview_call(req: &Value) -> Result<Value, String> {
+    let bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let packed = unsafe { webview(bytes.as_ptr(), bytes.len()) };
+    let out = unsafe { take_buf(packed) }
+        .ok_or_else(|| "host webview returned null (alloc failed)".to_string())?;
+    let v: Value =
+        serde_json::from_slice(&out).map_err(|e| format!("bad host webview json: {e}"))?;
+    match v.get("error") {
+        None | Some(Value::Null) => Ok(v),
+        Some(Value::String(message)) => Err(message.clone()),
+        Some(other) => Err(other.to_string()),
     }
 }

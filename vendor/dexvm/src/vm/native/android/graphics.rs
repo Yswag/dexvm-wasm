@@ -1064,7 +1064,18 @@ pub(crate) fn image_decoder_decode(vm: &mut Vm, _args: &[JValue]) -> R {
     bitmap_alloc(vm, 0, 0, Vec::new())
 }
 
+/// `Point(x, y)`.
+fn point_init(vm: &mut Vm, args: &[JValue]) -> R {
+    let JValue::Obj(id) = args[0] else {
+        return Err(npe(vm));
+    };
+    vm.instance_field_set(id, "x", args[1]);
+    vm.instance_field_set(id, "y", args[2]);
+    Ok(JValue::Null)
+}
+
 pub(crate) const GRAPHICS_TABLE: &[NativeEntry] = &[
+    ne!("Landroid/graphics/Point;", "<init>", "(II)V", true, point_init),
     ne!(
         "Landroid/graphics/Bitmap;",
         "getWidth",

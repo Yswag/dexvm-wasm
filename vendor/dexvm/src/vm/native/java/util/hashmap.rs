@@ -339,6 +339,15 @@ pub(crate) fn map_to_string(vm: &mut Vm, args: &[JValue]) -> R {
 }
 
 /// Native methods for Ljava/util/HashMap;
+/// `ConcurrentHashMap.newKeySet()`.
+fn concurrent_new_key_set(vm: &mut Vm, _args: &[JValue]) -> R {
+    alloc(
+        vm,
+        "Ljava/util/concurrent/ConcurrentHashMap$KeySetView;",
+        Native::Set(Vec::new()),
+    )
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
     ne!("Ljava/util/HashMap;", "<init>", "()V", true, map_init),
     ne!("Ljava/util/HashMap;", "<init>", "(I)V", true, map_init),
@@ -504,6 +513,7 @@ pub(crate) const CHM_TABLE: &[NativeEntry] = &[
         true,
         map_put_if_absent
     ),
+    ne!("Ljava/util/concurrent/ConcurrentHashMap;", "newKeySet", "()Ljava/util/concurrent/ConcurrentHashMap$KeySetView;", false, concurrent_new_key_set),
     ne!(
         "Ljava/util/concurrent/ConcurrentHashMap;",
         "<init>",
