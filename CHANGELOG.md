@@ -3,6 +3,28 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## v0.2.21
+
+### WebView
+- New optional `createDexvm({ webview })` import: `android.webkit.WebView` operations are handed to the host as synchronous JSON calls (see README, "WebView"). Sources built on keiyoushi's `runWebView` now run: `zh.creativecomic`, `zh.bilimanga`, `zh.bookwalkertw`. Without it, constructing a `WebView` throws a catchable `UnsupportedOperationException`.
+- Detailed cookies have a new `httpOnly` field. Importing an entry that has already expired deletes that cookie; it used to be ignored.
+- `dexvm_bridge.wasm` has two new imports (`host.webview`, `host.has_webview`), so it needs the matching `dexvm-host.js`.
+- Not supported yet: `addJavascriptInterface` / `webMessageBridge`, `showToUser` (returns false).
+
+### Main loop
+- `Handler.postDelayed` is queued by due time and `removeCallbacks` works; both used to be a direct call. `CompletableDeferred.join` / `await` and timed `CountDownLatch.await` pump the queue and WebView events while they wait.
+- `withTimeout` / `withTimeoutOrNull` end a wait inside the block when they expire.
+- Awaiting a deferred that nothing can complete throws `IllegalStateException` instead of returning null.
+- `Looper.myLooper()` equals `Looper.getMainLooper()` only in main-thread code.
+- Queued tasks and pages left open are dropped when the top-level operation ends.
+
+### Fixes
+- `Class.forName` throws `ClassNotFoundException` for unknown classes instead of failing the operation.
+- **OkHttp**: calling `chain.proceed` again re-runs every later interceptor (retries used to lose headers added there); `OkHttpClient.newBuilder()` keeps the client's interceptors; `Builder.interceptors()` / `networkInterceptors()` are live lists.
+- `MediaType.charset()` returns null when no charset is declared instead of UTF-8.
+- `Intrinsics.areEqual` treats both internal forms of null as equal.
+- Added `Point(int, int)`, `Uri.toString`, `Log.i`, `ConcurrentHashMap.newKeySet`, `ComparisonsKt.minOf`, `ArraysKt.toHashSet`, `ReadWriteProperty`, `Runnable`; `CopyOnWriteArraySet` no longer keeps duplicates.
+
 ## v0.2.20
 
 ### P0 runtime gaps
