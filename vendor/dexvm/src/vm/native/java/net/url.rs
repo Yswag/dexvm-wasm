@@ -88,6 +88,9 @@ fn url_get_host(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::URI(value)) => value.clone(),
         _ => return Err(npe(vm)),
     };
+    if value.starts_with("resource:/") {
+        return Ok(new_str(vm, ""));
+    }
     let authority = value
         .split("://")
         .last()
@@ -104,6 +107,9 @@ fn url_get_path(vm: &mut Vm, args: &[JValue]) -> R {
         Some(Native::URI(value)) => value.clone(),
         _ => return Err(npe(vm)),
     };
+    if let Some(path) = value.strip_prefix("resource:") {
+        return Ok(new_str(vm, path));
+    }
     let after_scheme = value.split("://").last().unwrap_or(&value);
     let path = if let Some(rest) = after_scheme.strip_prefix("//") {
         rest.find('/').map(|i| &rest[i..]).unwrap_or("")
@@ -113,7 +119,31 @@ fn url_get_path(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(new_str(vm, path.split(['?', '#']).next().unwrap_or("")))
 }
 
+// wasm: ported from dexvm 0.2.1. Only `resource:` URLs from `Class.getResource`
+// can be opened; network access goes through OkHttp.
+fn url_open_stream(vm: &mut Vm, args: &[JValue]) -> R {
+    let value = match payload(vm, args[0]) {
+        Some(Native::URI(value)) => value.clone(),
+        _ => return Err(npe(vm)),
+    };
+    let stream = match value.strip_prefix("resource:/") {
+        Some(key) => resource_stream(vm, key)?,
+        None => JValue::Null,
+    };
+    if stream.is_null() {
+        return Err(ioe(vm, format!("cannot open {value}")));
+    }
+    Ok(stream)
+}
+
 pub(crate) const TABLE: &[NativeEntry] = &[
+    ne!(
+        "Ljava/net/URL;",
+        "openStream",
+        "()Ljava/io/InputStream;",
+        true,
+        url_open_stream
+    ),
     ne!(
         "Ljava/net/URLEncoder;",
         "encode",

@@ -3,6 +3,11 @@
 All notable changes to `dexvm-wasm` are documented here.
 The GitHub Release workflow automatically extracts the matching `## vX.Y.Z` section from this file as the release notes.
 
+## Unreleased
+
+### Fixes
+- `Class.getResource` / `getResourceAsStream` read files embedded in the APK instead of always returning null, and `URL.openStream` / `TextStreamsKt.readBytes(URL)` open them (ported from dexvm 0.2.1). `URL.openStream` on any other URL throws `IOException`.
+
 ## v0.2.21
 
 ### WebView

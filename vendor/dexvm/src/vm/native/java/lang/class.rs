@@ -348,10 +348,56 @@ pub(crate) fn class_is_assignable_from(vm: &mut Vm, args: &[JValue]) -> R {
     Ok(JValue::Int(i32::from(ok)))
 }
 
-/// We have no bundled classpath resources to serve; matches the real API's
-/// "not found" contract of returning `null` rather than throwing.
-pub(crate) fn class_get_resource(_vm: &mut Vm, _args: &[JValue]) -> R {
-    Ok(JValue::Null)
+// wasm: ported from dexvm 0.2.1. Entry name of a resource embedded in the APK:
+// a leading `/` is absolute, anything else is relative to the class's package.
+fn class_resource_key(vm: &mut Vm, args: &[JValue]) -> Result<String, NatErr> {
+    let path = jstr(vm, args[1])?;
+    if let Some(absolute) = path.strip_prefix('/') {
+        return Ok(absolute.to_string());
+    }
+    let class = match class_cop(vm, args[0]) {
+        Some(ClassOrPrim::Class(class)) => *class,
+        Some(ClassOrPrim::Primitive(_)) => return Ok(path),
+        None => return Err(npe(vm)),
+    };
+    let package = vm
+        .str_of(vm.classes[class as usize].descriptor)
+        .trim_start_matches('[')
+        .strip_prefix('L')
+        .and_then(|name| name.rsplit_once('/'));
+    Ok(match package {
+        Some((package, _)) => format!("{package}/{path}"),
+        None => path,
+    })
+}
+
+/// Opens an embedded resource, or returns `null` when the APK has no such entry.
+pub(crate) fn resource_stream(vm: &mut Vm, key: &str) -> R {
+    let Some(bytes) = vm.resources.get(key).cloned() else {
+        return Ok(JValue::Null);
+    };
+    alloc(
+        vm,
+        "Ljava/io/ByteArrayInputStream;",
+        Native::ByteArrayInputStream { bytes, pos: 0 },
+    )
+}
+
+pub(crate) fn class_get_resource(vm: &mut Vm, args: &[JValue]) -> R {
+    let key = class_resource_key(vm, args)?;
+    if !vm.resources.contains_key(&key) {
+        return Ok(JValue::Null);
+    }
+    alloc(
+        vm,
+        "Ljava/net/URL;",
+        Native::URI(format!("resource:/{key}")),
+    )
+}
+
+pub(crate) fn class_get_resource_as_stream(vm: &mut Vm, args: &[JValue]) -> R {
+    let key = class_resource_key(vm, args)?;
+    resource_stream(vm, &key)
 }
 
 pub(crate) fn class_get_interfaces(_vm: &mut Vm, _args: &[JValue]) -> R {
@@ -494,6 +540,6 @@ pub(crate) const TABLE: &[NativeEntry] = &[
         "getResourceAsStream",
         "(Ljava/lang/String;)Ljava/io/InputStream;",
         true,
-        class_get_resource
+        class_get_resource_as_stream
     ),
 ];

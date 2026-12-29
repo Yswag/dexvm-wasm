@@ -4,15 +4,7 @@ use crate::vm::native::*;
 
 fn get_resource_as_stream(vm: &mut Vm, args: &[JValue]) -> R {
     let name = jstr(vm, args[1])?;
-    let name = name.trim_start_matches('/');
-    let Some(bytes) = vm.resources.get(name).cloned() else {
-        return Ok(JValue::Null);
-    };
-    alloc(
-        vm,
-        "Ljava/io/ByteArrayInputStream;",
-        Native::ByteArrayInputStream { bytes, pos: 0 },
-    )
+    resource_stream(vm, name.trim_start_matches('/'))
 }
 
 pub(crate) const TABLE: &[NativeEntry] = &[ne!(

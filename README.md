@@ -284,6 +284,10 @@ queued detached `GlobalScope.launch`/`CoroutineScope(...).launch` with true `COR
 `kotlin.time.DurationUnit` enum variants,
 and `java.time`/`DecimalFormat`/`Map.computeIfAbsent` shims.
 
+Upstream 0.2.1 is not merged: most of its fixes were already here. Only its
+APK resource access (`Class.getResource`/`getResourceAsStream`,
+`URL.openStream`, `TextStreamsKt.readBytes(URL)`) is ported.
+
 The bridge (`dexvm-bridge/src/shims.rs` & `engine.rs`) fills host gaps that the
 crate implements behind C features: QuickJS (`evaluate` returns real Java
 arrays/`HashMap`, `compile`/`execute` round-trip source), the shared cookie

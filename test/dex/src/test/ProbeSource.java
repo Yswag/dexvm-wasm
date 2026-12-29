@@ -2,15 +2,21 @@ package test;
 
 import eu.kanade.tachiyomi.source.model.MangasPage;
 import eu.kanade.tachiyomi.source.online.HttpSource;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URL;
 import java.util.ArrayList;
+import kotlin.io.ByteStreamsKt;
+import kotlin.io.TextStreamsKt;
 import okhttp3.Interceptor;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 
 /**
- * Source for test/interceptors.test.mjs; `popular(page)` picks a scenario and
- * the test reads the requests that reach `http`.
+ * Source for test/interceptors.test.mjs and test/resources.test.mjs;
+ * `popular(page)` picks a scenario and the test reads the requests that reach
+ * `http`.
  *
  * Rebuild ../interceptors.dex with a JDK and R8 (com.android.tools:r8):
  *   javac --release 8 -d out $(find stubs src -name '*.java')
@@ -62,7 +68,38 @@ public class ProbeSource extends HttpSource {
         return new Request.Builder().url("https://probe.test" + path).build();
     }
 
+    private static String text(byte[] bytes) {
+        return new String(bytes);
+    }
+
+    private static String text(InputStream stream) {
+        return stream == null ? "null" : text(ByteStreamsKt.readBytes(stream));
+    }
+
+    private static Request resources() {
+        Class<?> type = ProbeSource.class;
+        URL absolute = type.getResource("/assets/a.txt");
+        String network;
+        try {
+            network = text(new URL("https://probe.test/a.txt").openStream());
+        } catch (IOException e) {
+            network = "IOException";
+        }
+        return get("/resources?path=" + absolute.getPath()
+                + "&host=" + absolute.getHost().length()
+                + "&absolute=" + text(TextStreamsKt.readBytes(absolute))
+                + "&relative=" + text(TextStreamsKt.readBytes(type.getResource("b.txt")))
+                + "&stream=" + text(type.getResourceAsStream("/assets/a.txt"))
+                + "&relativeStream=" + text(type.getResourceAsStream("b.txt"))
+                + "&missing=" + (type.getResource("/b.txt") == null)
+                + "&missingStream=" + text(type.getResourceAsStream("assets/a.txt"))
+                + "&network=" + network);
+    }
+
     public Request popularMangaRequest(int page) {
+        if (page == 4) {
+            return resources();
+        }
         Add app = new Add("X-App");
         Add net = new Add("X-Net");
         OkHttpClient.Builder builder = getNetwork().getClient().newBuilder();
